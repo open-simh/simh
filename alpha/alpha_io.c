@@ -29,6 +29,8 @@
 #include "alpha_defs.h"
 #include "alpha_sys_defs.h"
 
+extern DEVICE mikasa_dev;
+
 t_uint64 *rom = NULL;                                   /* boot ROM */
 
 t_bool rom_rd (t_uint64 pa, t_uint64 *val, uint32 lnt);
@@ -79,8 +81,12 @@ t_bool ReadIO (t_uint64 pa, t_uint64 *dat, uint32 lnt)
 DEVICE *dptr;
 uint32 i;
 
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return m300x_read_io (pa, dat, lnt);
 for (i = 0; sim_devices[i] != NULL; i++) {
     dptr = sim_devices[i];
+    if ((dptr == &mikasa_dev) && (cpu_model != ALPHA_PLATFORM_MIKASA))
+        continue;
     if (dptr->flags & DEV_DIB) {
         DIB *dibp = (DIB *) dptr->ctxt;
         if ((pa >= dibp->low) && (pa < dibp->high))
@@ -106,8 +112,12 @@ t_bool WriteIO (t_uint64 pa, t_uint64 dat, uint32 lnt)
 DEVICE *dptr;
 uint32 i;
 
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return m300x_write_io (pa, dat, lnt);
 for (i = 0; sim_devices[i] != NULL; i++) {
     dptr = sim_devices[i];
+    if ((dptr == &mikasa_dev) && (cpu_model != ALPHA_PLATFORM_MIKASA))
+        continue;
     if (dptr->flags & DEV_DIB) {
         DIB *dibp = (DIB *) dptr->ctxt;
         if ((pa >= dibp->low) && (pa < dibp->high))

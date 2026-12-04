@@ -123,6 +123,10 @@
 */
 
 #include "alpha_defs.h"
+#include "alpha_ev5_defs.h"
+
+extern void mikasa_trace_low_pc_cpu_jump (t_uint64 inst_pc, uint32 ir,
+    uint32 ra, uint32 rb, t_uint64 rbv, t_uint64 new_pc);
 
 #define UNIT_V_CONH     (UNIT_V_UF + 0)                 /* halt to console */
 #define UNIT_V_MSIZE    (UNIT_V_UF + 1)
@@ -132,6 +136,67 @@
 #define HIST_PC         0x2
 #define HIST_MIN        64
 #define HIST_MAX        (1 << 18)
+
+enum {
+    ALPHA_CPU_500AU,
+    ALPHA_CPU_MIKASA_4_266,
+    ALPHA_CPU_MIKASA_4_200,
+    ALPHA_CPU_MIKASA_4_233,
+    ALPHA_CPU_M300X
+    };
+
+static const ALPHA_CPU_PROFILE cpu_profiles[] = {
+    [ALPHA_CPU_M300X] = {
+        .name = "DEC 3000 Model 300X",
+        .architecture = "EV4/21064 profile",
+        .platform = ALPHA_PLATFORM_M300X,
+        .implementation = IMPLV_EV4,
+        .frequency_hz = 175000000
+        },
+    [ALPHA_CPU_500AU] = {
+        .name = "AlphaStation 500au",
+        .architecture = "EV5/21164 profile",
+        .platform = ALPHA_PLATFORM_500AU,
+        .implementation = IMPLV_EV5,
+        .architecture_mask = AMASK_BWX | AMASK_PRC,
+        .frequency_hz = 500000000
+        },
+    [ALPHA_CPU_MIKASA_4_200] = {
+        .name = "AlphaServer 1000 4/200",
+        .architecture = "EV4/21064 profile",
+        .platform = ALPHA_PLATFORM_MIKASA,
+        .implementation = IMPLV_EV4,
+        .frequency_hz = 200000000,
+        .hwrpb_cpu_type = 0x100000002ULL,
+        .hwrpb_cpu_variant = 7,
+        .srm_cpu_version = 3,
+        .dc_stat_chip_id = 7
+        },
+    [ALPHA_CPU_MIKASA_4_233] = {
+        .name = "AlphaServer 1000 4/233",
+        .architecture = "EV45/21064A profile",
+        .platform = ALPHA_PLATFORM_MIKASA,
+        .implementation = IMPLV_EV4,
+        .frequency_hz = 233333333,
+        .hwrpb_cpu_type = 0x200000006ULL,
+        .hwrpb_cpu_variant = 7,
+        .srm_cpu_version = 2,
+        .dc_stat_chip_id = 3
+        },
+    [ALPHA_CPU_MIKASA_4_266] = {
+        .name = "AlphaServer 1000 4/266",
+        .architecture = "EV45/21064A profile",
+        .platform = ALPHA_PLATFORM_MIKASA,
+        .implementation = IMPLV_EV4,
+        .frequency_hz = 266666666,
+        .hwrpb_cpu_type = 0x200000006ULL,
+        .hwrpb_cpu_variant = 7,
+        .srm_cpu_version = 2,
+        .dc_stat_chip_id = 3
+        }
+    };
+
+static uint32 cpu_module = ALPHA_CPU_500AU;
 
 typedef struct {
     t_uint64            pc;
@@ -167,6 +232,7 @@ uint32 pcc_h = 0;                                       /* rpcc low */
 uint32 pcc_enb = 0;
 uint32 arch_mask = AMASK_BWX | AMASK_PRC;               /* arch mask */
 uint32 impl_ver = IMPLV_EV5;                            /* impl version */
+uint32 cpu_model = ALPHA_PLATFORM_500AU;                /* system platform */
 uint32 lock_flag = 0;                                   /* load lock flag */
 uint32 vax_flag = 0;                                    /* vax intr flag */
 uint32 intr_summ = 0;                                   /* interrupt summary */
@@ -205,10 +271,21 @@ t_stat cpu_boot (int32 unitno, DEVICE *dptr);
 t_stat cpu_ex (t_value *vptr, t_addr exta, UNIT *uptr, int32 sw);
 t_stat cpu_dep (t_value val, t_addr exta, UNIT *uptr, int32 sw);
 t_stat cpu_set_size (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+t_stat cpu_set_model (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat cpu_set_hist (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+t_stat cpu_show_model (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_stat cpu_show_hist (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_stat cpu_show_virt (FILE *of, UNIT *uptr, int32 val, CONST void *desc);
 t_stat cpu_fprint_one_inst (FILE *st, uint32 ir, t_uint64 pc, t_uint64 ra, t_uint64 rb);
+t_stat mikasa_boot_rom (int32 unitno);
+extern uint32 itlb_cm;
+extern t_uint64 trans_i (t_uint64 va);
+extern uint32 mikasa_scc_scale;
+extern t_uint64 mikasa_pcc_step;
+static uint32 mikasa_pcc_fraction;
+extern DEVICE mikasa_dev;
+
+#define MIKASA_DBG_TRACE 0x0100
 
 extern t_uint64 op_ldf (t_uint64 op);
 extern t_uint64 op_ldg (t_uint64 op);
@@ -322,6 +399,8 @@ REG cpu_reg[] = {
     { FLDATA (PALMODE, pal_mode, 0) },
     { HRDATA (PALTYPE, pal_type, 2), REG_HRO },
     { FLDATA (DMAPEN, dmapen, 0) },
+    { DRDATA (MODEL, cpu_model, 8), REG_HRO|REG_DEPOSIT },
+    { DRDATA (MODULE, cpu_module, 3), REG_HRO },
     { HRDATA (AMASK, arch_mask, 13), REG_RO },
     { HRDATA (IMPLV, impl_ver, 2), REG_RO },
     { BRDATA (PCQ, pcq, 16, 32, PCQ_SIZE), REG_RO+REG_CIRC },
@@ -331,13 +410,38 @@ REG cpu_reg[] = {
     };
 
 MTAB cpu_mod[] = {
+    { MTAB_XTD|MTAB_VDV, 0, "IDLE", "IDLE", &sim_set_idle, &sim_show_idle,
+      NULL, "Enable Mikasa wait-for-interrupt and OpenVMS idle detection" },
+    { MTAB_XTD|MTAB_VDV, 0, NULL, "NOIDLE", &sim_clr_idle, NULL,
+      NULL, "Disable idle detection" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_M300X, NULL, "DEC3000-M300X",
+      &cpu_set_model, NULL, NULL, "Select experimental DEC 3000 Model 300X" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_500AU, NULL, "500AU",
+      &cpu_set_model, NULL, NULL, "Set CPU model to AlphaStation 500au" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_MIKASA_4_266, NULL, "MIKASA",
+      &cpu_set_model, NULL, NULL, "Alias for ALPHASERVER1000-4/266" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_MIKASA_4_200, NULL, "ALPHASERVER1000-4/200",
+      &cpu_set_model, NULL, NULL, "Set CPU model to AlphaServer 1000 4/200" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_MIKASA_4_200, NULL, "MIKASA-4/200",
+      &cpu_set_model, NULL, NULL, "Alias for ALPHASERVER1000-4/200" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_MIKASA_4_233, NULL, "ALPHASERVER1000-4/233",
+      &cpu_set_model, NULL, NULL, "Set CPU model to AlphaServer 1000 4/233" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_MIKASA_4_233, NULL, "MIKASA-4/233",
+      &cpu_set_model, NULL, NULL, "Alias for ALPHASERVER1000-4/233" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_MIKASA_4_266, NULL, "ALPHASERVER1000-4/266",
+      &cpu_set_model, NULL, NULL, "Set CPU model to AlphaServer 1000 4/266" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_MIKASA_4_266, NULL, "MIKASA-4/266",
+      &cpu_set_model, NULL, NULL, "Alias for ALPHASERVER1000-4/266" },
     { UNIT_MSIZE, (1u << 25), NULL, "32M", &cpu_set_size },
     { UNIT_MSIZE, (1u << 26), NULL, "64M", &cpu_set_size },
     { UNIT_MSIZE, (1u << 27), NULL, "128M", &cpu_set_size },
     { UNIT_MSIZE, (1u << 28), NULL, "256M", &cpu_set_size },
     { UNIT_MSIZE, (1u << 29), NULL, "512M", &cpu_set_size },
+    { UNIT_MSIZE, (1u << 30), NULL, "1G", &cpu_set_size },
     { UNIT_CONH, 0, "HALT to SIMH", "SIMHALT", NULL },
     { UNIT_CONH, UNIT_CONH, "HALT to console", "CONHALT", NULL },
+    { MTAB_XTD|MTAB_VDV|MTAB_NMO|MTAB_SHP, 0, "MODEL", NULL,
+      NULL, &cpu_show_model },
     { MTAB_XTD|MTAB_VDV|MTAB_NMO|MTAB_SHP, 0, "VIRTUAL", NULL,
       NULL, &cpu_show_virt },
     { MTAB_XTD|MTAB_VDV|MTAB_NMO|MTAB_SHP, 0, "ITLB", NULL,
@@ -358,12 +462,145 @@ DEVICE cpu_dev = {
     NULL, &cpu_set_size, NULL
     };
 
+/* Sleeping advances the free-running counter at the same rate as execution. */
+static void mikasa_advance_pcc (uint32 intervals)
+{
+if (mikasa_pcc_step) {
+    t_uint64 cycles = mikasa_pcc_step * intervals + mikasa_pcc_fraction;
+    pcc_l += (uint32)(cycles >> 32);
+    mikasa_pcc_fraction = (uint32)cycles;
+    }
+else
+    pcc_l += intervals * (mikasa_scc_scale ? mikasa_scc_scale : 1);
+}
+
+void mikasa_idle (t_bool respect_ipl)
+{
+if (sim_idle_enab && !sim_step && !pal_eval_intr (respect_ipl)) {
+    int32 skipped = sim_idle_until_event (MIKASA_CLOCK_TMR);
+    if (pcc_enb && skipped > 0)
+        mikasa_advance_pcc ((uint32)skipped);
+    }
+}
+
+/* SCH$IDLE on V6.2 calls the idle hook before branching back. On V7.3
+   the taken BNE after the idle mask test goes straight back to polling. */
+static const uint32 vms62_idle_prefix[] = {
+    0xa2ee1750, 0x47ff0419, 0x46e50011, 0xe6200031,
+    0xa74d0048, 0xa76d0050, 0x6b5a4000
+    };
+static const uint32 vms73_idle_prefix_8a[] = {
+    0x40190059, 0xa3190000, 0xf7000203, 0xa22e2900,
+    0xf2200205, 0xa2ee1700, 0x46e50011
+    };
+/* The code before the V7.3 -119 back edge varies. The poll itself is
+   LDL R23,1700(R14) / AND R23,R5,R17 / BNE R17. */
+static const uint32 vms73_idle_prefix_89[] = {
+    0xa2ee1700, 0x46e50011
+    };
+
+/* Inspect only the already fetched kernel page, regardless of load address. */
+static t_bool mikasa_vms_idle_branch (t_uint64 pc, const uint32 *prefix, size_t bytes)
+{
+t_uint64 pa;
+size_t i;
+
+if (cpu_model != ALPHA_PLATFORM_MIKASA || pal_type != PAL_VMS || pal_mode ||
+    itlb_cm != MODE_K || R[5] != 1 || VA_GETOFF (pc) < bytes)
+    return FALSE;
+pa = trans_i (pc);
+if (!ADDR_IS_MEM (pa))
+    return FALSE;
+for (i = 0; i < bytes / sizeof (prefix[0]); ++i)
+    if (ReadPL (pa - bytes + i * 4) != prefix[i])
+        return FALSE;
+return TRUE;
+}
+
+/* Optional instruction diagnostics run only when requested at the console. */
+static void mikasa_trace_instruction (t_uint64 inst_pc, t_bool trace_postinit,
+    t_bool trace_alloc)
+{
+static uint32 mikasa_execinit_postinit_cpu_trace;
+if (trace_postinit &&
+    (mikasa_execinit_postinit_cpu_trace < 4096) &&
+    (((inst_pc >= 0xFFFFFFFF82026000ULL) &&
+      (inst_pc < 0xFFFFFFFF82028100ULL)) ||
+     ((inst_pc >= 0xFFFFFFFF87C50670ULL) &&
+      (inst_pc < 0xFFFFFFFF87C50740ULL)))) {
+    sim_printf (
+        "MIKASA EXECINIT-CPU pc=%llX ir=%08X "
+        "r0=%llX r1=%llX r2=%llX r3=%llX r4=%llX r5=%llX "
+        "r6=%llX r7=%llX r8=%llX r13=%llX r16=%llX r17=%llX "
+        "r18=%llX r19=%llX r20=%llX r21=%llX ra=%llX pv=%llX "
+        "gp=%llX sp=%llX pal=%u\n",
+        (unsigned long long) inst_pc, ir,
+        (unsigned long long) R[0], (unsigned long long) R[1],
+        (unsigned long long) R[2], (unsigned long long) R[3],
+        (unsigned long long) R[4], (unsigned long long) R[5],
+        (unsigned long long) R[6], (unsigned long long) R[7],
+        (unsigned long long) R[8], (unsigned long long) R[13],
+        (unsigned long long) R[16], (unsigned long long) R[17],
+        (unsigned long long) R[18], (unsigned long long) R[19],
+        (unsigned long long) R[20], (unsigned long long) R[21],
+        (unsigned long long) R[26], (unsigned long long) R[27],
+        (unsigned long long) R[29], (unsigned long long) SP,
+        pal_mode);
+    mikasa_execinit_postinit_cpu_trace++;
+    }
+if (trace_alloc &&
+    (((inst_pc >= 0xFFFFFFFF874C2B00ULL) &&
+      (inst_pc < 0xFFFFFFFF874C3600ULL)) ||
+     ((inst_pc >= 0xFFFFFFFF874C5A70ULL) &&
+      (inst_pc < 0xFFFFFFFF874C5DB0ULL)) ||
+     ((inst_pc >= 0xFFFFFFFF874C5DD0ULL) &&
+      (inst_pc < 0xFFFFFFFF874C6170ULL)) ||
+     ((inst_pc >= 0xFFFFFFFF80015F70ULL) &&
+      (inst_pc < 0xFFFFFFFF80016320ULL)) ||
+     ((inst_pc >= 0xFFFFFFFF874CEA00ULL) &&
+      (inst_pc < 0xFFFFFFFF874CEC00ULL)))) {
+    static uint32 mikasa_exec_alloc_cpu_trace = 0;
+
+    if (mikasa_exec_alloc_cpu_trace < 2048) {
+        sim_printf (
+            "MIKASA EXECALLOC-CPU pc=%llX ir=%08X "
+            "r0=%llX r1=%llX r2=%llX r3=%llX r4=%llX r5=%llX "
+            "r6=%llX r7=%llX r8=%llX r9=%llX r10=%llX r13=%llX "
+            "r14=%llX r15=%llX r16=%llX r17=%llX r18=%llX "
+            "r22=%llX r24=%llX r25=%llX ra=%llX pv=%llX "
+            "gp=%llX sp=%llX\n",
+            (unsigned long long) inst_pc, ir,
+            (unsigned long long) R[0], (unsigned long long) R[1],
+            (unsigned long long) R[2], (unsigned long long) R[3],
+            (unsigned long long) R[4], (unsigned long long) R[5],
+            (unsigned long long) R[6], (unsigned long long) R[7],
+            (unsigned long long) R[8], (unsigned long long) R[9],
+            (unsigned long long) R[10], (unsigned long long) R[13],
+            (unsigned long long) R[14], (unsigned long long) R[15],
+            (unsigned long long) R[16], (unsigned long long) R[17],
+            (unsigned long long) R[18], (unsigned long long) R[22],
+            (unsigned long long) R[24], (unsigned long long) R[25],
+            (unsigned long long) R[26], (unsigned long long) R[27],
+            (unsigned long long) R[29], (unsigned long long) SP);
+        mikasa_exec_alloc_cpu_trace++;
+        }
+    }
+}
+
 t_stat sim_instr (void)
 {
 t_stat reason;
 int abortval;
 t_bool tracing;
+t_bool trace_jmp_post = FALSE;
+t_bool trace_postinit = FALSE, trace_alloc = FALSE;
 
+if (cpu_model == ALPHA_PLATFORM_MIKASA) {
+    mikasa_refresh_trace_flags ();
+    trace_jmp_post = getenv ("MIKASA_TRACE_JMP_POST") != NULL;
+    trace_postinit = getenv ("MIKASA_TRACE_EXECINIT_POSTINIT_STDOUT") != NULL;
+    trace_alloc = getenv ("MIKASA_TRACE_EXEC_ALLOC_CPU") != NULL;
+    }
 PC = PC | pc_align;                                     /* put PC together */
 abortval = setjmp (save_env);                           /* set abort hdlr */
 if (abortval != 0) {                                    /* exception? */
@@ -387,7 +624,8 @@ intr_summ = pal_eval_intr (1);                          /* eval interrupts */
 while (reason == 0) {
 
     int32 i;
-    uint32 op, ra, rb, rc, fnc, sc, s32, t32, sgn;
+    uint32 op, ra, rb, rc, fnc, sc, s32, t32;
+    t_uint64 inst_pc;
     t_int64 s1, s2, sr;
     t_uint64 ea, dsp, rbv, res, s64, t64;
 
@@ -414,11 +652,28 @@ while (reason == 0) {
         }
 
     sim_interval = sim_interval - 1;                    /* count instr */
-    pcc_l = pcc_l + pcc_enb;
+    if (pcc_enb) {
+        if (cpu_model == ALPHA_PLATFORM_MIKASA)
+            mikasa_advance_pcc (1);
+        else
+            pcc_l = pcc_l + 1;
+        }
+    inst_pc = PC & M64;
     ir = ReadI (PC);                                    /* get instruction */
+    if (trace_postinit || trace_alloc)
+        mikasa_trace_instruction (inst_pc, trace_postinit, trace_alloc);
     op = I_GETOP (ir);                                  /* get opcode */
     ra = I_GETRA (ir);                                  /* get ra */
     rb = I_GETRB (ir);                                  /* get rb */
+
+    if ((cpu_model == ALPHA_PLATFORM_MIKASA) &&
+        (inst_pc >= 0x1B940) && (inst_pc <= 0x1B954))
+        sim_debug (MIKASA_DBG_TRACE, &mikasa_dev,
+            "MIKASA CPU pre pc=%llX ir=%08X op=%02X ra=%u rb=%u "
+            "r26=%llX r29=%llX sp=%llX\n",
+            (unsigned long long) inst_pc, ir, op, ra, rb,
+            (unsigned long long) R[26], (unsigned long long) R[29],
+            (unsigned long long) SP);
 
     if (tracing) {                                      /* trace or history? */
         if (hst_lnt) {                                  /* history enabled? */
@@ -615,7 +870,10 @@ while (reason == 0) {
     case OP_STL_C:                                      /* STL_C */
         dsp = I_GETMDSP (ir);
         ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-        if (lock_flag) WriteL (ea, R[ra]);              /* unlocking? ok */
+        if (lock_flag) {                                /* unlocking? ok */
+            WriteL (ea, R[ra]);
+            if (ra != 31) R[ra] = 1;                    /* write succeeds */
+            }
         else R[ra] = 0;                                 /* write fails */
         lock_flag = 0;                                  /* clear lock */
         break;
@@ -623,7 +881,10 @@ while (reason == 0) {
     case OP_STQ_C:                                      /* STQ_C */
         dsp = I_GETMDSP (ir);
         ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-        if (lock_flag) WriteQ (ea, R[ra]);              /* unlocking? ok */
+        if (lock_flag) {                                /* unlocking? ok */
+            WriteQ (ea, R[ra]);
+            if (ra != 31) R[ra] = 1;                    /* write succeeds */
+            }
         else R[ra] = 0;                                 /* write fails */
         lock_flag = 0;                                  /* clear lock */
         break;
@@ -632,15 +893,59 @@ while (reason == 0) {
 
     case OP_JMP:                                        /* JMP */
         PCQ_ENTRY;
+        if ((cpu_model == ALPHA_PLATFORM_MIKASA) &&
+            trace_jmp_post &&
+            (((PC >= 0xFFFFFFFF874C5D20ULL) &&
+              (PC < 0xFFFFFFFF874C5D40ULL)) ||
+             ((PC >= 0xFFFFFFFF82024000ULL) &&
+              (PC < 0xFFFFFFFF82026000ULL)) ||
+             ((inst_pc >= 0xFFFFFFFF874C5D20ULL) &&
+              (inst_pc < 0xFFFFFFFF874C5D40ULL)) ||
+             ((inst_pc >= 0xFFFFFFFF82024000ULL) &&
+              (inst_pc < 0xFFFFFFFF82026000ULL)))) {
+            sim_printf ("MIKASA JMP pre pc=%llX ir=%08X ra=%u rb=%u "
+                "rbv=%llX r26=%llX r27=%llX r29=%llX sp=%llX\n",
+                (unsigned long long) PC, ir, ra, rb,
+                (unsigned long long) R[rb],
+                (unsigned long long) R[26],
+                (unsigned long long) R[27],
+                (unsigned long long) R[29],
+                (unsigned long long) SP);
+            }
         rbv = R[rb];                                    /* in case Ra = Rb */
-        if (ra != 31) R[ra] = PC;                       /* save PC */
-        PC = rbv;                                       /* jump */
+        if (ra != 31) R[ra] = PC & ~((t_uint64) 3);     /* save PC */
+        PC = (rbv & ~((t_uint64) 3)) | (PC & 3);        /* jump */
+        if (cpu_model == ALPHA_PLATFORM_MIKASA)
+            mikasa_trace_low_pc_cpu_jump (inst_pc, ir, ra, rb, rbv, PC);
+        if ((cpu_model == ALPHA_PLATFORM_MIKASA) &&
+            trace_jmp_post &&
+            (((PC >= 0xFFFFFFFF874C5D20ULL) &&
+              (PC < 0xFFFFFFFF874C5D40ULL)) ||
+             ((PC >= 0xFFFFFFFF82024000ULL) &&
+              (PC < 0xFFFFFFFF82026000ULL)) ||
+             ((inst_pc >= 0xFFFFFFFF874C5D20ULL) &&
+              (inst_pc < 0xFFFFFFFF874C5D40ULL)) ||
+             ((inst_pc >= 0xFFFFFFFF82024000ULL) &&
+              (inst_pc < 0xFFFFFFFF82026000ULL)))) {
+            sim_printf ("MIKASA JMP post oldpc=%llX newpc=%llX ir=%08X "
+                "ra=%u rb=%u rbv=%llX r26=%llX r27=%llX r29=%llX "
+                "sp=%llX\n",
+                (unsigned long long) inst_pc, (unsigned long long) PC,
+                ir, ra, rb, (unsigned long long) rbv,
+                (unsigned long long) R[26],
+                (unsigned long long) R[27],
+                (unsigned long long) R[29],
+                (unsigned long long) SP);
+            }
         break;
 
     case OP_BR:                                         /* BR, BSR */
     case OP_BSR:
+        if (ir == 0xc3ffff78 && sim_idle_enab && R[26] == inst_pc &&
+            mikasa_vms_idle_branch (inst_pc, vms62_idle_prefix, sizeof (vms62_idle_prefix)))
+            mikasa_idle (TRUE);  /* Only deliverable interrupts wake SCH$IDLE. */
         PCQ_ENTRY;
-        if (ra != 31) R[ra] = PC;                       /* save PC */
+        if (ra != 31) R[ra] = PC & ~((t_uint64) 3);     /* save PC */
         dsp = I_GETBDSP (ir);
         PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;       /* branch */
         break;
@@ -741,6 +1046,13 @@ while (reason == 0) {
 
     case OP_BNE:                                        /* BNE */
         if (R[ra] != 0) {                               /* R != 0? */
+            if (sim_idle_enab &&
+                ((ir == 0xf63fff8a && mikasa_vms_idle_branch (inst_pc,
+                    vms73_idle_prefix_8a, sizeof (vms73_idle_prefix_8a))) ||
+                 (ir == 0xf63fff89 && R[17] == 1 && (R[23] & 1) &&
+                  mikasa_vms_idle_branch (inst_pc, vms73_idle_prefix_89,
+                                          sizeof (vms73_idle_prefix_89)))))
+                mikasa_idle (TRUE);
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
@@ -852,9 +1164,7 @@ while (reason == 0) {
             break;
 
         case 0x4D:                                      /* CMPLT */
-            sgn = Q_GETSIGN (R[ra]);                    /* get Ra sign */
-            if (sgn ^ Q_GETSIGN (rbv)) res = sgn;       /* signs diff? */
-            else res = sgn ^ (R[ra] < rbv);
+            res = (R[ra] ^ Q_SIGN) < (rbv ^ Q_SIGN);
             break;
 
         case 0x60:                                      /* ADDQ/V */
@@ -870,13 +1180,7 @@ while (reason == 0) {
             break;
 
         case 0x6D:                                      /* CMPLE */
-            if (R[ra] == rbv) res = 1;
-            else {
-                sgn = Q_GETSIGN (R[ra]);                /* get Ra sign */
-                if (sgn ^ Q_GETSIGN (rbv)) res = sgn;   /* signs diff? */
-                else res = sgn ^ (R[ra] < rbv);
-                }
-
+            res = (R[ra] ^ Q_SIGN) <= (rbv ^ Q_SIGN);
             break;
         default:
             res = R[rc];
@@ -1076,7 +1380,7 @@ while (reason == 0) {
 
         case 0x57:                                      /* INSWH */
             sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
-            res = (R[ra] & M16) >> sc;
+            res = sc ? (R[ra] & M16) >> sc : 0;
             break;
 
         case 0x5A:                                      /* EXTWH */
@@ -1091,7 +1395,7 @@ while (reason == 0) {
 
         case 0x67:                                      /* INSLH */
             sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
-            res = (R[ra] & M32) >> sc;
+            res = sc ? (R[ra] & M32) >> sc : 0;
             break;
 
         case 0x6A:                                      /* EXTLH */
@@ -1106,7 +1410,7 @@ while (reason == 0) {
 
         case 0x77:                                      /* INSQH */
             sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
-            res = R[ra] >> sc;
+            res = sc ? R[ra] >> sc : 0;
             break;
 
         case 0x7A:                                      /* EXTQH */
@@ -1547,7 +1851,8 @@ while (reason == 0) {
 
     case OP_PAL:                                        /* PAL code */
         fnc = I_GETPAL (ir);                            /* get function code */
-        if ((fnc & 0x40) || (fnc >= 0xC0))              /* out of range? */
+        if (((fnc & 0x40) || (fnc >= 0xC0)) &&          /* out of range? */
+            !mikasa_allow_extended_call_pal (fnc))
             ABORT (EXC_RSVI);
         reason = pal_proc_inst (fnc);                   /* processed externally */
         intr_summ = pal_eval_intr (1);                  /* eval interrupts */
@@ -1562,6 +1867,14 @@ while (reason == 0) {
         trap_mask = 0;
         intr_summ = pal_eval_intr (1);                  /* eval interrupts */
         }
+    if ((cpu_model == ALPHA_PLATFORM_MIKASA) &&
+        (inst_pc >= 0x1B940) && (inst_pc <= 0x1B954))
+        sim_debug (MIKASA_DBG_TRACE, &mikasa_dev,
+            "MIKASA CPU post pc=%llX next=%llX reason=%d r26=%llX "
+            "r29=%llX sp=%llX\n",
+            (unsigned long long) inst_pc, (unsigned long long) PC,
+            reason, (unsigned long long) R[26],
+            (unsigned long long) R[29], (unsigned long long) SP);
     }                                                   /* end while */
 pcc_l = pcc_l & M32;
 pcq_r->qptr = pcq_p;                                    /* update pc q ptr */
@@ -1644,10 +1957,28 @@ trap_mask = trap_mask | ((t_uint64) 1u << rc);
 return;
 }
 
+static uint32 cpu_default_module (uint32 platform)
+{
+switch (platform) {
+    case ALPHA_PLATFORM_MIKASA: return ALPHA_CPU_MIKASA_4_266;
+    case ALPHA_PLATFORM_M300X: return ALPHA_CPU_M300X;
+    default: return ALPHA_CPU_500AU;
+    }
+}
+
+static void cpu_restore_model (REG *rptr, uint32 idx, t_value prev, t_value val)
+{
+/* Older snapshots save only MODEL. New snapshots restore MODULE after it. */
+if (rptr->loc == &cpu_model)
+    cpu_module = cpu_default_module ((uint32) val);
+}
+
 /* Reset */
 
 t_stat cpu_reset (DEVICE *dptr)
 {
+mikasa_pcc_fraction = 0;
+sim_vm_reg_update = &cpu_restore_model;
 R[31] = 0;
 FR[31] = 0;
 pal_mode = 1;
@@ -1670,7 +2001,51 @@ return SCPE_OK;
 
 t_stat cpu_boot (int32 unitno, DEVICE *dptr)
 {
+switch (cpu_model) {
+
+    case ALPHA_PLATFORM_M300X:
+        return sim_messagef (SCPE_NOFNC, "M300X: native firmware bootstrap is not implemented\n");
+    case ALPHA_PLATFORM_MIKASA:
+        return mikasa_boot_rom (unitno);
+
+    default:
+        break;
+        }
 return SCPE_ARG;
+}
+
+/* CPU model */
+
+const ALPHA_CPU_PROFILE *alpha_cpu_get_profile (void)
+{
+if (cpu_module < sizeof (cpu_profiles) / sizeof (cpu_profiles[0]) &&
+    cpu_profiles[cpu_module].platform == cpu_model)
+    return &cpu_profiles[cpu_module];
+return &cpu_profiles[cpu_default_module (cpu_model)];
+}
+
+t_stat cpu_set_model (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+const ALPHA_CPU_PROFILE *profile;
+
+if ((val < 0) || ((size_t) val >= sizeof (cpu_profiles) / sizeof (cpu_profiles[0])))
+    return SCPE_ARG;
+cpu_module = (uint32) val;
+profile = &cpu_profiles[cpu_module];
+cpu_model = profile->platform;
+impl_ver = profile->implementation;
+arch_mask = profile->architecture_mask;
+return SCPE_OK;
+}
+
+t_stat cpu_show_model (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+const ALPHA_CPU_PROFILE *profile = alpha_cpu_get_profile ();
+
+fprintf (st, "%s%s (%s, %u Hz)\n", profile->name,
+    (profile->platform == ALPHA_PLATFORM_MIKASA) ? " Mikasa" : "",
+    profile->architecture, profile->frequency_hz);
+return SCPE_OK;
 }
 
 /* Memory examine */

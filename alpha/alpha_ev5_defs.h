@@ -55,7 +55,7 @@
 #define VA_GETOFF(x)    (((uint32) (x)) & VA_M_OFF)
 #define VA_GETVPN(x)    (((uint32) ((x) >> VA_V_VPN)) & VA_M_VPN)
 #define VA_GETSEXT(x)   (((uint32) ((x) >> VA_V_SEXT)) & VA_M_SEXT)
-#define PHYS_ADDR(p,v)  (((((t_uint64) (p)) < VA_N_OFF) | VA_GETOFF (v)) & EV5_PA_MASK)
+#define PHYS_ADDR(p,v)  (((((t_uint64) (p)) << VA_N_OFF) | VA_GETOFF (v)) & EV5_PA_MASK)
 
 /* 43b and 32b superpages - present in all implementations */
 
@@ -86,6 +86,10 @@ typedef struct {
     uint32                      pfn;                    /* pfn */
     uint32                      pte;                    /* swre/pte */
     } TLBENT;
+
+#define TLB_PHYS_ADDR(t,v) \
+    (((((t_uint64) ((t)->pfn | (VA_GETVPN (v) & (t)->gh_mask))) << \
+    VA_N_OFF) | VA_GETOFF (v)) & EV5_PA_MASK)
 
 /* Register shadow */
 
@@ -159,7 +163,7 @@ typedef struct {
 
 /* Internal registers */
 
-#define PALTEMP_SIZE            24
+#define PALTEMP_SIZE            32
 
 enum ev5_internal_reg {
     ISR = 0x100, ITB_TAG, ITB_PTE, ITB_ASN,
@@ -411,6 +415,8 @@ enum ev5_internal_reg {
 
 void tlb_ia (uint32 flags);
 void tlb_is (t_uint64 va, uint32 flags);
+t_stat tlb_reset (DEVICE *dptr);
+uint32 tlb_set_cm (int32 cm);
 void itlb_set_asn (uint32 asn);
 void itlb_set_cm (uint32 mode);
 void itlb_set_spage (uint32 spage);
@@ -419,6 +425,7 @@ TLBENT *itlb_load (uint32 vpn, t_uint64 pte);
 t_uint64 itlb_read (void);
 void dtlb_set_asn (uint32 asn);
 void dtlb_set_cm (uint32 mode);
+t_uint64 alpha_sp43_address (t_uint64 va);
 void dtlb_set_spage (uint32 spage);
 TLBENT *dtlb_lookup (uint32 vpn);
 TLBENT *dtlb_load (uint32 vpn, t_uint64 pte);

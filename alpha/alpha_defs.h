@@ -57,6 +57,7 @@
 #define STOP_KSNV       4                               /* kernel stk inval */
 #define STOP_INVABO     5                               /* invalid abort code */
 #define STOP_MME        6                               /* console mem mgt error */
+#define STOP_BUGCHK     7                               /* VMS/APB bugcheck PAL */
 
 /* Bit patterns */
 
@@ -83,6 +84,38 @@
 #define IMPLV_EV5       0x1                             /* EV5 (21164) */
 #define IMPLV_EV6       0x2                             /* EV6 (21264) */
 #define IMPLV_EV7       0x3                             /* EV7 (21364) */
+
+#define ALPHA_PLATFORM_500AU        0
+#define ALPHA_PLATFORM_MIKASA       1
+#define ALPHA_PLATFORM_M300X        2
+
+extern uint32 cpu_model;
+t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length);
+t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length);
+
+/* The PAL and MMU select the platform independently of the CPU module. */
+#define ALPHA_MODEL_500AU           ALPHA_PLATFORM_500AU
+#define ALPHA_MODEL_MIKASA_4_266    ALPHA_PLATFORM_MIKASA
+
+typedef struct {
+    const char *name;
+    const char *architecture;
+    uint32 platform;
+    uint32 implementation;
+    uint32 architecture_mask;
+    uint32 frequency_hz;
+    t_uint64 hwrpb_cpu_type;
+    uint32 hwrpb_cpu_variant;
+    uint32 srm_cpu_version;
+    uint32 dc_stat_chip_id;
+    } ALPHA_CPU_PROFILE;
+
+#define MIKASA_CLOCK_TMR 0
+void mikasa_idle (t_bool respect_ipl);
+extern t_bool mikasa_reference_boot_active;
+void mikasa_refresh_trace_flags (void);
+void mikasa_refresh_mmu_trace_flags (void);
+const ALPHA_CPU_PROFILE *alpha_cpu_get_profile (void);
 
 /* Instruction formats */
 
@@ -379,11 +412,13 @@ typedef struct {                                        /* device info block */
     uint32              ipl;
     } DIB;
 
-/* Interrupt system - 6 levels in EV4 and EV6, 4 in EV5 - software expects 4 */
+/* Interrupt system - 6 levels in EV4 and EV6, 4 in EV5 */
 
-#define IPL_HMAX        0x17                            /* highest hwre level */
+#define IPL_HMAX        0x19                            /* highest hwre level */
 #define IPL_HMIN        0x14                            /* lowest hwre level */
 #define IPL_HLVL        (IPL_HMAX - IPL_HMIN + 1)       /* # hardware levels */
+#define MIKASA_RTC_HWRE_LEVEL 4
+#define MIKASA_VMS_CLOCK_IPL 22
 #define IPL_SMAX        0x0F                            /* highest swre level */
 
 /* Macros */
@@ -429,6 +464,14 @@ enum opcodes {
 /* Function prototypes */
 
 uint32 ReadI (t_uint64 va);
+void mikasa_trace_boot_fetch (t_uint64 va, t_uint64 pa);
+t_bool mikasa_read_boot_fetch_word (t_uint64 pa, uint32 *insn);
+void mikasa_imb_boot_icache (void);
+t_bool mikasa_allow_extended_call_pal (uint32 fnc);
+t_bool mikasa_read_pal_rom_word (t_uint64 pa, uint32 *insn);
+t_uint64 mikasa_pal_live_hirr (void);
+void mikasa_palbase_changed (t_uint64 palbase);
+void mikasa_sync_pal_rom_shadow (void);
 t_uint64 ReadB (t_uint64 va);
 t_uint64 ReadW (t_uint64 va);
 t_uint64 ReadL (t_uint64 va);
@@ -440,6 +483,8 @@ INLINE t_uint64 ReadPW (t_uint64 pa);
 INLINE t_uint64 ReadPL (t_uint64 pa);
 INLINE t_uint64 ReadPQ (t_uint64 pa);
 t_bool ReadIO (t_uint64 pa, t_uint64 *val, uint32 lnt);
+t_uint64 trans_d (t_uint64 va, uint32 acc);
+void WriteTranslatedB (t_uint64 va, t_uint64 raw_pa, t_uint64 dat);
 void WriteB (t_uint64 va, t_uint64 dat);
 void WriteW (t_uint64 va, t_uint64 dat);
 void WriteL (t_uint64 va, t_uint64 dat);

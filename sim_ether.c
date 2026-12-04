@@ -730,20 +730,43 @@ void ethq_remove(ETH_QUE* que)
 
 void ethq_insert_data(ETH_QUE* que, int32 type, const uint8 *data, int used, size_t len, size_t crc_len, const uint8 *crc_data, int32 status)
 {
-  struct eth_item* item;
+  size_t size = MAX (len, crc_len);
+  int tail = que->count ? que->tail + 1 : 0;
+  struct eth_item *item;
+  uint8 *dest;
 
-  /* if queue empty, set pointers to beginning */
-  if (!que->count) {
+  if (tail == que->max)
+    tail = 0;
+  item = &que->item[tail];
+  dest = item->packet.msg;
+
+  if (size > sizeof (item->packet.msg)) {
+    dest = (uint8 *)realloc (item->packet.oversize, size);
+    if (dest == NULL) {
+      ++que->loss;
+      return;
+      }
+    item->packet.oversize = dest;
+    }
+
+  /* A separately supplied CRC is not part of the input frame buffer. */
+  if (crc_data && crc_len > len) {
+    memcpy (dest, data, len);
+    memcpy (dest + len, crc_data, crc_len - len);
+    }
+  else
+    memcpy (dest, data, size);
+
+  if (dest == item->packet.msg && item->packet.oversize) {
+    free (item->packet.oversize);
+    item->packet.oversize = NULL;
+    }
+
+  if (!que->count)
     que->head = 0;
-    que->tail = -1;
-  }
-
-  /* find new tail of the circular queue */
-  if (++que->tail == que->max)
-    que->tail = 0;
+  que->tail = tail;
   if (++que->count > que->max) {
     que->count = que->max;
-    /* lose oldest packet */
     if (++que->head == que->max)
       que->head = 0;
     que->loss++;
@@ -751,23 +774,10 @@ void ethq_insert_data(ETH_QUE* que, int32 type, const uint8 *data, int used, siz
   if (que->count > que->high)
     que->high = que->count;
 
-  /* set information in (new) tail item */
-  item = &que->item[que->tail];
   item->type = type;
   item->packet.len = len;
   item->packet.used = used;
   item->packet.crc_len = crc_len;
-  if (MAX (len, crc_len) <= sizeof (item->packet.msg)) {
-    memcpy(item->packet.msg, data, ((len > crc_len) ? len : crc_len));
-    if (crc_data && (crc_len > len))
-      memcpy(&item->packet.msg[len], crc_data, ETH_CRC_SIZE);
-    }
-  else {
-    item->packet.oversize = (uint8 *)realloc (item->packet.oversize, ((len > crc_len) ? len : crc_len));
-    memcpy(item->packet.oversize, data, ((len > crc_len) ? len : crc_len));
-    if (crc_data && (crc_len > len))
-      memcpy(&item->packet.oversize[len], crc_data, ETH_CRC_SIZE);
-    }
   item->packet.status = status;
 }
 
@@ -1981,6 +1991,7 @@ sim_debug(dev->dbit, dev->dptr, "Reader Thread Starting\n");
 sim_os_set_thread_priority (PRIORITY_ABOVE_NORMAL);
 
 while (dev->handle) {
+  t_bool stopping;
 #if defined (_WIN32)
   if (dev->eth_api == ETH_API_PCAP) {
     if (WAIT_OBJECT_0 == WaitForSingleObject (hWait, 250))
@@ -2012,6 +2023,11 @@ while (dev->handle) {
     if (sel_ret < 0 && errno != EINTR)
       break;
     }
+  pthread_mutex_lock (&dev->writer_lock);
+  stopping = dev->stopping;
+  pthread_mutex_unlock (&dev->writer_lock);
+  if (stopping)
+    break;
   if (sel_ret > 0) {
     if (!dev->handle)
       break;
@@ -2144,37 +2160,28 @@ sim_os_set_thread_priority (PRIORITY_ABOVE_NORMAL);
 sim_debug(dev->dbit, dev->dptr, "Writer Thread Starting\n");
 
 pthread_mutex_lock (&dev->writer_lock);
-while (dev->handle) {
-  pthread_cond_wait (&dev->writer_cond, &dev->writer_lock);
-  while (NULL != (request = dev->write_requests)) {
-    if (dev->handle == NULL)      /* Shutting down? */
-      break;
-    /* Pull buffer off request list */
-    dev->write_requests = request->next;
-    pthread_mutex_unlock (&dev->writer_lock);
-
-    if (dev->throttle_delay != ETH_THROT_DISABLED_DELAY) {
-      uint32 packet_delta_time = sim_os_msec() - dev->throttle_packet_time;
-      dev->throttle_events <<= 1;
-      dev->throttle_events += (packet_delta_time < dev->throttle_time) ? 1 : 0;
-      if ((dev->throttle_events & dev->throttle_mask) == dev->throttle_mask) {
-        sim_os_ms_sleep (dev->throttle_delay);
-        ++dev->throttle_count;
-        }
-      dev->throttle_packet_time = sim_os_msec();
-      }
-    dev->write_status = _eth_write(dev, &request->packet, NULL);
-
-    pthread_mutex_lock (&dev->writer_lock);
-    /* Put buffer on free buffer list */
-    request->next = dev->write_buffers;
-    dev->write_buffers = request;
-    request = NULL;
+while (dev->handle && !dev->stopping) {
+  request = dev->write_requests;
+  if (request == NULL) {
+    pthread_cond_wait (&dev->writer_cond, &dev->writer_lock);
+    continue;
     }
-  }
-/* If we exited these loops with a request allocated, */
-/* avoid buffer leaking by putting it on free buffer list */
-if (request) {
+  /* Pull buffer off request list */
+  dev->write_requests = request->next;
+  pthread_mutex_unlock (&dev->writer_lock);
+  if (dev->throttle_delay != ETH_THROT_DISABLED_DELAY) {
+    uint32 packet_delta_time = sim_os_msec() - dev->throttle_packet_time;
+    dev->throttle_events <<= 1;
+    dev->throttle_events += (packet_delta_time < dev->throttle_time) ? 1 : 0;
+    if ((dev->throttle_events & dev->throttle_mask) == dev->throttle_mask) {
+      sim_os_ms_sleep (dev->throttle_delay);
+      ++dev->throttle_count;
+      }
+    dev->throttle_packet_time = sim_os_msec();
+    }
+  dev->write_status = _eth_write(dev, &request->packet, NULL);
+  pthread_mutex_lock (&dev->writer_lock);
+  /* Put buffer on free buffer list */
   request->next = dev->write_buffers;
   dev->write_buffers = request;
   }
@@ -2462,6 +2469,15 @@ else { /* !tap: */
           return SCPE_OPENERR;
           }
 #endif
+#if defined (__linux__) && defined (USE_READER_THREAD)
+        /* select() readiness can go stale before dispatch, for instance when
+           a filter changes. Keep the read bounded even on a silent link. */
+        if (pcap_setnonblock ((pcap_t *)*handle, 1, errbuf) < 0) {
+          pcap_close ((pcap_t *)*handle);
+          *handle = NULL;
+          return SCPE_OPENERR;
+          }
+#endif
 #if !defined (USE_READER_THREAD)
 #ifdef USE_SETNONBLOCK
         /* set ethernet device non-blocking so pcap_dispatch() doesn't hang */
@@ -2670,18 +2686,15 @@ SOCKET pcap_fd;
 /* make sure device exists */
 if (!dev) return SCPE_UNATT;
 
-/* close the device */
-pcap_fd = dev->fd_handle;                   /* save handle to possibly close later */
-pcap = (pcap_t *)dev->handle;
-dev->handle = NULL;
-dev->fd_handle = 0;
-dev->have_host_nic_phy_addr = 0;
-
 #if defined (USE_READER_THREAD)
-pthread_join (dev->reader_thread, NULL);
-pthread_mutex_destroy (&dev->lock);
+/* Keep the transport valid until both workers have finished using it. */
+pthread_mutex_lock (&dev->writer_lock);
+dev->stopping = TRUE;
 pthread_cond_signal (&dev->writer_cond);
+pthread_mutex_unlock (&dev->writer_lock);
+pthread_join (dev->reader_thread, NULL);
 pthread_join (dev->writer_thread, NULL);
+pthread_mutex_destroy (&dev->lock);
 pthread_mutex_destroy (&dev->self_lock);
 pthread_mutex_destroy (&dev->writer_lock);
 pthread_cond_destroy (&dev->writer_cond);
@@ -2699,6 +2712,11 @@ if (1) {
 ethq_destroy (&dev->read_queue);         /* release FIFO queue */
 #endif
 
+pcap = (pcap_t *)dev->handle;
+pcap_fd = dev->fd_handle;
+dev->handle = NULL;
+dev->fd_handle = 0;
+dev->have_host_nic_phy_addr = 0;
 _eth_close_port (dev->eth_api, pcap, pcap_fd);
 sim_messagef (SCPE_OK, "Eth: closed %s\n", dev->name);
 

@@ -228,6 +228,9 @@ typedef struct RTC {
     t_bool clock_catchup_eligible;  /* clock tick catchup eligible */
     uint32 clock_time_idled;        /* total time idled */
     uint32 clock_time_idled_last;   /* total time idled as of the previous second */
+    double idle_credit_us;          /* excess host time at last event boundary */
+    double idle_fraction_us;        /* partial millisecond for statistics */
+    double idle_last_gtime;         /* last event-deadline idle in simulation time */
     uint32 clock_calib_skip_idle;   /* Calibrations skipped due to idling */
     uint32 clock_calib_gap2big;     /* Calibrations skipped Gap Too Big */
     uint32 clock_calib_backwards;   /* Calibrations skipped Clock Running Backwards */
@@ -293,11 +296,25 @@ return sim_os_sleep_min_ms;
 #endif /* defined(MS_MIN_GRANULARITY) && (MS_MIN_GRANULARITY != 1) */
 
 #if defined(SIM_ASYNCH_IO)
+static t_bool sim_idle_cond_wait (const struct timespec *end_time)
+{
+t_bool timedout = FALSE;
+pthread_mutex_lock (&sim_asynch_lock);
+sim_idle_wait = TRUE;
+if (pthread_cond_timedwait (&sim_asynch_wake, &sim_asynch_lock, end_time))
+    timedout = TRUE;
+else
+    sim_asynch_check = 0;                 /* force check of asynch queue now */
+sim_idle_wait = FALSE;
+pthread_mutex_unlock (&sim_asynch_lock);
+return !timedout;
+}
+
 uint32 sim_idle_ms_sleep (unsigned int msec)
 {
 struct timespec start_time, end_time, done_time, delta_time;
 uint32 delta_ms;
-t_bool timedout = FALSE;
+t_bool awakened;
 
 clock_gettime(CLOCK_REALTIME, &start_time);
 end_time = start_time;
@@ -307,16 +324,9 @@ if (end_time.tv_nsec >= 1000000000) {
   end_time.tv_sec += end_time.tv_nsec/1000000000;
   end_time.tv_nsec = end_time.tv_nsec%1000000000;
   }
-pthread_mutex_lock (&sim_asynch_lock);
-sim_idle_wait = TRUE;
-if (pthread_cond_timedwait (&sim_asynch_wake, &sim_asynch_lock, &end_time))
-    timedout = TRUE;
-else
-    sim_asynch_check = 0;                 /* force check of asynch queue now */
-sim_idle_wait = FALSE;
-pthread_mutex_unlock (&sim_asynch_lock);
+awakened = sim_idle_cond_wait (&end_time);
 clock_gettime(CLOCK_REALTIME, &done_time);
-if (!timedout) {
+if (awakened) {
     AIO_UPDATE_QUEUE;
     }
 sim_timespec_diff (&delta_time, &done_time, &start_time);
@@ -825,6 +835,8 @@ rtc->calib_tick_time_tot += rtc->calib_tick_time;
 rtc->calib_tick_time = 0;
 rtc->clock_catchup_pending = FALSE;
 rtc->clock_catchup_eligible = FALSE;
+rtc->idle_credit_us = 0;
+rtc->idle_last_gtime = rtc->gtime;
 rtc->clock_catchup_ticks_tot += rtc->clock_catchup_ticks;
 rtc->clock_catchup_ticks = 0;
 rtc->clock_catchup_ticks_curr = 0;
@@ -1542,26 +1554,26 @@ return SCPE_OK;
         w = ms_to_wait / ms_per_wait
 */
 
-t_bool sim_idle (uint32 tmr, int sin_cyc)
+static RTC *sim_idle_timer (uint32 tmr, int sin_cyc)
 {
-uint32 w_ms, w_idle, act_ms;
-int32 act_cyc;
-static t_bool in_nowait = FALSE;
-double cyc_since_idle;
-RTC *rtc = &rtcs[tmr];
+RTC *rtc;
 
-if (rtc->hz == 0)                                       /* specified timer is not running? */
-    tmr = sim_calb_tmr;                                 /* use calibrated timer instead */
+if ((tmr <= SIM_NTIMERS) && (rtcs[tmr].hz == 0))
+    tmr = sim_calb_tmr;                         /* Use the calibrated timer. */
+if (tmr > SIM_NTIMERS) {
+    sim_interval -= sin_cyc;
+    return NULL;
+    }
 rtc = &rtcs[tmr];
 if (rtc->clock_catchup_pending) {                       /* Catchup clock tick pending due to ack? */
     sim_debug (DBG_TIK, &sim_timer_dev, "sim_idle(tmr=%d, sin_cyc=%d) - accelerating pending catch-up tick before idling %s\n", tmr, sin_cyc, sim_uname (rtc->clock_unit));
     sim_activate_abs (&sim_timer_units[tmr], 0);
     sim_interval -= sin_cyc;
-    return FALSE;
+    return NULL;
     }
 if (_rtcn_tick_catchup_check (rtc, -1)) {               /* Check for slow clock tick? */
     sim_interval -= sin_cyc;
-    return FALSE;
+    return NULL;
     }
 if ((!sim_idle_enab)                             ||     /* idling disabled */
     ((sim_clock_queue == QUEUE_LIST_END) &&             /* or clock queue empty? */
@@ -1574,8 +1586,97 @@ if ((!sim_idle_enab)                             ||     /* idling disabled */
                                                                                                                      ((sim_clock_queue != QUEUE_LIST_END) ? sim_uname (sim_clock_queue) :
                                                                                                                                                             "")), rtc->elapsed, rtc->ticks, rtc->hz);
     sim_interval -= sin_cyc;
-    return FALSE;
+    return NULL;
     }
+return rtc;
+}
+
+static double sim_idle_timestamp (void)
+{
+#if defined(CLOCK_MONOTONIC) && !defined(NEED_CLOCK_GETTIME)
+struct timespec now;
+
+if (clock_gettime (CLOCK_MONOTONIC, &now) == 0)
+    return _timespec_to_double (&now);
+#endif
+return sim_timenow_double ();
+}
+
+/* Return the number of instruction intervals advanced, stopping at the first
+   scheduled event. A processor with a free-running cycle counter can account
+   for these intervals even though it retired no instructions during the wait. */
+int32 sim_idle_until_event (uint32 tmr)
+{
+RTC *rtc = sim_idle_timer (tmr, 0);
+double rate, interval_us, elapsed_us, start;
+uint32 wait_us, whole_ms;
+int32 cycles;
+#if defined(SIM_ASYNCH_IO)
+t_bool awakened = FALSE;
+#endif
+
+if (!rtc || (sim_interval <= 0) || (sim_clock_queue == QUEUE_LIST_END))
+    return 0;
+rate = (double)rtc->currd * rtc->hz;
+if (rate <= 0)
+    return 0;
+interval_us = 1000000.0 * sim_interval / rate;
+/* Carry a short oversleep into the next wait so the host scheduler's wakeup
+   latency is not added to every period of a fast device clock. */
+if ((sim_gtime () - rtc->idle_last_gtime) > rtc->currd)
+    rtc->idle_credit_us = 0;
+wait_us = (uint32)MIN (1000000.0, MAX (0.0, interval_us - rtc->idle_credit_us));
+start = sim_idle_timestamp ();
+if (wait_us) {
+#if defined(SIM_ASYNCH_IO)
+    struct timespec end_time;
+    clock_gettime (CLOCK_REALTIME, &end_time);
+    end_time.tv_nsec += (long)(wait_us % 1000000) * 1000L;
+    end_time.tv_sec += wait_us / 1000000 + end_time.tv_nsec / 1000000000L;
+    end_time.tv_nsec %= 1000000000L;
+    awakened = sim_idle_cond_wait (&end_time);
+#elif defined(_WIN32) || defined(HAVE_WINMM) || defined(VMS)
+    if (wait_us < 1000 && sim_idle_rate_ms != 1)
+        return 0;
+    sim_os_ms_sleep ((wait_us + 999) / 1000);
+#else
+    struct timespec delay;
+    delay.tv_sec = wait_us / 1000000;
+    delay.tv_nsec = (long)(wait_us % 1000000) * 1000L;
+    nanosleep (&delay, NULL);
+#endif
+    }
+elapsed_us = (sim_idle_timestamp () - start) * 1000000.0;
+elapsed_us = MAX (elapsed_us, 0.0);
+if (elapsed_us > 2000000.0)   /* Discard a host suspend or clock step. */
+    elapsed_us = wait_us;
+rtc->idle_fraction_us += elapsed_us;
+whole_ms = (uint32)(rtc->idle_fraction_us / 1000.0);
+rtc->clock_time_idled += whole_ms;
+rtc->idle_fraction_us -= whole_ms * 1000.0;
+elapsed_us += rtc->idle_credit_us;
+cycles = (int32)MIN ((double)MAX (sim_interval, 0), elapsed_us * rate / 1000000.0);
+sim_interval -= cycles;
+rtc->idle_credit_us = MIN (interval_us, MAX (0.0, elapsed_us - cycles * 1000000.0 / rate));
+rtc->idle_last_gtime = sim_gtime ();
+#if defined(SIM_ASYNCH_IO)
+if (awakened) {
+    AIO_UPDATE_QUEUE;
+    }
+#endif
+return cycles;
+}
+
+t_bool sim_idle (uint32 tmr, int sin_cyc)
+{
+uint32 w_ms, w_idle, act_ms;
+int32 act_cyc;
+static t_bool in_nowait = FALSE;
+double cyc_since_idle;
+RTC *rtc = sim_idle_timer (tmr, sin_cyc);
+
+if (!rtc)
+    return FALSE;
 /*
    When a simulator is in an instruction path (or under other conditions
    which would indicate idling), the countdown of sim_interval may not

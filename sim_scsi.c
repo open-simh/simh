@@ -542,6 +542,11 @@ else if (bus->phase == SCSI_DATO) {
     }
 }
 
+/* Fixed disk read/write error recovery parameters (page 01h). */
+const uint8 scsi_disk_error_recovery_page[12] = {
+    0x01, 0x0A, 0x26, 8, 0x78, 0, 0, 0, 8, 0, 0, 0
+    };
+
 /* Mode Sense common fields */
 
 void scsi_mode_sense (SCSI_BUS *bus, uint8 *data, uint32 len)
@@ -563,18 +568,9 @@ bus->buf[bus->buf_b++] = (dev->block_size >> 8) & 0xFF;
 bus->buf[bus->buf_b++] = (dev->block_size >> 0) & 0xFF;
 
 if ((pc == 0x1) || (pc == 0x3F)) {
-    bus->buf[bus->buf_b++] = 0x1;                       /* R/W error recovery page */
-    bus->buf[bus->buf_b++] = 0xA;                       /* page length */
-    bus->buf[bus->buf_b++] = 0x26;                      /* TB, PER, DTE */
-    bus->buf[bus->buf_b++] = 0x8;                       /* read retry count */
-    bus->buf[bus->buf_b++] = 0x78;                      /* correction span */
-    bus->buf[bus->buf_b++] = 0;
-    bus->buf[bus->buf_b++] = 0;
-    bus->buf[bus->buf_b++] = 0;
-    bus->buf[bus->buf_b++] = 0x8;                       /* write retry count */
-    bus->buf[bus->buf_b++] = 0;
-    bus->buf[bus->buf_b++] = 0;
-    bus->buf[bus->buf_b++] = 0;
+    memcpy (bus->buf + bus->buf_b, scsi_disk_error_recovery_page,
+        sizeof (scsi_disk_error_recovery_page));
+    bus->buf_b += sizeof (scsi_disk_error_recovery_page);
     }
 if ((pc == 0x2) || (pc == 0x3F)) {
     bus->buf[bus->buf_b++] = 0x2;                       /* disconnect-reconnect page */

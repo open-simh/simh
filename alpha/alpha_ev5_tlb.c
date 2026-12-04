@@ -50,9 +50,9 @@
 
 #include "alpha_defs.h"
 #include "alpha_ev5_defs.h"
+#include "alpha_ev4_state.h"
+#include <stdlib.h>
 
-#define ITLB_SORT       qsort (itlb, ITLB_SIZE, sizeof (TLBENT), &tlb_comp);
-#define DTLB_SORT       qsort (dtlb, DTLB_SIZE, sizeof (TLBENT), &tlb_comp);
 #define TLB_ESIZE       (sizeof (TLBENT)/sizeof (uint32))
 #define MM_RW(x)        (((x) & PTE_FOW)? EXC_W: EXC_R)
 
@@ -76,12 +76,18 @@ uint32 cm_macc = ACC_M (MODE_K);
 
 extern t_uint64 p1;
 extern jmp_buf save_env;
+extern uint32 cpu_model;
+extern t_bool mikasa_sysboot_translate_bootstrap_va (t_uint64 va,
+    t_uint64 *pa);
+extern t_bool mikasa_sysboot_translate_vms_sp32_va (t_uint64 va,
+    t_uint64 *pa);
 
 uint32 mm_exc (uint32 macc);
 void tlb_inval (TLBENT *tlbp);
 t_stat itlb_reset (void);
 t_stat dtlb_reset (void);
-int tlb_comp (const void *e1, const void *e2);
+static t_bool tlb_precedes (const TLBENT *a, const TLBENT *b);
+static void tlb_sort (TLBENT *entries, uint32 count);
 t_stat tlb_reset (DEVICE *dptr);
 
 /* TLB data structures
@@ -125,27 +131,63 @@ DEVICE tlb_dev = {
         pa      =       translation buffer index
 */
 
+/* EV4 passes VA<33:0> to the bus. EV5 has 40 physical address bits. */
+t_uint64 alpha_sp43_address (t_uint64 va)
+{
+return va & ((cpu_model == ALPHA_MODEL_MIKASA_4_266) ?
+    0x3FFFFFFFFULL : SP43_MASK);
+}
+
+static TLBENT *itlb_search (uint32 vpn);
+static TLBENT *dtlb_search (uint32 vpn);
+
+/* Keep mini-TLB hits inlineable in trans_i and trans_d. */
+
+TLBENT *itlb_lookup (uint32 vpn)
+{
+if (vpn == i_mini_tlb.tag)
+    return &i_mini_tlb;
+return itlb_search (vpn);
+}
+
+TLBENT *dtlb_lookup (uint32 vpn)
+{
+if (vpn == d_mini_tlb.tag)
+    return &d_mini_tlb;
+return dtlb_search (vpn);
+}
+
 t_uint64 trans_i (t_uint64 va)
 {
 uint32 va_sext = VA_GETSEXT (va);
 uint32 vpn = VA_GETVPN (va);
 TLBENT *tlbp;
+t_uint64 pa;
 
 if ((va_sext != 0) && (va_sext != VA_M_SEXT))           /* invalid virt addr? */
     ABORT1 (va, EXC_BVA + EXC_E);
 if ((itlb_spage & SPEN_43) && VPN_GETSP43 (vpn) == 2) { /* 43b superpage? */
     if (itlb_cm != MODE_K) ABORT1 (va, EXC_ACV + EXC_E);
-    return (va & SP43_MASK);
+    return alpha_sp43_address (va);
     }
 if ((itlb_spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)) {
     if (itlb_cm != MODE_K) ABORT1 (va, EXC_ACV + EXC_E);
     return (va & SP32_MASK);                            /* 32b superpage? */
     }
-if (!(tlbp = itlb_lookup (vpn)))                        /* lookup vpn; miss? */
+if (!(tlbp = itlb_lookup (vpn))) {                      /* lookup vpn; miss? */
+    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+        mikasa_sysboot_translate_bootstrap_va (va, &pa))
+        return pa;
     ABORT1 (va, EXC_TBM + EXC_E);                       /* abort reference */
-if (cm_eacc & ~tlbp->pte)                               /* check access */
+    }
+if (cm_eacc & ~tlbp->pte) {                             /* check access */
+    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+        ((tlbp->pte & PTE_V) == 0) &&
+        mikasa_sysboot_translate_bootstrap_va (va, &pa))
+        return pa;
     ABORT1 (va, mm_exc (cm_eacc & ~tlbp->pte) | EXC_E);
-return PHYS_ADDR (tlbp->pfn, va);                       /* return phys addr */
+    }
+return TLB_PHYS_ADDR (tlbp, va);                        /* return phys addr */
 }
 
 t_uint64 trans_d (t_uint64 va, uint32 acc)
@@ -153,22 +195,43 @@ t_uint64 trans_d (t_uint64 va, uint32 acc)
 uint32 va_sext = VA_GETSEXT (va);
 uint32 vpn = VA_GETVPN (va);
 TLBENT *tlbp;
+t_uint64 pa;
 
 if ((va_sext != 0) && (va_sext != VA_M_SEXT))           /* invalid virt addr? */
     ABORT1 (va, EXC_BVA + MM_RW (acc));
 if ((dtlb_spage & SPEN_43) && (VPN_GETSP43 (vpn) == 2)) {
     if (dtlb_cm != MODE_K) ABORT1 (va, EXC_ACV + MM_RW (acc));
-    return (va & SP43_MASK);                            /* 43b superpage? */
+    return alpha_sp43_address (va);
     }
 if ((dtlb_spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)) {
     if (dtlb_cm != MODE_K) ABORT1 (va, EXC_ACV + MM_RW (acc));
+    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+        (va >= 0xFFFFFFFF80814000ULL) && (va < 0xFFFFFFFF80814200ULL) &&
+        (getenv ("MIKASA_TRACE_SP32_TRANSLATE") != NULL)) {
+        fprintf (stderr,
+            "MIKASA SP32 trans_d va=%llX acc=%X sp32_pa=%llX\n",
+            (unsigned long long) va, acc,
+            (unsigned long long) (va & SP32_MASK));
+        }
+    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+        mikasa_sysboot_translate_vms_sp32_va (va, &pa))
+        return pa;
     return (va & SP32_MASK);                            /* 32b superpage? */
     }
-if (!(tlbp = dtlb_lookup (vpn)))                        /* lookup vpn; miss? */
+if (!(tlbp = dtlb_lookup (vpn))) {                      /* lookup vpn; miss? */
+    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+        mikasa_sysboot_translate_bootstrap_va (va, &pa))
+        return pa;
     ABORT1 (va, EXC_TBM + MM_RW (acc));                 /* abort reference */
-if (acc & ~tlbp->pte)                                   /* check access */
+    }
+if (acc & ~tlbp->pte) {                                 /* check access */
+    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+        ((tlbp->pte & PTE_V) == 0) &&
+        mikasa_sysboot_translate_bootstrap_va (va, &pa))
+        return pa;
     ABORT1 (va, mm_exc (acc & ~tlbp->pte) | MM_RW (acc));
-return PHYS_ADDR (tlbp->pfn, va);                       /* return phys addr */
+    }
+return TLB_PHYS_ADDR (tlbp, va);                        /* return phys addr */
 }
 
 /* Generate a memory management error code, based on the access check bits not
@@ -195,18 +258,26 @@ void tlb_is (t_uint64 va, uint32 flags)
 {
 uint32 va_sext = VA_GETSEXT (va);
 uint32 vpn = VA_GETVPN (va);
-TLBENT *itlbp, *dtlbp;
+uint32 i;
 
 if ((va_sext != 0) && (va_sext != VA_M_SEXT)) return;
-if ((flags & TLB_CI) && (itlbp = itlb_lookup (vpn))) {
-    tlb_inval (itlbp);
+if (flags & TLB_CI) {
+    for (i = 0; i < ITLB_SIZE; i++) {
+        if (((flags & TLB_CA) || (itlb_asn == itlb[i].asn)) &&
+            (((vpn ^ itlb[i].tag) & ~(uint32) itlb[i].gh_mask) == 0))
+            tlb_inval (&itlb[i]);
+        }
     tlb_inval (&i_mini_tlb);
-    ITLB_SORT;
+    tlb_sort (itlb, ITLB_SIZE);
     }
-if ((flags & TLB_CD) && (dtlbp = dtlb_lookup (vpn))) {
-    tlb_inval (dtlbp);
+if (flags & TLB_CD) {
+    for (i = 0; i < DTLB_SIZE; i++) {
+        if (((flags & TLB_CA) || (dtlb_asn == dtlb[i].asn)) &&
+            (((vpn ^ dtlb[i].tag) & ~(uint32) dtlb[i].gh_mask) == 0))
+            tlb_inval (&dtlb[i]);
+        }
     tlb_inval (&d_mini_tlb);
-    DTLB_SORT;
+    tlb_sort (dtlb, DTLB_SIZE);
     }
 return;
 }
@@ -227,25 +298,24 @@ if (flags & TLB_CI) {
         if (!(itlb[i].pte & PTE_ASM)) tlb_inval (&itlb[i]);
         }
     tlb_inval (&i_mini_tlb);
-    ITLB_SORT;
+    tlb_sort (itlb, ITLB_SIZE);
     }
 if (flags & TLB_CD) {
     for (i = 0; i < DTLB_SIZE; i++) {
         if (!(dtlb[i].pte & PTE_ASM)) tlb_inval (&dtlb[i]);
         }
     tlb_inval (&d_mini_tlb);
-    DTLB_SORT;
+    tlb_sort (dtlb, DTLB_SIZE);
     }
 return;
 }
 
 /* TLB lookup */
 
-TLBENT *itlb_lookup (uint32 vpn)
+static TLBENT *itlb_search (uint32 vpn)
 {
 int32 p, hi, lo;
 
-if (vpn == i_mini_tlb.tag) return &i_mini_tlb;
 lo = 0;                                                 /* initial bounds */
 hi = ITLB_SIZE - 1;
 do {
@@ -253,9 +323,11 @@ do {
     if ((itlb_asn == itlb[p].asn) && 
         (((vpn ^ itlb[p].tag) &
          ~((uint32) itlb[p].gh_mask)) == 0)) {          /* match to TLB? */
+        uint32 delta = (vpn - itlb[p].tag) & itlb[p].gh_mask;
         i_mini_tlb.tag = vpn;
         i_mini_tlb.pte = itlb[p].pte;
-        i_mini_tlb.pfn = itlb[p].pfn;
+        i_mini_tlb.pfn = itlb[p].pfn + delta;
+        i_mini_tlb.gh_mask = 0;
         itlb_nlu = itlb[p].idx + 1;
         if (itlb_nlu >= ITLB_SIZE) itlb_nlu = 0;
         return &i_mini_tlb;
@@ -269,11 +341,10 @@ while (lo <= hi);
 return NULL;
 }
 
-TLBENT *dtlb_lookup (uint32 vpn)
+static TLBENT *dtlb_search (uint32 vpn)
 {
 int32 p, hi, lo;
 
-if (vpn == d_mini_tlb.tag) return &d_mini_tlb;
 lo = 0;                                                 /* initial bounds */
 hi = DTLB_SIZE - 1;
 do {
@@ -281,11 +352,19 @@ do {
     if ((dtlb_asn == dtlb[p].asn) && 
         (((vpn ^ dtlb[p].tag) &
          ~((uint32) dtlb[p].gh_mask)) == 0)) {          /* match to TLB? */
+        uint32 delta = (vpn - dtlb[p].tag) & dtlb[p].gh_mask;
         d_mini_tlb.tag = vpn;
         d_mini_tlb.pte = dtlb[p].pte;
-        d_mini_tlb.pfn = dtlb[p].pfn;
-        dtlb_nlu = dtlb[p].idx + 1;
-        if (dtlb_nlu >= DTLB_SIZE) dtlb_nlu = 0;
+        d_mini_tlb.pfn = dtlb[p].pfn + delta;
+        d_mini_tlb.gh_mask = 0;
+        /* A Mikasa hit protects the selected victim. Rewinding the
+           replacement pointer on unrelated hits can evict the same slot
+           on every retry of a multi-page PAL operation. */
+        if (cpu_model != ALPHA_MODEL_MIKASA_4_266 ||
+            (dtlb_nlu == dtlb[p].idx &&
+             !(ev4_state.abox_ipr_raw[14] & EV4_ABOX_DTB_RR))) {
+            dtlb_nlu = (dtlb[p].idx + 1) % DTLB_SIZE;
+            }
         return &d_mini_tlb;
         }
     if ((dtlb_asn < dtlb[p].asn) ||
@@ -295,6 +374,38 @@ do {
     }
 while (lo <= hi);
 return NULL;
+}
+
+/* Move the refilled slot to its sorted position. Entries with identical
+   keys keep their previous order, including the slot being moved. */
+static TLBENT *tlb_reinsert (TLBENT *entries, uint32 count, uint32 pos)
+{
+TLBENT entry = entries[pos];
+uint32 dest = pos;
+
+while (dest && tlb_precedes (&entry, &entries[dest - 1]))
+    --dest;
+if (dest < pos)
+    memmove (&entries[dest + 1], &entries[dest], (pos - dest) * sizeof entry);
+else {
+    while (dest + 1 < count && tlb_precedes (&entries[dest + 1], &entry))
+        ++dest;
+    if (dest > pos)
+        memmove (&entries[pos], &entries[pos + 1], (dest - pos) * sizeof entry);
+    }
+entries[dest] = entry;
+
+/* Raw SCP deposits and platform invalidations can also change the order. */
+for (uint32 i = 1; i < count; ++i) {
+    if (tlb_precedes (&entries[i], &entries[i - 1])) {
+        tlb_sort (entries, count);
+        for (i = 0; i < count; ++i)
+            if (entries[i].idx == entry.idx)
+                return &entries[i];
+        ABORT (-SCPE_IERR);
+        }
+    }
+return &entries[dest];
 }
 
 /* Load TLB entry at NLU pointer, advance NLU pointer */
@@ -309,14 +420,15 @@ for (i = 0; i < ITLB_SIZE; i++) {
         itlb_nlu = itlb_nlu + 1;
         if (itlb_nlu >= ITLB_SIZE) itlb_nlu = 0;
         tlbp->tag = vpn;
-        tlbp->pte = (uint32) (l3pte & PTE_MASK) ^ (PTE_FOR|PTE_FOR|PTE_FOE);
+        tlbp->pte = (uint32) (l3pte & PTE_MASK) ^ (PTE_FOR|PTE_FOW|PTE_FOE);
         tlbp->pfn = ((uint32) (l3pte >> PTE_V_PFN)) & PFN_MASK;
         tlbp->asn = itlb_asn;
         gh = PTE_GETGH (tlbp->pte);
         tlbp->gh_mask = (1u << (3 * gh)) - 1;
+        tlbp->tag &= ~(uint32) tlbp->gh_mask;
+        tlbp->pfn &= ~(uint32) tlbp->gh_mask;
         tlb_inval (&i_mini_tlb);
-        ITLB_SORT;
-        return tlbp;
+        return tlb_reinsert (itlb, ITLB_SIZE, i);
         }
     }
 fprintf (stderr, "%%ITLB entry not found, itlb_nlu = %d\n", itlb_nlu);
@@ -326,22 +438,36 @@ return NULL;
 
 TLBENT *dtlb_load (uint32 vpn, t_uint64 l3pte)
 {
+static uint32 mikasa_spt_tail_trace = 0;
 uint32 i, gh;
 
 for (i = 0; i < DTLB_SIZE; i++) {
     if (dtlb[i].idx == dtlb_nlu) {
         TLBENT *tlbp = dtlb + i;
         dtlb_nlu = dtlb_nlu + 1;
-        if (dtlb_nlu >= ITLB_SIZE) dtlb_nlu = 0;
+        if (dtlb_nlu >= DTLB_SIZE) dtlb_nlu = 0;
         tlbp->tag = vpn;
-        tlbp->pte = (uint32) (l3pte & PTE_MASK) ^ (PTE_FOR|PTE_FOR|PTE_FOE);
+        tlbp->pte = (uint32) (l3pte & PTE_MASK) ^ (PTE_FOR|PTE_FOW|PTE_FOE);
         tlbp->pfn = ((uint32) (l3pte >> PTE_V_PFN)) & PFN_MASK;
         tlbp->asn = dtlb_asn;
         gh = PTE_GETGH (tlbp->pte);
         tlbp->gh_mask = (1u << (3 * gh)) - 1;
+        tlbp->tag &= ~(uint32) tlbp->gh_mask;
+        tlbp->pfn &= ~(uint32) tlbp->gh_mask;
+        if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+            (mikasa_spt_tail_trace < 256) &&
+            (VPN_GETSP32 (vpn) == 0x1FFE) && (vpn >= 0x3FFFFF00u) &&
+            (getenv ("MIKASA_TRACE_SPT_TLB") != NULL)) {
+            sim_printf (
+                "MIKASA SPT-TLB dtlb_load vpn=%X pte=%llX stored_pte=%X "
+                "pfn=%X asn=%X spage=%X cm=%u gh=%u mask=%X slot=%u\n",
+                vpn, (unsigned long long) l3pte, tlbp->pte, tlbp->pfn,
+                dtlb_asn, dtlb_spage, dtlb_cm, gh, tlbp->gh_mask,
+                tlbp->idx);
+            mikasa_spt_tail_trace++;
+            }
         tlb_inval (&d_mini_tlb);
-        DTLB_SORT;
-        return tlbp;
+        return tlb_reinsert (dtlb, DTLB_SIZE, i);
         }
     }
 fprintf (stderr, "%%DTLB entry not found, dtlb_nlu = %d\n", dtlb_nlu);
@@ -361,7 +487,7 @@ for (i = 0; i < ITLB_SIZE; i++) {
         itlb_nlu = itlb_nlu + 1;
         if (itlb_nlu >= ITLB_SIZE) itlb_nlu = 0;
         return (((t_uint64) tlbp->pfn) << PTE_V_PFN) |
-            ((tlbp->pte ^ (PTE_FOR|PTE_FOR|PTE_FOE)) & PTE_MASK);
+            ((tlbp->pte ^ (PTE_FOR|PTE_FOW|PTE_FOE)) & PTE_MASK);
         }
     }
 fprintf (stderr, "%%ITLB entry not found, itlb_nlu = %d\n", itlb_nlu);
@@ -379,7 +505,7 @@ for (i = 0; i < DTLB_SIZE; i++) {
         dtlb_nlu = dtlb_nlu + 1;
         if (dtlb_nlu >= DTLB_SIZE) dtlb_nlu = 0;
         return (((t_uint64) tlbp->pfn) << PTE_V_PFN) |
-            ((tlbp->pte ^ (PTE_FOR|PTE_FOR|PTE_FOE)) & PTE_MASK);
+            ((tlbp->pte ^ (PTE_FOR|PTE_FOW|PTE_FOE)) & PTE_MASK);
         }
     }
 fprintf (stderr, "%%DTLB entry not found, dtlb_nlu = %d\n", dtlb_nlu);
@@ -398,7 +524,7 @@ for (i = 0; i < ITLB_SIZE; i++) {
     if (itlb[i].pte & PTE_ASM) itlb[i].asn = asn;
     }
 tlb_inval (&i_mini_tlb);
-ITLB_SORT;
+tlb_sort (itlb, ITLB_SIZE);
 return;
 } 
 
@@ -411,7 +537,7 @@ for (i = 0; i < DTLB_SIZE; i++) {
     if (dtlb[i].pte & PTE_ASM) dtlb[i].asn = asn;
     }
 tlb_inval (&d_mini_tlb);
-DTLB_SORT;
+tlb_sort (dtlb, DTLB_SIZE);
 return;
 }
 
@@ -470,18 +596,27 @@ tlbp->gh_mask = 0;
 return;
 }
 
-/* Compare routine for qsort */
-
-int tlb_comp (const void *e1, const void *e2)
+/* Binary lookup needs entries ordered by ASN and VPN.  A refill changes
+   one entry, and invalidation often leaves the order intact. */
+static t_bool tlb_precedes (const TLBENT *a, const TLBENT *b)
 {
-const TLBENT *t1 = (const TLBENT *) e1;
-const TLBENT *t2 = (const TLBENT *) e2;
+return a->asn < b->asn || (a->asn == b->asn && a->tag < b->tag);
+}
 
-if (t1->asn > t2->asn) return +1;
-if (t1->asn < t2->asn) return -1;
-if (t1->tag > t2->tag) return +1;
-if (t1->tag < t2->tag) return -1;
-return 0;
+static void tlb_sort (TLBENT *entries, uint32 count)
+{
+uint32 i, j;
+for (i = 1; i < count; ++i) {
+    if (tlb_precedes (&entries[i], &entries[i - 1])) {
+        TLBENT entry = entries[i];
+        j = i;
+        do {
+            entries[j] = entries[j - 1];
+            --j;
+            } while (j && tlb_precedes (&entry, &entries[j - 1]));
+        entries[j] = entry;
+        }
+    }
 }
 
 /* ITLB reset */

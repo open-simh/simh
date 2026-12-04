@@ -122,6 +122,7 @@ t_stat sim_set_timers (int32 arg, CONST char *cptr);
 t_stat sim_show_timers (FILE* st, DEVICE *dptr, UNIT* uptr, int32 val, CONST char* desc);
 t_stat sim_show_clock_queues (FILE *st, DEVICE *dptr, UNIT *uptr, int32 flag, CONST char *cptr);
 t_bool sim_idle (uint32 tmr, int sin_cyc);
+int32 sim_idle_until_event (uint32 tmr);
 t_stat sim_set_throt (int32 arg, CONST char *cptr);
 t_stat sim_show_throt (FILE *st, DEVICE *dnotused, UNIT *unotused, int32 flag, CONST char *cptr);
 t_stat sim_set_idle (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
