@@ -25,7 +25,6 @@
 #include "sim_fio.h"
 #include "sim_scsi.h"
 
-#define DKA_NUMUNITS            4
 #define DKA_BLOCK_SIZE          512
 #define DKA_CDROM               (1u << SCSI_V_UF)
 #define DKA_APB_LOAD_PA         0x00200000
@@ -92,7 +91,10 @@ fprintf (st, "type=%s", dka_scsi_type (uptr)->name);
 return SCPE_OK;
 }
 
-UNIT dka_unit[] = {
+UNIT dka_unit[MIKASA_DKA_UNITS] = {
+    { UDATA (&mikasa_ncr_media_svc, UNIT_FIX|UNIT_ATTABLE|UNIT_ROABLE, 0) },
+    { UDATA (&mikasa_ncr_media_svc, UNIT_FIX|UNIT_ATTABLE|UNIT_ROABLE, 0) },
+    { UDATA (&mikasa_ncr_media_svc, UNIT_FIX|UNIT_ATTABLE|UNIT_ROABLE, 0) },
     { UDATA (&mikasa_ncr_media_svc, UNIT_FIX|UNIT_ATTABLE|UNIT_ROABLE, 0) },
     { UDATA (&mikasa_ncr_media_svc, UNIT_FIX|UNIT_ATTABLE|UNIT_ROABLE, 0) },
     { UDATA (&mikasa_ncr_media_svc, UNIT_FIX|UNIT_ATTABLE|UNIT_ROABLE, 0) },
@@ -119,37 +121,21 @@ MTAB dka_mod[] = {
     { 0 }
     };
 
-DEVICE dka0_dev = {
-    "DKA0", &dka_unit[0], dka_reg, dka_mod,
-    1, 16, 64, 1, 16, 8,
-    NULL, NULL, &dka_reset,
-    &dka_boot, &dka_attach, &dka_detach, NULL,
-    DEV_SECTORS, 0, NULL
-    };
+#define DKA_DEVICE(symbol, name, target) DEVICE symbol = { \
+    name, &dka_unit[target], dka_reg, dka_mod, \
+    1, 16, 64, 1, 16, 8, \
+    NULL, NULL, &dka_reset, \
+    &dka_boot, &dka_attach, &dka_detach, NULL, \
+    DEV_SECTORS, 0, NULL \
+    }
 
-DEVICE dka100_dev = {
-    "DKA100", &dka_unit[1], dka_reg, dka_mod,
-    1, 16, 64, 1, 16, 8,
-    NULL, NULL, &dka_reset,
-    &dka_boot, &dka_attach, &dka_detach, NULL,
-    DEV_SECTORS, 0, NULL
-    };
-
-DEVICE dka200_dev = {
-    "DKA200", &dka_unit[2], dka_reg, dka_mod,
-    1, 16, 64, 1, 16, 8,
-    NULL, NULL, &dka_reset,
-    &dka_boot, &dka_attach, &dka_detach, NULL,
-    DEV_SECTORS, 0, NULL
-    };
-
-DEVICE dka300_dev = {
-    "DKA300", &dka_unit[3], dka_reg, dka_mod,
-    1, 16, 64, 1, 16, 8,
-    NULL, NULL, &dka_reset,
-    &dka_boot, &dka_attach, &dka_detach, NULL,
-    DEV_SECTORS, 0, NULL
-    };
+DKA_DEVICE (dka0_dev, "DKA0", 0);
+DKA_DEVICE (dka100_dev, "DKA100", 1);
+DKA_DEVICE (dka200_dev, "DKA200", 2);
+DKA_DEVICE (dka300_dev, "DKA300", 3);
+DKA_DEVICE (dka400_dev, "DKA400", 4);
+DKA_DEVICE (dka500_dev, "DKA500", 5);
+DKA_DEVICE (dka600_dev, "DKA600", 6);
 
 static uint32 dka_get_unit_index (UNIT *uptr)
 {

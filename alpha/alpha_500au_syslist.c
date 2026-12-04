@@ -38,6 +38,9 @@ extern DEVICE dka0_dev;
 extern DEVICE dka100_dev;
 extern DEVICE dka200_dev;
 extern DEVICE dka300_dev;
+extern DEVICE dka400_dev;
+extern DEVICE dka500_dev;
+extern DEVICE dka600_dev;
 
 /* SCP data structures and interface routines
 
@@ -60,6 +63,9 @@ DEVICE *sim_devices[] = {
     &dka100_dev,
     &dka200_dev,
     &dka300_dev,
+    &dka400_dev,
+    &dka500_dev,
+    &dka600_dev,
     NULL
     };
 

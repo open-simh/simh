@@ -44,6 +44,7 @@
 
 /* Configuration */
 
+#define MIKASA_DKA_UNITS 7   /* Narrow SCSI IDs 0..6; the NCR initiator uses ID 7. */
 #define INITMEMSIZE     (1 << 24)                       /* !!debug!! */
 #define MEMSIZE         (cpu_unit.capac)
 #define ADDR_IS_MEM(x)  ((x) < MEMSIZE)

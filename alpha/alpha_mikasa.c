@@ -112,7 +112,6 @@ return enabled != 0;
 #define MIKASA_IMPURE_PA            (MIKASA_HWRPB_PA + 0x7000)
 #define MIKASA_BOOT_PCBB_PA         (MIKASA_IMPURE_PA + 0x600)
 #define MIKASA_PAGE_SIZE            8192
-#define MIKASA_DKA_UNITS            4
 #define MIKASA_DKA_UNIT_STRIDE      100     /* SRM unit = 100 * target + LUN */
 #define MIKASA_DKA_BLOCK_SIZE       512
 #define MIKASA_BOOT_PAGELET_SHIFT   9
@@ -1437,7 +1436,7 @@ extern t_uint64 ev5_excaddr;
 extern t_uint64 ev5_palbase;
 extern t_uint64 ev5_ivptbr;
 extern t_uint64 ev5_mvptbr;
-extern UNIT dka_unit[];
+extern UNIT dka_unit[MIKASA_DKA_UNITS];
 extern uint32 dka_osflags;
 extern SCSI_DEV *dka_scsi_type (UNIT *uptr);
 

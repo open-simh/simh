@@ -35,7 +35,9 @@ boot cpu
 ```
 
 At the SRM prompt (`>>>`), enter `BOOT DKA0`. Keep the same NVRAM file
-between sessions. Additional disks use DKA100, DKA200 and DKA300.
+between sessions. Additional targets are DKA100 through DKA600 in steps of 100. ID 7 is
+reserved for the controller. For example, `ATTACH -R DKA600 archive.img`
+attaches an existing image read-only at target 6.
 
 ## OpenVMS installation media
 
