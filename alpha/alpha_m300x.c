@@ -1,5 +1,5 @@
 /* DEC 3000 Model 300 series TURBOchannel interface.
-   DEC 3000 AXP System Programmer's Manual, chapters 3 and 7 and appendix A. */
+   DEC 3000 AXP System Programmer's Manual, chapters 3, 7 and 8 and appendix A. */
 
 #include "alpha_defs.h"
 
@@ -15,6 +15,13 @@
 extern UNIT cpu_unit;
 
 static uint32 ir, tcsr, led, imr, ssr;
+
+/* Integrated TCDS ASIC, channel A (Model 300 has one 53C94). */
+#define TCDS_CIR    0x180040000ULL
+#define TCDS_IMER   0x180040004ULL
+#define TCDS_SDA0   0x180041000ULL
+#define TCDS_DIC0   0x180041004ULL
+static uint32 cir, imer, sda0, dic0;
 
 #define IO_SSR      0x1A0040100ULL
 #define SSR_SCC_RUN (1u << 11) /* Both SCCs share an active-low reset line. */
@@ -136,6 +143,10 @@ if (length == L_LONG) {
         return TRUE;
         }
     switch (pa) {
+        case TCDS_CIR:  *value = cir | 0xF0; return TRUE; /* GPI: 25 MHz */
+        case TCDS_IMER: *value = imer; return TRUE;
+        case TCDS_SDA0: *value = sda0; return TRUE;
+        case TCDS_DIC0: *value = dic0; return TRUE;
         case RTC_VALID: *value = 0x80; return TRUE; /* battery present */
         case IO_SSR:  *value = ssr; return TRUE;
         case IO_SIR:  *value = SIR_SERIAL; return TRUE;
@@ -164,6 +175,13 @@ if (length == L_LONG) {
     if (scc_access (pa, &data, TRUE))
         return TRUE;
     switch (pa) {
+        case TCDS_CIR:
+            /* High half acknowledges pending interrupts by writing zero. */
+            cir = (cir & data & 0xFFFF0000u) | (data & 0x0F0F);
+            return TRUE;
+        case TCDS_IMER: imer = data; return TRUE;
+        case TCDS_SDA0: sda0 = data; return TRUE;
+        case TCDS_DIC0: dic0 = data & 0xFF; return TRUE;
         case IO_SSR:
             if ((ssr & SSR_SCC_RUN) && !(data & SSR_SCC_RUN))
                 memset (scc, 0, sizeof (scc));
@@ -185,6 +203,7 @@ return FALSE;
 static t_stat m300x_reset (DEVICE *dptr)
 {
 ir = tcsr = led = imr = ssr = 0;
+cir = imer = sda0 = dic0 = 0;
 memset (scc, 0, sizeof (scc));
 return SCPE_OK;
 }
