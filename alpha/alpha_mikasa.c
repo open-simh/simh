@@ -24155,6 +24155,12 @@ sim_debug (MIKASA_DBG_TRACE, &mikasa_dev, "MIKASA SYSBOOT fetch va=%llX pa=%llX 
 count++;
 }
 
+t_bool mikasa_sysboot_data_assists_active (void)
+{
+return !mikasa_reference_boot_active &&
+    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING);
+}
+
 t_bool mikasa_read_boot_fetch_word (t_uint64 pa, uint32 *insn)
 {
 /* Compare SYSBOOT execution using instructions in translated guest RAM. */

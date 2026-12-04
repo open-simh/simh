@@ -582,8 +582,8 @@ static void mikasa_sysboot_redirect_data (t_uint64 va, t_uint64 *pa)
 static uint32 mikasa_redirect_route_trace = 0;
 t_uint64 in_pa;
 
-/* In reference boot all SYSBOOT data redirects are disabled. */
-if (cpu_model != ALPHA_MODEL_MIKASA_4_266 || mikasa_reference_boot_active)
+/* Every redirect below requires the assisted SYSBOOT path. */
+if (cpu_model != ALPHA_PLATFORM_MIKASA || !mikasa_sysboot_data_assists_active ())
     return;
 if (mikasa_phys_addr_is_platform_io (*pa))
     return;
