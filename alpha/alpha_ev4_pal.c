@@ -223,6 +223,7 @@ t_stat pal_proc_excp (uint32 abval)
 {
 if (cpu_model == ALPHA_PLATFORM_M300X) {
     switch (abval) {
+        case EXC_TBM + EXC_E: return ev4_palent (PC, EV4_PAL_OFF_ITBM);
         case EXC_RSVI:  return ev4_palent (PC, EV4_PAL_OFF_OPCDEC);
         case EXC_FPDIS: return ev4_palent (PC, EV4_PAL_OFF_FEN);
         default:

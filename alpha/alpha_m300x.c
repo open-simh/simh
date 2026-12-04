@@ -5,11 +5,14 @@
 
 #define TC_IR       0x1E0000000ULL
 #define TC_TCSR     0x1E0000008ULL
+#define TC_MCR      0x1E0000010ULL
 #define TC_LED      0x1E0000018ULL
 #define TC_SLOT0    0x100000000ULL
 #define TC_SLOT1    0x120000000ULL
 #define TC_SLOT2    0x140000000ULL
 #define TC_TIMEOUT  (1u << 29)
+
+extern UNIT cpu_unit;
 
 static uint32 ir, tcsr, led;
 
@@ -27,6 +30,10 @@ t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
 if (length == L_LONG) {
     switch (pa) {
         case TC_IR:   *value = ir; return TRUE;
+        case TC_MCR:
+            /* Install 64 MB pairs first. Empty and 16 MB pairs both read zero. */
+            *value = MEMSIZE >= (256u << 20) ? 15 : (1u << (MEMSIZE >> 26)) - 1;
+            return TRUE;
         case TC_TCSR: *value = tcsr; return TRUE;
         }
     }

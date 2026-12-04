@@ -2030,6 +2030,8 @@ const ALPHA_CPU_PROFILE *profile;
 
 if ((val < 0) || ((size_t) val >= sizeof (cpu_profiles) / sizeof (cpu_profiles[0])))
     return SCPE_ARG;
+if (val == ALPHA_CPU_M300X && MEMSIZE > (256u << 20))
+    return sim_messagef (SCPE_ARG, "M300X supports at most 256 MB; reduce CPU memory first\n");
 cpu_module = (uint32) val;
 profile = &cpu_profiles[cpu_module];
 cpu_model = profile->platform;
@@ -2087,6 +2089,8 @@ t_uint64 mc = 0;
 uint32 i, clim;
 t_uint64 *nM = NULL;
 
+if (cpu_model == ALPHA_PLATFORM_M300X && (uint32) val > (256u << 20))
+    return sim_messagef (SCPE_ARG, "M300X supports at most 256 MB\n");
 for (i = val; i < MEMSIZE; i = i + 8) mc = mc | M[i >> 3];
 if ((mc != 0) && !get_yn ("Really truncate memory [N]?", FALSE))
     return SCPE_OK;
