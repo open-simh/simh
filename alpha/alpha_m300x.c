@@ -14,8 +14,11 @@
 
 extern UNIT cpu_unit;
 
-static uint32 ir, tcsr, led, imr;
+static uint32 ir, tcsr, led, imr, ssr;
 
+#define IO_SSR      0x1A0040100ULL
+#define SSR_SCC_RUN (1u << 11) /* Both SCCs share an active-low reset line. */
+#define SSR_WRITABLE 0xFF19FFFFu
 #define IO_SIR      0x1A0040110ULL
 #define IO_IMR      0x1A0040120ULL
 /* The DS1287A exposes 50 battery-backed bytes after its 14 RTC registers.
@@ -61,10 +64,15 @@ if ((pa & ~15ULL) != SCC0 && (pa & ~15ULL) != SCC1)
     return FALSE;
 if (pa & 3)
     return FALSE;
+if (!(ssr & SSR_SCC_RUN)) {
+    if (!write) *data = 0;
+    return TRUE;
+    }
 chip = (pa & ~15ULL) == SCC1;
 channel = (pa >> 3) & 1;
 ch = &scc[chip][channel];
-console = chip == 1 && channel == 0;
+/* The Model 300 SRM serial console uses SCC0 channel B. */
+console = chip == 0 && channel == 0;
 reg = (pa & 4) ? 8 : ch->select;
 if (!(pa & 4))
     ch->select = 0;
@@ -129,6 +137,7 @@ if (length == L_LONG) {
         }
     switch (pa) {
         case RTC_VALID: *value = 0x80; return TRUE; /* battery present */
+        case IO_SSR:  *value = ssr; return TRUE;
         case IO_SIR:  *value = SIR_SERIAL; return TRUE;
         case IO_IMR:  *value = imr; return TRUE;
         case TC_IR:   *value = ir; return TRUE;
@@ -155,6 +164,11 @@ if (length == L_LONG) {
     if (scc_access (pa, &data, TRUE))
         return TRUE;
     switch (pa) {
+        case IO_SSR:
+            if ((ssr & SSR_SCC_RUN) && !(data & SSR_SCC_RUN))
+                memset (scc, 0, sizeof (scc));
+            ssr = data & SSR_WRITABLE;
+            return TRUE;
         case IO_IMR: imr = data; return TRUE;
         case TC_IR:
             ir &= ~(value & TC_TIMEOUT);
@@ -170,7 +184,7 @@ return FALSE;
 
 static t_stat m300x_reset (DEVICE *dptr)
 {
-ir = tcsr = led = imr = 0;
+ir = tcsr = led = imr = ssr = 0;
 memset (scc, 0, sizeof (scc));
 return SCPE_OK;
 }
@@ -179,6 +193,7 @@ static UNIT m300x_unit;
 
 static REG m300x_reg[] = {
     { BRDATA (NVR, nvr, 16, 8, sizeof (nvr)) },
+    { HRDATA (SSR, ssr, 32), REG_RO },
     { HRDATA (IR, ir, 32), REG_RO },
     { HRDATA (TCSR, tcsr, 5), REG_RO },
     { HRDATA (LED, led, 8), REG_RO },

@@ -51,7 +51,9 @@ def main():
             # On cold start V7.0 writes the documented battery-check signature.
             "if M300X NVR[16]!=55 exit 1\nif M300X NVR[17]!=AA exit 1\n"
             "if M300X NVR[18]!=33 exit 1\nif M300X NVR[19]!=0F exit 1\n"
-            "ex M300X NVR[16],NVR[17],NVR[18],NVR[19]\nexit 0\n")
+            "ex M300X NVR[16],NVR[17],NVR[18],NVR[19]\n"
+            'expect "System conducting power up tests" exit 0\n'
+            "step 500000000\nexit 1\n")
         subprocess.run([args.sim.resolve(), "probe.ini"], cwd=work, check=True)
 
 
