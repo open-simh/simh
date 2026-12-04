@@ -1,5 +1,5 @@
 /* DEC 3000 Model 300 series TURBOchannel interface.
-   DEC 3000 AXP System Programmer's Manual, sections 3.2.1 to 3.2.4. */
+   DEC 3000 AXP System Programmer's Manual, chapters 3 and 7 and appendix A. */
 
 #include "alpha_defs.h"
 
@@ -14,7 +14,84 @@
 
 extern UNIT cpu_unit;
 
-static uint32 ir, tcsr, led;
+static uint32 ir, tcsr, led, imr;
+
+#define IO_SIR      0x1A0040110ULL
+#define IO_IMR      0x1A0040120ULL
+#define SCC0        0x1A0100000ULL
+#define SCC1        0x1A0180000ULL
+#define SIR_SERIAL  (1u << 15)
+
+/* Each integrated SCC has a printer/communications channel B followed by A.
+   The controller drives byte lane 1 of each TURBOchannel longword. */
+typedef struct {
+    uint8 select, wr[16], rx;
+    t_bool rx_full;
+} M300X_SCC_CHANNEL;
+
+static M300X_SCC_CHANNEL scc[2][2];
+
+static t_uint64 dense_address (t_uint64 pa)
+{
+if ((pa & 0x110000000ULL) == 0x110000000ULL)
+    return (pa & ~0x1FFFFFFFULL) | ((pa & 0xFFFFFFFULL) >> 1);
+return pa;
+}
+
+static t_bool scc_access (t_uint64 pa, uint32 *data, t_bool write)
+{
+uint32 chip, channel, reg;
+uint8 byte = *data >> 8;
+M300X_SCC_CHANNEL *ch;
+t_bool console;
+
+if ((pa & ~15ULL) != SCC0 && (pa & ~15ULL) != SCC1)
+    return FALSE;
+if (pa & 3)
+    return FALSE;
+chip = (pa & ~15ULL) == SCC1;
+channel = (pa >> 3) & 1;
+ch = &scc[chip][channel];
+console = chip == 1 && channel == 0;
+reg = (pa & 4) ? 8 : ch->select;
+if (!(pa & 4))
+    ch->select = 0;
+if (write) {
+    if (reg == 0) {
+        /* WR0 point-high command selects registers 8..15. */
+        ch->select = byte & 7;
+        if ((byte & 0x38) == 8)
+            ch->select |= 8;
+        }
+    else if (reg == 8) {
+        if (console && (ch->wr[5] & 8))
+            sim_putchar (byte);
+        }
+    else if (reg == 9) {
+        if (byte & 0x40) memset (&scc[chip][0], 0, sizeof (*ch));
+        if (byte & 0x80) memset (&scc[chip][1], 0, sizeof (*ch));
+        }
+    else ch->wr[reg] = byte;
+    }
+else {
+    byte = 0;
+    if (console && (reg == 0 || reg == 8) && !ch->rx_full && (ch->wr[3] & 1)) {
+        int32 key = sim_poll_kbd ();
+        if (key >= SCPE_KFLAG) {
+            ch->rx = key & 0xFF;
+            ch->rx_full = TRUE;
+            }
+        }
+    switch (reg) {
+        case 0: byte = 4 | ch->rx_full; break; /* TX buffer empty, RX available */
+        case 1: byte = 1; break;               /* all sent */
+        case 8: byte = ch->rx_full ? ch->rx : 0; ch->rx_full = FALSE; break;
+        case 12: case 13: case 15: byte = ch->wr[reg]; break;
+        }
+    *data = (uint32)byte << 8;
+    }
+return TRUE;
+}
 
 static void m300x_option_timeout (t_uint64 pa)
 {
@@ -28,7 +105,15 @@ if (pa >= TC_SLOT0 && pa < TC_SLOT2 && !(ir & TC_TIMEOUT)) {
 t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
 {
 if (length == L_LONG) {
+    uint32 data = 0;
+    pa = dense_address (pa);
+    if (scc_access (pa, &data, FALSE)) {
+        *value = data;
+        return TRUE;
+        }
     switch (pa) {
+        case IO_SIR:  *value = SIR_SERIAL; return TRUE;
+        case IO_IMR:  *value = imr; return TRUE;
         case TC_IR:   *value = ir; return TRUE;
         case TC_MCR:
             /* Install 64 MB pairs first. Empty and 16 MB pairs both read zero. */
@@ -44,7 +129,12 @@ return FALSE;
 t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length)
 {
 if (length == L_LONG) {
+    uint32 data = (uint32)value;
+    pa = dense_address (pa);
+    if (scc_access (pa, &data, TRUE))
+        return TRUE;
     switch (pa) {
+        case IO_IMR: imr = data; return TRUE;
         case TC_IR:
             ir &= ~(value & TC_TIMEOUT);
             return TRUE;
@@ -59,7 +149,8 @@ return FALSE;
 
 static t_stat m300x_reset (DEVICE *dptr)
 {
-ir = tcsr = led = 0;
+ir = tcsr = led = imr = 0;
+memset (scc, 0, sizeof (scc));
 return SCPE_OK;
 }
 
