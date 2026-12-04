@@ -464,10 +464,23 @@ enum opcodes {
 
 /* Function prototypes */
 
-uint32 ReadI (t_uint64 va);
+/* Guest RAM is stored as host-native quadwords. */
+static SIM_INLINE uint32 alpha_ram_read_longword (const t_uint64 *memory, t_uint64 pa)
+{
+const uint32 one = 1;
+t_uint64 offset = pa & ~(t_uint64)3;
+uint32 word;
+
+if (*(const unsigned char *)&one == 0)
+    offset ^= 4;
+memcpy (&word, (const unsigned char *)memory + offset, sizeof (word));
+return word;
+}
+
+extern t_bool mikasa_boot_fetch_override_enabled;
 void mikasa_trace_boot_fetch (t_uint64 va, t_uint64 pa);
 t_bool mikasa_sysboot_data_assists_active (void);
-t_bool mikasa_read_boot_fetch_word (t_uint64 pa, uint32 *insn);
+t_bool mikasa_read_boot_fetch_override (t_uint64 pa, uint32 *insn);
 void mikasa_imb_boot_icache (void);
 t_bool mikasa_allow_extended_call_pal (uint32 fnc);
 t_bool mikasa_read_pal_rom_word (t_uint64 pa, uint32 *insn);

@@ -587,6 +587,32 @@ if (trace_alloc &&
     }
 }
 
+static SIM_INLINE uint32 ReadI (t_uint64 va)
+{
+t_uint64 pa;
+uint32 insn;
+
+if (!pal_mode) {                                        /* mapping on? */
+    pa = trans_i (va);
+    if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_TRACE) &&
+        cpu_model == ALPHA_PLATFORM_MIKASA)
+        mikasa_trace_boot_fetch (va, pa);
+    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+        mikasa_boot_fetch_override_enabled &&
+        mikasa_read_boot_fetch_override (pa, &insn))
+        return insn;
+    }
+else {
+    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+        mikasa_read_pal_rom_word (va, &insn))
+        return insn;
+    pa = va;
+    }
+if (ADDR_IS_MEM (pa))
+    return alpha_ram_read_longword (M, pa);
+return (uint32) ReadPL (pa);
+}
+
 t_stat sim_instr (void)
 {
 t_stat reason;

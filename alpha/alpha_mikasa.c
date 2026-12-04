@@ -1784,6 +1784,7 @@ t_bool mikasa_reference_boot_active = FALSE;
 static t_bool mikasa_srm_bootstrap_pal = FALSE;
 static t_bool mikasa_srm_os_handoff = FALSE;
 static MIKASA_BOOT_STATE mikasa_boot_state = MIKASA_BOOT_STATE_IDLE;
+t_bool mikasa_boot_fetch_override_enabled = TRUE;
 static t_bool mikasa_hwrpb_repair_active = FALSE;
 static MIKASA_SYSBOOT_LOW_ALIAS mikasa_sysboot_low_aliases[MIKASA_SYSBOOT_LOW_ALIAS_MAX];
 static uint32 mikasa_sysboot_low_alias_count = 0;
@@ -21262,7 +21263,7 @@ buf[i] = 0;
 return;
 }
 
-static t_bool mikasa_read_boot_fetch_override (t_uint64 pa, uint32 *insn)
+t_bool mikasa_read_boot_fetch_override (t_uint64 pa, uint32 *insn)
 {
 uint32 index;
 uint32 word;
@@ -24160,15 +24161,6 @@ return !mikasa_reference_boot_active &&
     (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING);
 }
 
-t_bool mikasa_read_boot_fetch_word (t_uint64 pa, uint32 *insn)
-{
-/* Compare SYSBOOT execution using instructions in translated guest RAM. */
-if (mikasa_reference_boot_active &&
-    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING))
-    return FALSE;
-return mikasa_read_boot_fetch_override (pa, insn);
-}
-
 void mikasa_palbase_changed (t_uint64 palbase)
 {
 mikasa_clear_pal_fetch_shadow ();
@@ -24687,6 +24679,9 @@ return "UNKNOWN";
 
 static void mikasa_set_boot_state (MIKASA_BOOT_STATE state)
 {
+/* Reference SYSBOOT executes the translated contents of guest RAM. */
+mikasa_boot_fetch_override_enabled =
+    !(mikasa_reference_boot_active && state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING);
 if (mikasa_boot_state == state)
     return;
 if (state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING)
@@ -36178,8 +36173,9 @@ static void mikasa_write_phys_long (t_uint64 pa, t_uint64 dat)
 dat = dat & M32;
 if (pa & 4) M[pa >> 3] = (M[pa >> 3] & M32) | (dat << 32);
 else M[pa >> 3] = (M[pa >> 3] & ~((t_uint64) M32)) | dat;
-mikasa_trace_exec_init_boot_output_write ("WritePhysL", M64, pa, dat,
-    sizeof (uint32));
+if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT))
+    mikasa_trace_exec_init_boot_output_write ("WritePhysL", M64, pa, dat,
+        sizeof (uint32));
 return;
 }
 
@@ -36198,8 +36194,9 @@ return M[pa >> 3];
 static void mikasa_write_phys_quad (t_uint64 pa, t_uint64 dat)
 {
 M[pa >> 3] = dat;
-mikasa_trace_exec_init_boot_output_write ("WritePhysQ", M64, pa, dat,
-    sizeof (t_uint64));
+if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT))
+    mikasa_trace_exec_init_boot_output_write ("WritePhysQ", M64, pa, dat,
+        sizeof (t_uint64));
 return;
 }
 
@@ -36356,8 +36353,9 @@ if ((mikasa_boot_fetch_pa != 0) &&
 
 M[pa >> 3] = (M[pa >> 3] & ~(((t_uint64) M8) << (bo << 3))) |
     (((t_uint64) dat) << (bo << 3));
-mikasa_trace_exec_init_boot_output_write ("WritePhysB", M64, pa, dat,
-    sizeof (uint8));
+if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT))
+    mikasa_trace_exec_init_boot_output_write ("WritePhysB", M64, pa, dat,
+        sizeof (uint8));
 mikasa_debug_sysboot_base_probe_write ("WritePhysB", pa, dat, 1);
 mikasa_debug_sysboot_base_text_write ("WritePhysB", pa, dat, 1);
 return;
@@ -36883,7 +36881,8 @@ t_uint64 pmr_bitmap_end = MIKASA_PMR_BITMAP_PA +
 t_uint64 write_end = pa + bytes;
 
 mikasa_trace_sysboot_pfn_record_write ("mem", M64, pa, dat, bytes);
-mikasa_trace_exec_init_boot_output_write ("phys", M64, pa, dat, bytes);
+if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT))
+    mikasa_trace_exec_init_boot_output_write ("phys", M64, pa, dat, bytes);
 if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     (sysvm_rva35040_write_trace_count < 128) &&
     (write_end >= pa) &&

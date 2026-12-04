@@ -1468,31 +1468,6 @@ mikasa_sysboot_redirect_data (va, &pa);
 return ReadPQ (pa);
 }
 
-/* Read instruction */
-
-uint32 ReadI (t_uint64 va)
-{
-t_uint64 pa;
-uint32 insn;
-
-if (!pal_mode) {                                        /* mapping on? */
-    pa = trans_i (va);
-    if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_TRACE) &&
-        cpu_model == ALPHA_PLATFORM_MIKASA)
-        mikasa_trace_boot_fetch (va, pa);
-    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
-        mikasa_read_boot_fetch_word (pa, &insn))
-        return insn;
-    }
-else {
-    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
-        mikasa_read_pal_rom_word (va, &insn))
-        return insn;
-    pa = va;
-    }
-return (uint32) ReadPL (pa);
-}
-
 /* Write virtual aligned
 
    Inputs:
@@ -1514,7 +1489,8 @@ void WriteTranslatedB (t_uint64 va, t_uint64 raw_pa, t_uint64 dat)
 t_uint64 pa = raw_pa;
 
 mikasa_sysboot_redirect_data (va, &pa);
-if (cpu_model == ALPHA_MODEL_MIKASA_4_266)
+if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT) &&
+    cpu_model == ALPHA_MODEL_MIKASA_4_266)
     mikasa_trace_exec_init_boot_output_write ("WriteB", va, pa, dat,
         sizeof (uint8));
 if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
@@ -1561,7 +1537,8 @@ if (dmapen) pa = trans_d (va, cm_wacc);                 /* mapping on? */
 else pa = va;
 raw_pa = pa;
 mikasa_sysboot_redirect_data (va, &pa);
-if (cpu_model == ALPHA_MODEL_MIKASA_4_266)
+if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT) &&
+    cpu_model == ALPHA_MODEL_MIKASA_4_266)
     mikasa_trace_exec_init_boot_output_write ("WriteW", va, pa, dat,
         sizeof (uint16));
 if (cpu_model == ALPHA_MODEL_MIKASA_4_266)
@@ -1626,7 +1603,8 @@ if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
         (unsigned long long) R[30]);
     mikasa_sysboot_pst_write_trace++;
     }
-if (cpu_model == ALPHA_MODEL_MIKASA_4_266)
+if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT) &&
+    cpu_model == ALPHA_MODEL_MIKASA_4_266)
     mikasa_trace_exec_init_boot_output_write ("WriteL", va, pa, dat,
         sizeof (uint32));
 if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
@@ -1775,7 +1753,8 @@ if (dmapen) pa = trans_d (va, cm_wacc);                 /* mapping on? */
 else pa = va;
 raw_pa = pa;
 mikasa_sysboot_redirect_data (va, &pa);
-    if (cpu_model == ALPHA_MODEL_MIKASA_4_266)
+    if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT) &&
+        cpu_model == ALPHA_MODEL_MIKASA_4_266)
         mikasa_trace_exec_init_boot_output_write ("WriteQ", va, pa, dat,
             sizeof (t_uint64));
     if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
@@ -2022,17 +2001,8 @@ INLINE t_uint64 ReadPL (t_uint64 pa)
 {
 t_uint64 val;
 
-if (ADDR_IS_MEM (pa)) {
-    const uint32 one = 1;
-    t_uint64 offset = pa & ~(t_uint64)3;
-    uint32 word;
-
-    /* RAM holds native quadwords. On big-endian hosts their halves are reversed. */
-    if (*(const unsigned char *)&one == 0)
-        offset ^= 4;
-    memcpy (&word, (const unsigned char *)M + offset, sizeof (word));
-    return word;
-    }
+if (ADDR_IS_MEM (pa))
+    return alpha_ram_read_longword (M, pa);
 if (ReadIO (pa, &val, L_LONG)) return val;
 return 0;
 }
