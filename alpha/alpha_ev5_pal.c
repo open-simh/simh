@@ -440,6 +440,8 @@ uint32 ra, rb, acc, mode;
 
 if (!pal_mode && (!(itlb_cm == MODE_K) ||               /* pal mode, or kernel */
     !pal_hwre_enabled ())) ABORT (EXC_RSVI);            /* and enabled? */
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return ev4_hw_memory (ir, FALSE);
 ra = I_GETRA (ir);                                      /* get ra */
 rb = I_GETRB (ir);                                      /* get rb */
 dsp = HW_LD_GETDSP (ir);                                /* get displacement */
@@ -472,6 +474,8 @@ uint32 ra, rb, acc, mode;
 
 if (!pal_mode && (!(itlb_cm == MODE_K) ||               /* pal mode, or kernel */
     !pal_hwre_enabled ())) ABORT (EXC_RSVI);            /* and enabled? */
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return ev4_hw_memory (ir, TRUE);
 ra = I_GETRA (ir);                                      /* get ra */
 rb = I_GETRB (ir);                                      /* get rb */
 dsp = HW_LD_GETDSP (ir);                                /* get displacement */

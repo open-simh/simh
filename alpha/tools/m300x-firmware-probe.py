@@ -38,13 +38,14 @@ def main():
         (work / "io.bin").write_bytes(image_body(
             update, 4, b"PELI_IO ", b"IO_ROM      ", 0x1010170))
         # The SYS decompressor runs at 4000 and relocates its I/O companion
-        # from 44000. Stop at the first native instruction TB miss handler.
+        # from 44000. R20 carries the SROM memory size in MB. The console
+        # reserves the first 2 MB, then builds a bitmap for the remaining pages.
         (work / "probe.ini").write_text(
             "set on\non error exit 1\non step ignore\n"
             "set cpu dec3000-m300x\nset cpu 128m\n"
-            "load -o sys.bin 4000\nload -o io.bin 44000\ndep pc 4000\n"
-            "break 11C3E0\nset noon\nstep 200000000\nset on\nif PC!=11C3E0 exit 1\n"
-            "if CPU PALMODE!=1 exit 1\nex pc\nexit 0\n")
+            "load -o sys.bin 4000\nload -o io.bin 44000\ndep r20 80\ndep pc 4000\n"
+            "break 68650\nset noon\nstep 200000000\nset on\nif PC!=68650 exit 1\n"
+            "if CPU R6!=3F00 exit 1\nif CPU R3!=0 exit 1\nex pc\nexit 0\n")
         subprocess.run([args.sim.resolve(), "probe.ini"], cwd=work, check=True)
 
 

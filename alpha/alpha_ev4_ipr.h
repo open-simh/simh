@@ -4,6 +4,7 @@
 #include "alpha_defs.h"
 
 void ev4_ipr_reset (void);
+t_stat ev4_hw_memory (uint32 ir, t_bool store);
 t_stat ev4_pal_mfpr (uint32 ir);
 t_stat ev4_pal_mtpr (uint32 ir);
 

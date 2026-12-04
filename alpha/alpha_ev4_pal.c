@@ -86,6 +86,46 @@ if (ev4_state.shadow_active) {
     }
 }
 
+/* 21064 Hardware Reference Manual, 4.8.2. Bits 11:0 are a single
+   signed displacement; PHY and ALT together select locked physical I/O. */
+t_stat ev4_hw_memory (uint32 inst, t_bool store)
+{
+extern uint32 ev5_alt_mode;
+uint32 ra = I_GETRA (inst);
+uint32 disp = inst & 0xFFF;
+t_bool physical = (inst & 0x8000) != 0;
+t_bool alternate = (inst & 0x4000) != 0;
+t_bool quad = (inst & 0x1000) != 0;
+t_bool locked = physical && alternate;
+t_uint64 addr = R[I_GETRB (inst)] + (int32)(disp ^ 0x800) - 0x800;
+t_uint64 value;
+
+addr &= ~(t_uint64)(quad ? 7 : 3);
+if (!physical) {
+    uint32 mode = alternate ? ev5_alt_mode : dtlb_cm;
+    uint32 access = store ? ACC_W (mode) : ACC_R (mode);
+    if (!store && (inst & 0x2000))
+        access |= ACC_W (mode);
+    addr = trans_d (addr, access);
+    }
+if (store) {
+    if (!locked || lock_flag) {
+        if (quad) WritePQ (addr, R[ra]);
+        else WritePL (addr, R[ra]);
+        }
+    if (locked) {
+        if (ra != 31) R[ra] = lock_flag;
+        lock_flag = 0;
+        }
+    }
+else {
+    value = quad ? ReadPQ (addr) : ReadPL (addr);
+    if (ra != 31) R[ra] = quad ? value : SEXT_L_Q (value);
+    if (locked) lock_flag = 1;
+    }
+return SCPE_OK;
+}
+
 static t_stat ev4_unhandled_event (const char *kind, uint32 code)
 {
 sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
