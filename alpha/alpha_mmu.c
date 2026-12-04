@@ -2023,8 +2023,15 @@ INLINE t_uint64 ReadPL (t_uint64 pa)
 t_uint64 val;
 
 if (ADDR_IS_MEM (pa)) {
-    if (pa & 4) return (((M[pa >> 3] >> 32)) & M32);
-    return ((M[pa >> 3]) & M32);
+    const uint32 one = 1;
+    t_uint64 offset = pa & ~(t_uint64)3;
+    uint32 word;
+
+    /* RAM holds native quadwords. On big-endian hosts their halves are reversed. */
+    if (*(const unsigned char *)&one == 0)
+        offset ^= 4;
+    memcpy (&word, (const unsigned char *)M + offset, sizeof (word));
+    return word;
     }
 if (ReadIO (pa, &val, L_LONG)) return val;
 return 0;
