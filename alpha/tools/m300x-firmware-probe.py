@@ -29,6 +29,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("update", type=Path, help="DEC m300_v7_0.btp update")
     parser.add_argument("--sim", type=Path, default=Path("BIN/alpha"))
+    parser.add_argument("--console", action="store_true",
+                        help="leave the firmware running on the SIMH terminal")
     args = parser.parse_args()
     update = args.update.read_bytes()
     with tempfile.TemporaryDirectory() as tmp:
@@ -40,10 +42,11 @@ def main():
         # The SYS decompressor runs at 4000 and relocates its I/O companion
         # from 44000. R20 carries the SROM memory size in MB. The console
         # reserves the first 2 MB, then builds a bitmap for the remaining pages.
-        (work / "probe.ini").write_text(
+        setup = (
             "set on\non error exit 1\non step ignore\n"
             "set cpu dec3000-m300x\nset cpu 128m\n"
-            "load -o sys.bin 4000\nload -o io.bin 44000\ndep r20 80\ndep pc 4000\n"
+            "load -o sys.bin 4000\nload -o io.bin 44000\ndep r20 80\ndep pc 4000\n")
+        checks = (
             "break 68650\nset noon\nstep 200000000\nset on\nif PC!=68650 exit 1\n"
             "if CPU R6!=3F00 exit 1\nif CPU R3!=0 exit 1\nex pc\n"
             "nobreak 68650\nbreak 9C074\nset noon\nstep 200000000\nset on\n"
@@ -54,6 +57,7 @@ def main():
             "ex M300X NVR[16],NVR[17],NVR[18],NVR[19]\n"
             'expect "System conducting power up tests" exit 0\n'
             "step 500000000\nexit 1\n")
+        (work / "probe.ini").write_text(setup + ("go\n" if args.console else checks))
         subprocess.run([args.sim.resolve(), "probe.ini"], cwd=work, check=True)
 
 
