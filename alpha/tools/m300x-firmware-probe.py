@@ -45,7 +45,13 @@ def main():
             "set cpu dec3000-m300x\nset cpu 128m\n"
             "load -o sys.bin 4000\nload -o io.bin 44000\ndep r20 80\ndep pc 4000\n"
             "break 68650\nset noon\nstep 200000000\nset on\nif PC!=68650 exit 1\n"
-            "if CPU R6!=3F00 exit 1\nif CPU R3!=0 exit 1\nex pc\nexit 0\n")
+            "if CPU R6!=3F00 exit 1\nif CPU R3!=0 exit 1\nex pc\n"
+            "nobreak 68650\nbreak 9C074\nset noon\nstep 200000000\nset on\n"
+            "if PC!=9C074 exit 1\nnobreak 9C074\nstep 80000\n"
+            # On cold start V7.0 writes the documented battery-check signature.
+            "if M300X NVR[16]!=55 exit 1\nif M300X NVR[17]!=AA exit 1\n"
+            "if M300X NVR[18]!=33 exit 1\nif M300X NVR[19]!=0F exit 1\n"
+            "ex M300X NVR[16],NVR[17],NVR[18],NVR[19]\nexit 0\n")
         subprocess.run([args.sim.resolve(), "probe.ini"], cwd=work, check=True)
 
 

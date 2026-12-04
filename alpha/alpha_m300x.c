@@ -18,6 +18,18 @@ static uint32 ir, tcsr, led, imr;
 
 #define IO_SIR      0x1A0040110ULL
 #define IO_IMR      0x1A0040120ULL
+/* The DS1287A exposes 50 battery-backed bytes after its 14 RTC registers.
+   Each byte occupies the low lane of one dense longword (manual 9.5.2.7). */
+#define RTC_BASE    0x1A0200000ULL
+#define RTC_VALID   (RTC_BASE + 13 * 4)
+#define NVR_BASE    (RTC_BASE + 14 * 4)
+static uint8 nvr[50];
+
+static t_bool nvr_address (t_uint64 pa)
+{
+return pa >= NVR_BASE && pa < NVR_BASE + sizeof (nvr) * 4 && !(pa & 3);
+}
+
 #define SCC0        0x1A0100000ULL
 #define SCC1        0x1A0180000ULL
 #define SIR_SERIAL  (1u << 15)
@@ -107,11 +119,16 @@ t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
 if (length == L_LONG) {
     uint32 data = 0;
     pa = dense_address (pa);
+    if (nvr_address (pa)) {
+        *value = nvr[(pa - NVR_BASE) / 4];
+        return TRUE;
+        }
     if (scc_access (pa, &data, FALSE)) {
         *value = data;
         return TRUE;
         }
     switch (pa) {
+        case RTC_VALID: *value = 0x80; return TRUE; /* battery present */
         case IO_SIR:  *value = SIR_SERIAL; return TRUE;
         case IO_IMR:  *value = imr; return TRUE;
         case TC_IR:   *value = ir; return TRUE;
@@ -131,6 +148,10 @@ t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length)
 if (length == L_LONG) {
     uint32 data = (uint32)value;
     pa = dense_address (pa);
+    if (nvr_address (pa)) {
+        nvr[(pa - NVR_BASE) / 4] = (uint8)data;
+        return TRUE;
+        }
     if (scc_access (pa, &data, TRUE))
         return TRUE;
     switch (pa) {
@@ -157,6 +178,7 @@ return SCPE_OK;
 static UNIT m300x_unit;
 
 static REG m300x_reg[] = {
+    { BRDATA (NVR, nvr, 16, 8, sizeof (nvr)) },
     { HRDATA (IR, ir, 32), REG_RO },
     { HRDATA (TCSR, tcsr, 5), REG_RO },
     { HRDATA (LED, led, 8), REG_RO },
