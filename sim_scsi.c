@@ -78,6 +78,7 @@
 #define ASC_OK          0                               /* no additional sense information */
 #define ASC_INVCOM      0x20                            /* invalid command operation code */
 #define ASC_INVCDB      0x24                            /* invalid field in cdb */
+#define ASC_WRPROT      0x27                            /* write protected */
 #define ASC_NOMEDIA     0x3A                            /* media not present */
 
 #define PUTL(b,x,v)     b[x] = (v >> 24) & 0xFF; \
@@ -654,6 +655,11 @@ if ((pc == 0xA) || (pc == 0x3F)) {
     }
 }
 
+static t_bool scsi_disk_write_protected (SCSI_BUS *bus)
+{
+return bus->enforce_disk_write_protect && sim_disk_wrp (bus->dev[bus->target]);
+}
+
 /* Command - Mode Sense (6 byte command) */
 
 void scsi_mode_sense6 (SCSI_BUS *bus, uint8 *data, uint32 len)
@@ -675,7 +681,7 @@ if (pc == 0x8) {
 memset (&bus->buf[0], 0, data[4]);                      /* allocation len */
 bus->buf[bus->buf_b++] = 0x0;                           /* mode data length */
 bus->buf[bus->buf_b++] = 0x0;                           /* medium type */
-if (dev->devtype == SCSI_CDROM)
+if ((dev->devtype == SCSI_CDROM) || scsi_disk_write_protected (bus))
     bus->buf[bus->buf_b++] = 0x80;                      /* dev specific param */
 else
     bus->buf[bus->buf_b++] = 0x0;                       /* dev specific param */
@@ -710,7 +716,7 @@ memset (&bus->buf[0], 0, GETW (data, 7));               /* allocation len */
 bus->buf[bus->buf_b++] = 0x0;                           /* mode data length (15:8) */
 bus->buf[bus->buf_b++] = 0x0;                           /* mode data length (7:0) */
 bus->buf[bus->buf_b++] = 0x0;                           /* medium type */
-bus->buf[bus->buf_b++] = 0x0;                           /* dev specific param */
+bus->buf[bus->buf_b++] = scsi_disk_write_protected (bus) ? 0x80 : 0; /* dev specific param */
 bus->buf[bus->buf_b++] = 0x0;                           /* reserved */
 bus->buf[bus->buf_b++] = 0x0;                           /* reserved */
 bus->buf[bus->buf_b++] = 0x0;                           /* block descriptor len (15:8) */
@@ -1229,6 +1235,11 @@ scsi_status (bus, STS_OK, KEY_OK, ASC_OK);              /* GOOD status */
 
 void scsi_disk_command (SCSI_BUS *bus, uint8 *data, uint32 len)
 {
+if (((data[0] == CMD_WRITE6) || (data[0] == CMD_WRITE10)) &&
+    (bus->phase == SCSI_CMD) && scsi_disk_write_protected (bus)) {
+    scsi_status (bus, STS_CHK, KEY_PROT, ASC_WRPROT);
+    return;
+    }
 switch (data[0]) {
 
     /* FIXME: FORMAT UNIT */

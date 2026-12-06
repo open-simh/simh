@@ -108,6 +108,7 @@ struct scsi_bus_t {
     uint32 sense_code;
     uint32 sense_qual;
     uint32 sense_info;
+    t_bool enforce_disk_write_protect;                  /* report protected disk writes */
 };
 
 typedef struct scsi_bus_t SCSI_BUS;
