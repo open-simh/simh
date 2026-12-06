@@ -1,0 +1,8 @@
+#ifndef ALPHA_M300X_TCDS_H_
+#define ALPHA_M300X_TCDS_H_
+
+extern DEVICE tcds_dev;
+t_bool m300x_tcds_access (t_uint64 pa, uint32 *value, t_bool write);
+t_bool m300x_tcds_irq (void);
+
+#endif

@@ -306,6 +306,8 @@ uint32 i, req = 0;
 uint32 lvl = flag? ev5_ipl: 0;
 
 if (flag && pal_mode) return 0;
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return ev4_m300x_intr_summary ();
 if (ev4_ipr_is_mikasa ())
     return ev4_mikasa_eval_vms_intr (flag);
 if (ev5_mchk) req = IPL_1F;

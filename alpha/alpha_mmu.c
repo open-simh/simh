@@ -972,6 +972,8 @@ if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
     }
 if (dmapen) pa = trans_d (va, cm_racc);                 /* mapping on? */
 else pa = va;
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return ReadPL (pa);
 raw_pa = pa;
 mikasa_sysboot_redirect_data (va, &pa);
 if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
@@ -1215,6 +1217,8 @@ if (va & 7) {
     }
 if (dmapen) pa = trans_d (va, cm_racc);                 /* mapping on? */
 else pa = va;
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return ReadPQ (pa);
 raw_pa = pa;
 mikasa_sysboot_redirect_data (va, &pa);
 dat = ReadPQ (pa);

@@ -151,7 +151,8 @@ static const ALPHA_CPU_PROFILE cpu_profiles[] = {
         .architecture = "EV4/21064 profile",
         .platform = ALPHA_PLATFORM_M300X,
         .implementation = IMPLV_EV4,
-        .frequency_hz = 175000000
+        .frequency_hz = 175000000,
+        .dc_stat_chip_id = 7
         },
     [ALPHA_CPU_500AU] = {
         .name = "AlphaStation 500au",
@@ -1982,7 +1983,8 @@ sim_vm_reg_update = &cpu_restore_model;
 R[31] = 0;
 FR[31] = 0;
 pal_mode = 1;
-dmapen = 0;
+/* EV4 keeps D-stream translation enabled even in PALmode. */
+dmapen = (cpu_model == ALPHA_PLATFORM_M300X);
 fpen = 1;
 vax_flag = 0;
 lock_flag = 0;
@@ -2004,7 +2006,7 @@ t_stat cpu_boot (int32 unitno, DEVICE *dptr)
 switch (cpu_model) {
 
     case ALPHA_PLATFORM_M300X:
-        return sim_messagef (SCPE_NOFNC, "M300X: native firmware bootstrap is not implemented\n");
+        return m300x_boot_firmware ();
     case ALPHA_PLATFORM_MIKASA:
         return mikasa_boot_rom (unitno);
 
@@ -2034,6 +2036,8 @@ if (val == ALPHA_CPU_M300X && MEMSIZE > (256u << 20))
     return sim_messagef (SCPE_ARG, "M300X supports at most 256 MB; reduce CPU memory first\n");
 cpu_module = (uint32) val;
 profile = &cpu_profiles[cpu_module];
+if (cpu_model == ALPHA_PLATFORM_M300X || profile->platform == ALPHA_PLATFORM_M300X)
+    dmapen = (profile->platform == ALPHA_PLATFORM_M300X);
 cpu_model = profile->platform;
 impl_ver = profile->implementation;
 arch_mask = profile->architecture_mask;

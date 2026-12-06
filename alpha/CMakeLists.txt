@@ -29,6 +29,8 @@ add_simulator(alpha
         alpha_fpv.c
         alpha_io.c
         alpha_m300x.c
+        alpha_m300x_tcds.c
+        alpha_m300x_lance.c
         alpha_mikasa.c
         alpha_mikasa_eisa.c
         alpha_mikasa_eth.c
@@ -37,6 +39,9 @@ add_simulator(alpha
         alpha_wss.c
         alpha_mmu.c
         alpha_sys.c
+        alpha_m300x_sfb.c
+        ../VAX/vax_lk.c
+        ../VAX/vax_vs.c
     INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}
     FEATURE_FULL64

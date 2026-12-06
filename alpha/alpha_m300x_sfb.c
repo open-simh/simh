@@ -1,0 +1,518 @@
+/* DEC 3000/300X CXTurbo control registers. System Programmer's Manual, ch. 6. */
+#include "alpha_defs.h"
+#include "../VAX/vax_lk.h"
+#include "../VAX/vax_vs.h"
+
+#define SFB_SLOT 0x1C0000000ULL
+#define SFB_REGS 0x100000u
+#define SFB_VRAM_SIZE 0x200000u
+#define SFB_TC_HZ 25000000u
+#define SFB_PIXEL_HZ 130808000u
+
+static uint32 sfb_regs[32];
+static uint32 vram[SFB_VRAM_SIZE / 4];
+static t_uint64 copy_residue;
+static uint32 copy_low;
+static t_bool copy_source;
+
+static double count_start;
+
+static UNIT *scan_unit;
+extern void m300x_sfb_irq (t_bool active);
+
+#define SFB_WIDTH 1280
+#define SFB_HEIGHT 1024
+extern DEVICE m300x_dev;
+extern void m300x_workstation_input (void);
+static VID_DISPLAY *screen;
+static UNIT *display_unit;
+static t_bool dirty;
+static uint8 cmap[256][3], pixel_mask;
+static uint16 dac_address;
+static unsigned dac_component;
+
+static uint8 cursor_regs[5], cursor_ram[1024], cursor_colors[3][3];
+
+static uint8 dac_byte (uint8 *reg, uint8 value, t_bool write)
+{
+    if (write && *reg != value) {
+        *reg = value;
+        dirty = TRUE;
+        }
+    return *reg;
+}
+
+/* Bt459 address and color ports (manual 6.5). Color data advances
+   from red to green to blue, then to the following palette entry. */
+static uint8 sfb_dac (uint32 port, uint8 value, t_bool write)
+{
+    uint8 *component;
+    switch (port & 12) {
+        case 0:
+        case 4:
+            if (write) {
+                dac_address = (port & 4) ? (dac_address & 0xff) | (value << 8)
+                                         : (dac_address & 0xff00) | value;
+                dac_component = 0;
+                }
+            return (port & 4) ? dac_address >> 8 : dac_address & 0xff;
+        case 8:
+            if (dac_address >= 0x181 && dac_address <= 0x183) {
+                value = dac_byte (&cursor_colors[dac_address - 0x181][dac_component], value, write);
+                if (++dac_component < 3)
+                    return value;
+                dac_component = 0;
+                }
+            else if (dac_address >= 0x300 && dac_address <= 0x304)
+                value = dac_byte (&cursor_regs[dac_address - 0x300], value, write);
+            else if (dac_address >= 0x400 && dac_address <= 0x7ff)
+                value = dac_byte (&cursor_ram[dac_address - 0x400], value, write);
+            else if (dac_address == 0x204)
+                value = dac_byte (&pixel_mask, value, write);
+            else
+                value = dac_address == 0x200 ? 0x4a : 0;
+            dac_address++;
+            return value;
+        default:
+            component = &cmap[dac_address & 255][dac_component];
+            if (write) {
+                *component = value;
+                dirty = TRUE;
+                }
+            value = *component;
+            if (++dac_component == 3) {
+                dac_component = 0;
+                dac_address++;
+                }
+            return value;
+        }
+}
+
+/* The Bt459 cursor is mixed with scanout after palette lookup. Its
+   coordinates include the blanking intervals and the HX pipeline delay. */
+static void draw_cursor (uint32 *pixels)
+{
+    uint32 h = sfb_regs[0x64 / 4], v = sfb_regs[0x68 / 4], rgb[3];
+    int x0 = cursor_regs[1] | ((cursor_regs[2] & 15) << 8);
+    int y0 = cursor_regs[3] | ((cursor_regs[4] & 15) << 8);
+    unsigned planes = cursor_regs[0] >> 6;
+    int x, y;
+    if (!planes)
+        return;
+    if (x0 & 2048) x0 -= 4096;
+    if (y0 & 2048) y0 -= 4096;
+    x0 -= 4 * (int)(((h >> 14) & 127) + ((h >> 21) & 127)) - 24;
+    y0 -= (int)(((v >> 11) & 31) + ((v >> 16) & 63) + ((v >> 22) & 63)) - 1;
+    for (x = 0; x < 3; x++)
+        rgb[x] = vid_map_rgb_window (screen, cursor_colors[x][0],
+                                     cursor_colors[x][1], cursor_colors[x][2]);
+    for (y = 0; y < 64; y++)
+        for (x = 0; x < 64; x++) {
+            unsigned index = (cursor_ram[y * 16 + x / 4] >> (6 - 2 * (x & 3))) & planes;
+            if (index && (unsigned)(x0 + x) < SFB_WIDTH && (unsigned)(y0 + y) < SFB_HEIGHT)
+                pixels[(y0 + y) * SFB_WIDTH + x0 + x] = rgb[index - 1];
+            }
+}
+
+t_stat m300x_display_service (UNIT *uptr)
+{
+    static uint32 pixels[SFB_WIDTH * SFB_HEIGHT];
+    uint32 x, y, colors[256], pos, word;
+    uint32 width = (sfb_regs[0x64 / 4] & 511) * 4;
+    uint32 height = sfb_regs[0x68 / 4] & 2047;
+    SIM_KEY_EVENT key;
+    SIM_MOUSE_EVENT mouse;
+
+    if (!screen)
+        return SCPE_OK;
+    while (vid_poll_kb (&key) == SCPE_OK)
+        if (key.dev == &m300x_dev)
+            lk_event (&key);
+    while (vid_poll_mouse (&mouse) == SCPE_OK)
+        if (mouse.dev == &m300x_dev)
+            vs_event (&mouse);
+    m300x_workstation_input ();
+    if (dirty) {
+        for (x = 0; x < 256; x++)
+            colors[x] = vid_map_rgb_window (screen, cmap[x][0], cmap[x][1], cmap[x][2]);
+        if (!sfb_regs[0x70 / 4] || width != SFB_WIDTH || height != SFB_HEIGHT)
+            memset (pixels, 0, sizeof (pixels));
+        else {
+            pos = sfb_regs[0x6c / 4] * 4096;
+            for (y = 0; y < height; y++)
+                for (x = 0; x < width; x += 4, pos += 4) {
+                    unsigned lane;
+                    word = vram[(pos & (SFB_VRAM_SIZE - 1)) / 4];
+                    for (lane = 0; lane < 4; lane++, word >>= 8)
+                        pixels[y * width + x + lane] = colors[word & pixel_mask];
+                    }
+            draw_cursor (pixels);
+            }
+        vid_draw_window (screen, 0, 0, SFB_WIDTH, SFB_HEIGHT, pixels);
+        vid_refresh_window (screen);
+        dirty = FALSE;
+        }
+    sim_activate_after (uptr, 33333);
+    return SCPE_OK;
+}
+
+t_stat m300x_set_display (UNIT *uptr, int32 enable, CONST char *cptr, void *desc)
+{
+    t_stat status;
+    if (cptr && *cptr)
+        return SCPE_ARG;
+    if (enable && !screen) {
+        if (cpu_model != ALPHA_PLATFORM_M300X)
+            return sim_messagef (SCPE_ARG, "Select DEC3000-M300X first\n");
+        status = vid_open_window (&screen, &m300x_dev, "CXTurbo", SFB_WIDTH,
+                                  SFB_HEIGHT, SIM_VID_INPUTCAPTURED);
+        if (status != SCPE_OK)
+            return status;
+        dirty = TRUE;
+        sim_activate (display_unit, 1);
+        }
+    if (!enable && screen) {
+        sim_cancel (display_unit);
+        vid_close_window (screen);
+        screen = NULL;
+        }
+    return SCPE_OK;
+}
+
+/* Count horizontal fields in groups of four pixels and vertical fields in
+   scan lines. The mode selected by the 300X console is 1280x1024 at 72 Hz. */
+static void sfb_schedule (void)
+{
+    uint32 h = sfb_regs[0x64 / 4], v = sfb_regs[0x68 / 4];
+    uint32 row = 4 * ((h & 511) + ((h >> 9) & 31) +
+                      ((h >> 14) & 127) + ((h >> 21) & 127));
+    uint32 lines = (v & 2047) + ((v >> 11) & 31) +
+                   ((v >> 16) & 63) + ((v >> 22) & 63);
+    if (!scan_unit)
+        return;
+    if (sfb_regs[0x70 / 4] && sfb_regs[0x74 / 4] && row && lines) {
+        double cycles = (double)row * lines * alpha_cpu_get_profile ()->frequency_hz /
+                        SFB_PIXEL_HZ;
+        sim_activate (scan_unit, cycles < 1 ? 1 : (int32)cycles);
+        }
+    else
+        sim_cancel (scan_unit);
+}
+
+t_stat m300x_sfb_vblank (UNIT *uptr)
+{
+    m300x_sfb_irq (TRUE);
+    sfb_schedule ();
+    return SCPE_OK;
+}
+
+void m300x_sfb_reset (UNIT *uptr, UNIT *display)
+{
+    display_unit = display;
+    if (screen && cpu_model != ALPHA_PLATFORM_M300X)
+        m300x_set_display (display, 0, NULL, NULL);
+    memset (cursor_regs, 0, sizeof (cursor_regs));
+    memset (cursor_ram, 0, sizeof (cursor_ram));
+    memset (cursor_colors, 0, sizeof (cursor_colors));
+    memset (cmap, 0, sizeof (cmap));
+    pixel_mask = 0xff;
+    dac_address = dac_component = 0;
+    dirty = TRUE;
+    if (screen)
+        sim_activate (display, 1);
+    scan_unit = uptr;
+    sim_cancel (uptr);
+    m300x_sfb_irq (FALSE);
+    copy_source = TRUE;
+    copy_residue = copy_low = 0;
+    memset (sfb_regs, 0, sizeof (sfb_regs));
+    sfb_regs[0x2c / 4] = M32;           /* PixelMask */
+    count_start = sim_gtime ();
+}
+
+static void sfb_line (uint32 address, uint32 pattern);
+
+/* Each 64-bit transfer feeds the alignment shifter. Forward copies
+   carry trailing bytes into the next transfer; backward copies reverse
+   the order of the two inputs and visit VRAM quadwords in reverse. */
+static t_uint64 copy_shift (t_uint64 data)
+{
+    uint32 shift = sfb_regs[0x38 / 4];
+    unsigned bits = (shift & 7) * 8;
+    t_uint64 lo = shift & 8 ? copy_residue : data;
+    t_uint64 hi = shift & 8 ? data : copy_residue;
+    copy_residue = data;
+    return bits ? (lo << bits) | (hi >> (64 - bits)) : lo;
+}
+
+static t_bool sfb_register (uint32 offset, uint32 *data, t_bool write)
+{
+    uint32 mask = M32;
+    if (offset < 0x20 && write) {
+        if (offset & 4) {
+            t_uint64 aligned = copy_shift (((t_uint64)*data << 32) | copy_low);
+            sfb_regs[offset / 4 - 1] = (uint32)aligned;
+            sfb_regs[offset / 4] = (uint32)(aligned >> 32);
+            }
+        else
+            copy_low = *data;
+        copy_source = FALSE;
+        return TRUE;
+        }
+    if ((offset < 0x20 && !write) || (offset == 0x38 && write))
+        copy_source = TRUE;
+    switch (offset) {
+        case 0x30: mask = 7; break;               /* graphics mode */
+        case 0x34: case 0x38: case 0x50: mask = 15; break;
+        case 0x58:
+            if (write)
+                m300x_sfb_irq (FALSE);
+            else
+                *data = 0;
+            return TRUE;
+        case 0x4c: case 0x54:
+            if (write && (sfb_regs[0x30 / 4] & 3) == 2) {
+                sfb_line (sfb_regs[0x3c / 4], *data);
+                return TRUE;
+                }
+            return FALSE;
+        case 0x5c:
+            return FALSE;                         /* drawing commands / reserved */
+        case 0x60: mask = 0x3ff; break;           /* VRAM refresh interval */
+        case 0x64: case 0x68: mask = 0xfffffff; break;
+        case 0x6c: mask = 0x1ff; break;           /* scanout base row */
+        case 0x70: case 0x74: mask = 1; break;
+        case 0x78: case 0x7c: {
+            /* The two counters stop after 256 TC clocks. The video shift
+               clock is one fourth the pixel oscillator on this 8-plane SFB. */
+            double ticks = (sim_gtime () - count_start) * SFB_TC_HZ /
+                           alpha_cpu_get_profile ()->frequency_hz;
+            if (write) {
+                if (offset == 0x78)
+                    count_start = sim_gtime ();
+                }
+            else if (offset == 0x78)
+                *data = ticks < 256 ? 0 : 0xff;
+            else
+                *data = (uint32)((ticks < 256 ? ticks : 256) *
+                                 SFB_PIXEL_HZ / (4.0 * SFB_TC_HZ));
+            return TRUE;
+            }
+        }
+    if (write) {
+        if (offset >= 0x64 && offset <= 0x70 && sfb_regs[offset / 4] != (*data & mask))
+            dirty = TRUE;
+        sfb_regs[offset / 4] = *data & mask;
+        if (offset == 0x74 && !(*data & 1))
+            m300x_sfb_irq (FALSE);
+        if (offset == 0x64 || offset == 0x68 || offset == 0x70 || offset == 0x74)
+            sfb_schedule ();
+        }
+    else
+        *data = sfb_regs[offset / 4];
+    return TRUE;
+}
+
+/* CPU reads return the complement of several drawing registers. Keep
+   the programmed value for drawing. The original CXT register test checks
+   this readback, including the four-bit ROP and Deep fields. */
+static uint32 sfb_readback_xor (uint32 offset)
+{
+    switch (offset) {
+        case 0x20: case 0x24:           /* foreground and background */
+        case 0x2c:                      /* pixel mask */
+        case 0x40: case 0x44:           /* Bresenham 1 and 2 */
+            return M32;
+        case 0x34: case 0x50:           /* raster op and deep */
+            return 15;
+        default: return 0;
+        }
+}
+
+/* Chapter 6.4.3 gives the SFB's sixteen Boolean raster operations. */
+static uint32 sfb_raster (uint32 src, uint32 dst)
+{
+    switch (sfb_regs[0x34 / 4]) {
+        case 0x0: return 0;
+        case 0x1: return src & dst;
+        case 0x2: return src & ~dst;
+        case 0x3: return src;
+        case 0x4: return ~src & dst;
+        case 0x5: return dst;
+        case 0x6: return src ^ dst;
+        case 0x7: return src | dst;
+        case 0x8: return ~(src | dst);
+        case 0x9: return ~(src ^ dst);
+        case 0xa: return ~dst;
+        case 0xb: return src | ~dst;
+        case 0xc: return ~src;
+        case 0xd: return ~src | dst;
+        case 0xe: return ~(src & dst);
+        default:  return M32;
+        }
+}
+
+static void sfb_write_pixels (uint32 *word, uint32 src, uint32 mask)
+{
+    dirty = TRUE;
+    mask &= sfb_regs[0x28 / 4];
+    *word = (*word & ~mask) | (sfb_raster (src, *word) & mask);
+}
+
+/* In 8-plane mode each bus longword selects 32 consecutive pixels
+   starting at the addressed longword (manual 6.4.1 and 6.4.4). */
+static void sfb_stipple (uint32 offset, uint32 pattern, t_bool opaque)
+{
+    uint32 enable = opaque ? sfb_regs[0x2c / 4] : pattern;
+    unsigned i;
+    for (i = 0; enable; i++, enable >>= 1, pattern >>= 1) {
+        if (enable & 1) {
+            uint32 pos = (offset + i) & (SFB_VRAM_SIZE - 1);
+            uint32 color = (pattern & 1) ? sfb_regs[0x20 / 4] : sfb_regs[0x24 / 4];
+            sfb_write_pixels (&vram[pos / 4], color, 0xffu << (8 * (pos & 3)));
+            }
+        }
+}
+
+/* BRES3 holds a signed 17-bit error and the length of the first
+   segment. BCONT resumes from the saved pixel for another 16 cycles. */
+static void sfb_line (uint32 address, uint32 pattern)
+{
+    uint32 bres = sfb_regs[0x48 / 4];
+    int32 error = (int32)bres >> 15;
+    unsigned count = bres & 15;
+    unsigned i;
+    for (i = 0; i < (count ? count : 16); i++, pattern >>= 1) {
+        uint32 pos = address & (SFB_VRAM_SIZE - 1);
+        uint32 step = sfb_regs[(error < 0 ? 0x40 : 0x44) / 4];
+        if ((pattern & 1) || sfb_regs[0x30 / 4] == 2) {
+            uint32 color = sfb_regs[(pattern & 1 ? 0x20 : 0x24) / 4];
+            sfb_write_pixels (&vram[pos / 4], color, 0xffu << (8 * (pos & 3)));
+            }
+        error += error < 0 ? (int32)(step & 0xffff) : -(int32)(step & 0xffff);
+        address += (int16)(step >> 16);
+        }
+    sfb_regs[0x48 / 4] = (uint32)error << 15;
+    sfb_regs[0x3c / 4] = address & 0xffffff;
+}
+
+static void sfb_copy (uint32 address, uint32 mask)
+{
+    unsigned group, filled = 0;
+    for (group = 0; group < 4; group++, mask >>= 8) {
+        uint32 pos = (address + ((sfb_regs[0x38 / 4] & 8) ? -8u : 8u) * group)
+                   & (SFB_VRAM_SIZE - 8);
+        uint32 *pair = &vram[pos / 4];
+        if (!(mask & 255))
+            continue;
+        if (copy_source) {
+            t_uint64 data = copy_shift (pair[0] | ((t_uint64)pair[1] << 32));
+            for (unsigned j = filled; j < 4; j++) {
+                sfb_regs[2*j] = (uint32)data;
+                sfb_regs[2*j+1] = (uint32)(data >> 32);
+                }
+            filled++;
+            }
+        else {
+            for (unsigned lane = 0; lane < 8; lane++)
+                if (mask & (1u << lane))
+                    sfb_write_pixels (&pair[lane / 4], sfb_regs[2*group + lane/4],
+                                      0xffu << (8 * (lane & 3)));
+            }
+        }
+    copy_source = !copy_source;
+}
+
+static t_bool sfb_vram_access (uint32 offset, uint32 length, t_uint64 *value, t_bool write)
+{
+    uint32 *word = &vram[(offset & (SFB_VRAM_SIZE - 1)) / 4];
+    uint32 num_words = length == L_QUAD ? 2 : 1;
+    uint32 i;
+
+    if (!write) {
+        *value = word[0];
+        if (length == L_QUAD)
+            *value |= (t_uint64)word[1] << 32;
+        return TRUE;
+        }
+    for (i = 0; i < num_words; i++) {
+        uint32 src = (uint32)(*value >> (32 * i));
+        switch (sfb_regs[0x30 / 4]) {
+            case 0:
+                sfb_write_pixels (&word[i], src, M32);
+                break;
+            case 7:
+                sfb_copy (offset + 4 * i, src);
+                break;
+            case 2:
+            case 6:
+                sfb_line (offset + 4 * i + ((src >> 16) & 3), src);
+                break;
+            case 1:
+            case 5:
+                sfb_stipple (offset + 4 * i, src, sfb_regs[0x30 / 4] == 1);
+                break;
+            default:
+                return FALSE;
+            }
+        sfb_regs[0x2c / 4] = M32;
+        }
+    return TRUE;
+}
+
+/* The console programs the ASIC in the upper 32 MB of the dense slot
+   and OSF/1 maps it in the lower 32 MB. Both windows select the same ASIC. */
+t_bool m300x_sfb_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool write)
+{
+    uint32 offset, lo, hi;
+    t_bool handled;
+    /* Sparse TURBOchannel cycles target one 32-bit bus word. Only
+       byte lane zero connects to the Bt459. */
+    if (pa >= SFB_SLOT + 0x10000000 && pa < SFB_SLOT + 0x18000000 && !(pa & 7) &&
+        (length == L_LONG || length == L_QUAD)) {
+        offset = (uint32)((pa - SFB_SLOT - 0x10000000) >> 1) & ~0x2000000u;
+        if (offset >= 0x1c0000 && offset < 0x200000) {
+            uint32 lanes = write ? (uint32)(*value >> 32) & 15 : 0;
+            if (!write || length == L_LONG || !lanes || (lanes & 1)) {
+                lo = sfb_dac (offset, write ? (uint8)*value : 0, write);
+                if (!write)
+                    *value = length == L_QUAD ? lo | ((t_uint64)lo << 32) : lo;
+                }
+            return TRUE;
+            }
+        }
+    if (pa < SFB_SLOT || pa >= SFB_SLOT + 0x4000000 || (pa & 3) ||
+        (length != L_LONG && length != L_QUAD) || (length == L_QUAD && (pa & 7)))
+        return FALSE;
+    offset = (uint32)(pa - SFB_SLOT) & ~0x2000000u;
+    /* The OSF/1 HX driver maps eight 4 MB apertures and accesses
+       installed VRAM in the upper 2 MB of each. Keep the two additional
+       low-window framebuffer mirrors used by the console. */
+    if ((offset & SFB_VRAM_SIZE) || offset / SFB_VRAM_SIZE == 2 ||
+        offset / SFB_VRAM_SIZE == 4)
+        return sfb_vram_access (offset, length, value, write);
+    if (offset >= 0x1c0000 && offset < 0x200000) {
+        lo = sfb_dac (offset, write ? (uint8)*value : 0, write);
+        hi = length == L_QUAD ? sfb_dac (offset + 4, write ? (uint8)(*value >> 32) : 0, write) : 0;
+        if (!write)
+            *value = lo | ((t_uint64)hi << 32);
+        return TRUE;
+        }
+    if (offset < SFB_REGS || offset >= SFB_REGS + 0x20000)
+        return FALSE;
+    offset = (offset - SFB_REGS) & 0x7f;
+    lo = write ? (uint32)*value : 0;
+    hi = write ? (uint32)(*value >> 32) : 0;
+    handled = sfb_register (offset, &lo, write);
+    if (length == L_QUAD) {
+        if (sfb_register (offset + 4, &hi, write))
+            handled = TRUE;
+        }
+    if (!write && handled) {
+        lo ^= sfb_readback_xor (offset);
+        if (length == L_QUAD)
+            hi ^= sfb_readback_xor (offset + 4);
+        *value = lo | ((t_uint64)hi << 32);
+        }
+    return handled;
+}

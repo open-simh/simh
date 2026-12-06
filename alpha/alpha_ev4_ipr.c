@@ -44,11 +44,23 @@ extern void mikasa_refresh_cpu_info (void);
 
 extern uint32 fpen;
 static uint32 ev4_hier, ev4_ps_sw;
+static uint32 ev4_sier;
+
+#define EV4_HIRR_HWR (1u << 1)
+#define EV4_HIRR_SWR (1u << 2)
+#define EV4_HIRR_ATR (1u << 3)
+#define EV4_INTR_SOFT_READ_SHIFT 14
+#define EV4_INTR_SOFT_WRITE_SHIFT 33
+#define EV4_INTR_AST_READ_SHIFT 29
+#define EV4_INTR_AST_WRITE_SHIFT 48
 
 void ev4_ipr_reset (void)
 {
 ev4_hier = 0;
 ev4_ps_sw = 0;
+ev4_sier = 0;
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    ev5_va_lock = 0;
 }
 
 #define EV4_ICCSR_W_V_ASN       47
@@ -161,6 +173,46 @@ return (((t_uint64) (pins & 0x38)) << 2) |
     (((t_uint64) (pins & 0x07)) << 10);
 }
 
+static uint32 ev4_m300x_irq_pins (void)
+{
+uint32 pins = 0;
+uint32 i;
+
+for (i = 0; i < IPL_HLVL; i++)
+    if (int_req[i])
+        pins |= 1u << i;
+return pins;
+}
+
+uint32 ev4_m300x_intr_summary (void)
+{
+uint32 summary = 0;
+uint32 ast_modes = AST_MASK << (itlb_cm & 3);
+
+if (ev4_m300x_irq_pins () & ev4_hier)
+    summary |= EV4_HIRR_HWR;
+if (ev5_sirr & ev4_sier)
+    summary |= EV4_HIRR_SWR;
+if ((ev4_sier & 2) && (ev5_astrr & ev5_asten & ast_modes))
+    summary |= EV4_HIRR_ATR;
+return summary;
+}
+
+static t_uint64 ev4_m300x_read_requests (void)
+{
+return ev4_hirr_bits (ev4_m300x_irq_pins ()) |
+    ((t_uint64) ev5_sirr << EV4_INTR_SOFT_READ_SHIFT) |
+    ((t_uint64) ev5_astrr << EV4_INTR_AST_READ_SHIFT) |
+    ev4_m300x_intr_summary ();
+}
+
+static t_uint64 ev4_m300x_read_enables (void)
+{
+return ev4_hirr_bits (ev4_hier) |
+    ((t_uint64) ev4_sier << EV4_INTR_SOFT_READ_SHIFT) |
+    ((t_uint64) ev5_asten << EV4_INTR_AST_READ_SHIFT);
+}
+
 uint32 ev4_ps_write_mode (t_uint64 val)
 {
 return ((uint32) (val >> 3)) & 3;
@@ -221,6 +273,9 @@ switch (idx) {
         return 0;
 
     case 9:                                             /* PS */
+        /* EV4 HRM 5.2.11: CM1 reads at bit 34, CM0 at bit 1. */
+        if (cpu_model == ALPHA_PLATFORM_M300X)
+            return ((t_uint64)(itlb_cm & 2) << 33) | ((itlb_cm & 1) << 1);
         return ev4_ps_read ();
 
     case 10:                                            /* EXC_SUM */
@@ -230,25 +285,30 @@ switch (idx) {
         return ev5_palbase & 0x00000003FFFFC000;
 
     case 12:                                            /* HIRR */
-        /* No M300X device drives an external interrupt pin yet. */
-        return cpu_model == ALPHA_PLATFORM_M300X ? 0 : mikasa_pal_live_hirr ();
+        return cpu_model == ALPHA_PLATFORM_M300X ?
+            ev4_m300x_read_requests () : mikasa_pal_live_hirr ();
 
     case 13:                                            /* SIRR */
+        if (cpu_model == ALPHA_PLATFORM_M300X) return ev4_m300x_read_requests ();
         return ((t_uint64) (ev5_sirr & SIRR_M_SIRR)) << SIRR_V_SIRR;
 
     case 14:                                            /* ASTRR */
+        if (cpu_model == ALPHA_PLATFORM_M300X) return ev4_m300x_read_requests ();
         return ev5_astrr & AST_MASK;
 
     case 16: {                                          /* HIER */
         t_uint64 res = ev4_hirr_bits (ev4_hier);
 
+        if (cpu_model == ALPHA_PLATFORM_M300X) return ev4_m300x_read_enables ();
         return res;
         }
 
     case 17:                                            /* SIER */
+        if (cpu_model == ALPHA_PLATFORM_M300X) return ev4_m300x_read_enables ();
         return 0;
 
     case 18:                                            /* ASTER */
+        if (cpu_model == ALPHA_PLATFORM_M300X) return ev4_m300x_read_enables ();
         return ev5_asten & AST_MASK;
 
     default:
@@ -315,10 +375,16 @@ switch (idx) {
     case 6:                                             /* ITBZAP */
     case 7:                                             /* ITBASM */
     case 8:                                             /* ITBIS */
-        tlb_ia (TLB_CI);
+        /* On the 21064, ITBIS has the same effect as ITBZAP (HRM 5.2.10). */
+        tlb_ia (cpu_model == ALPHA_PLATFORM_M300X && idx != 7 ?
+            TLB_CI | TLB_CA : TLB_CI);
         break;
 
     case 9:                                             /* PS */
+        if (cpu_model == ALPHA_PLATFORM_M300X) {
+            tlb_set_cm (ev4_ps_write_mode (val));
+            break;
+            }
         ev4_ps_sw = ((uint32) val) & 0x7;
         itlb_set_cm (ev4_ps_write_mode (val));
         ev5_ipl = (((uint32) val) >> 8) & 0x1F;
@@ -334,19 +400,27 @@ switch (idx) {
         break;
 
     case 13:                                            /* SIRR */
-        ev5_sirr = (((uint32) val) >> SIRR_V_SIRR) & SIRR_M_SIRR;
+        ev5_sirr = (val >> (cpu_model == ALPHA_PLATFORM_M300X ?
+            EV4_INTR_SOFT_WRITE_SHIFT : SIRR_V_SIRR)) & SIRR_M_SIRR;
         break;
 
     case 14:                                            /* ASTRR */
-        ev5_astrr = ((uint32) val) & AST_MASK;
+        if (cpu_model == ALPHA_PLATFORM_M300X) val >>= EV4_INTR_AST_WRITE_SHIFT;
+        ev5_astrr = val & AST_MASK;
         break;
 
     case 16:                                            /* HIER */
         ev4_hier = (((uint32) val) >> 9) & 0x3F;
         break;
 
+    case 17:                                            /* SIER */
+        if (cpu_model == ALPHA_PLATFORM_M300X)
+            ev4_sier = (val >> EV4_INTR_SOFT_WRITE_SHIFT) & SIRR_M_SIRR;
+        break;
+
     case 18:                                            /* ASTER */
-        ev5_asten = ((uint32) val) & AST_MASK;
+        if (cpu_model == ALPHA_PLATFORM_M300X) val >>= EV4_INTR_AST_WRITE_SHIFT;
+        ev5_asten = val & AST_MASK;
         break;
 
     case 19:                                            /* SL_CLR */
@@ -379,7 +453,13 @@ switch (idx) {
     case 6:                                             /* DTBZAP */
     case 7:                                             /* DTBASM */
     case 8:                                             /* DTBIS */
-        tlb_ia (TLB_CD);
+        /* DTBIS removes the selected page, including a kernel ASM mapping.
+           DTBASM preserves ASM mappings and DTBZAP drops all entries. */
+        if (cpu_model == ALPHA_PLATFORM_M300X && idx == 8)
+            tlb_is (val, TLB_CD | TLB_CA);
+        else
+            tlb_ia (cpu_model == ALPHA_PLATFORM_M300X && idx == 6 ?
+                TLB_CD | TLB_CA : TLB_CD);
         break;
 
     case 15:                                            /* ALT_MODE */
