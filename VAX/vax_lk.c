@@ -217,7 +217,7 @@ MTAB lk_mod[] = {
 
 DEVICE lk_dev = {
     "LK", &lk_unit, lk_reg, lk_mod,
-    1, DEV_RDX, 20, 1, DEV_RDX, 8,
+    1, 16, 20, 1, 16, 8,
     NULL, NULL, &lk_reset,
     NULL, NULL, NULL,
     NULL, DEV_DIS | DEV_DEBUG, 0,

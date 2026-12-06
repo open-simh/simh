@@ -29,7 +29,7 @@
 #ifndef _VAX_LK_H_
 #define _VAX_LK_H_
 
-#include "vax_defs.h"
+#include "sim_defs.h"
 #include "sim_video.h"
 
 /* standard key codes */
