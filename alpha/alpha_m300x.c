@@ -76,7 +76,7 @@ static uint8 nvr[50];
 
 extern uint32 int_req[IPL_HLVL];
 extern uint32 intr_summ;
-static UNIT m300x_unit[6];
+static UNIT m300x_unit[10];
 static uint8 rtc[14] = { [RTC_CSRA] = 0x26, [RTC_CSRB] = RTC_24H, [RTC_CSRD] = 0x80 };
 static double rtc_second, rtc_periodic;
 static t_bool rtc_initialized;
@@ -273,6 +273,7 @@ extern t_bool m300x_sfb_access (t_uint64 pa, uint32 length, t_uint64 *value, t_b
 typedef struct {
     uint8 select, wr[16], rx;
     t_bool rx_full;
+    t_bool tx_ip;       /* uranus-2.0cache: TxIP latch, set when a character has been sent */
 } M300X_SCC_CHANNEL;
 
 static M300X_SCC_CHANNEL scc[2][2];
@@ -288,8 +289,60 @@ for (channel = 0; channel < 2; channel++) {
     M300X_SCC_CHANNEL *ch = &scc[chip][channel];
     if (ch->rx_full && (ch->wr[1] & 0x18) == 0x10)
         pending |= channel ? 0x20 : 0x04;
+    /* uranus-2.0cache: OpenVMS drives the console by transmit interrupts. */
+    if ((ch->wr[1] & 2) && ch->tx_ip)
+        pending |= channel ? 0x10 : 0x02;
     }
 return pending;
+}
+
+/* uranus-2.0cache: RR2 read through channel B returns the vector in WR2 with
+   the status of the highest priority interrupt in V3-V1 (V6-V4 when WR9
+   selects status high); 011 when nothing is pending. OpenVMS decodes the
+   interrupt source from these bits. */
+static uint8 scc_rr2 (uint32 chip)
+{
+uint8 vector = scc[chip][0].wr[2], pending = scc_pending (chip), code = 3;
+
+if (pending & 0x20) code = 6;           /* channel A receive */
+else if (pending & 0x10) code = 4;      /* channel A transmit */
+else if (pending & 0x08) code = 5;      /* channel A external/status */
+else if (pending & 0x04) code = 2;      /* channel B receive */
+else if (pending & 0x02) code = 0;      /* channel B transmit */
+else if (pending & 0x01) code = 1;      /* channel B external/status */
+if (scc[chip][1].wr[9] & 0x10)
+    return (vector & 0x8F) | ((code & 4) ? 0x10 : 0) | ((code & 2) ? 0x20 : 0) |
+        ((code & 1) ? 0x40 : 0);
+return (vector & 0xF1) | (code << 1);
+}
+
+/* One character time at the programmed rate, in instructions. A transmitter
+   needs that long to send a character, so TxIP comes back only after the
+   driver has finished with the interrupt that wrote the character. */
+static int32 scc_char_time (const M300X_SCC_CHANNEL *ch)
+{
+uint32 rate = 9600, divider, multiplier;
+double instr;
+
+if ((ch->wr[11] & 0x18) == 0x10 && (ch->wr[14] & 1)) {
+    static const uint32 clock_multiplier[] = { 1, 16, 32, 64 };
+    divider = ch->wr[12] | ((uint32)ch->wr[13] << 8);
+    multiplier = clock_multiplier[ch->wr[4] >> 6];
+    rate = 7372800u / (2 * (divider + 2) * multiplier);
+    }
+instr = 10.0 * alpha_cpu_get_profile ()->frequency_hz / (rate ? rate : 1);
+return instr < 20000.0 ? 20000 : (instr > 2000000.0 ? 2000000 : (int32)instr);
+}
+
+static t_stat m300x_scc_txint_svc (UNIT *uptr)
+{
+uint32 index = (uint32)(uptr - &m300x_unit[6]);
+
+if (cpu_model == ALPHA_PLATFORM_M300X) {
+    scc[index >> 1][index & 1].tx_ip = TRUE;
+    m300x_ioctl_irq ();
+    }
+return SCPE_OK;
 }
 
 static uint32 m300x_io_status (void)
@@ -386,9 +439,20 @@ return cpu_model == ALPHA_PLATFORM_M300X &&
     (scc[0][0].wr[3] & 1);
 }
 
+/* uranus-2.0cache: OpenVMS takes console input from receive interrupts with
+   WR1 mode "interrupt on all characters, parity affects vector" (10b), the
+   only mode in which scc_pending reports a receive interrupt. OSF/1 programs
+   mode 11b, so for it nothing changes. */
+static t_bool scc_rx_pio_enabled (void)
+{
+return cpu_model == ALPHA_PLATFORM_M300X && (ssr & SSR_SCC_RUN) &&
+    !(ssr & SSR_SCC_RX_DMA) && (scc[0][0].wr[3] & 1) &&
+    (scc[0][0].wr[1] & 0x18) == 0x10 && (scc[0][1].wr[9] & 8);
+}
+
 static void scc_rx_schedule (void)
 {
-if (scc_rx_dma_enabled () && !(scc_dma_status & SIR_SCC_RX_OVERRUN))
+if ((scc_rx_dma_enabled () && !(scc_dma_status & SIR_SCC_RX_OVERRUN)) || scc_rx_pio_enabled ())
     sim_activate (&m300x_unit[2], alpha_cpu_get_profile ()->frequency_hz / 1000);
 else
     sim_cancel (&m300x_unit[2]);
@@ -400,8 +464,18 @@ M300X_SCC_CHANNEL *channel = &scc[0][0];
 t_uint64 pa;
 t_stat key;
 
-if (!scc_rx_dma_enabled ())
-    return SCPE_OK;
+if (!scc_rx_dma_enabled ()) {
+    if (!scc_rx_pio_enabled ())
+        return SCPE_OK;
+    key = channel->rx_full ? SCPE_OK : sim_poll_kbd ();
+    if (key >= SCPE_KFLAG) {
+        channel->rx = key & 0xFF;
+        channel->rx_full = TRUE;
+        m300x_ioctl_irq ();
+        }
+    scc_rx_schedule ();
+    return (key > SCPE_OK && key < SCPE_KFLAG) ? key : SCPE_OK;
+    }
 key = channel->rx_full ? (t_stat)(SCPE_KFLAG | channel->rx) : sim_poll_kbd ();
 if (key >= SCPE_KFLAG) {
     pa = scc_dma_address (scc_rx_ptr);
@@ -496,6 +570,8 @@ if (write) {
         ch->select = byte & 7;
         if ((byte & 0x38) == 8)
             ch->select |= 8;
+        else if ((byte & 0x38) == 0x28)             /* Reset Tx Int Pending */
+            ch->tx_ip = FALSE;
         }
     else if (reg == 8) {
         if (ch->wr[5] & 8) {
@@ -511,18 +587,33 @@ if (write) {
                 }
             else if (console)
                 sim_putchar (byte);
+            /* uranus-2.0cache: TxIP is set again once the character has gone out */
+            ch->tx_ip = FALSE;
+            if (ch->wr[1] & 2)
+                sim_activate_abs (&m300x_unit[6 + (chip << 1) + channel], scc_char_time (ch));
             }
         }
     else if (reg == 9) {
-        if (byte & 0x40) memset (&scc[chip][0], 0, sizeof (*ch));
-        if (byte & 0x80) memset (&scc[chip][1], 0, sizeof (*ch));
+        if (byte & 0x40) {
+            memset (&scc[chip][0], 0, sizeof (*ch));
+            sim_cancel (&m300x_unit[6 + (chip << 1)]);
+            }
+        if (byte & 0x80) {
+            memset (&scc[chip][1], 0, sizeof (*ch));
+            sim_cancel (&m300x_unit[7 + (chip << 1)]);
+            }
         scc[chip][1].wr[9] = byte & 0x3F;
         }
-    else ch->wr[reg] = byte;
+    else {
+        ch->wr[reg] = byte;
+        if (reg == 2)                   /* WR2 is shared; RR2 reads it from channel B */
+            scc[chip][0].wr[2] = byte;
+        }
     if (console && (reg == 4 || reg == 5 || reg == 9 ||
         (reg >= 11 && reg <= 14)))
         scc_tx_schedule ();
-    if (chip == 0 && ((console && reg == 3) || reg == 9))
+    if (chip == 0 && ((console && reg == 3) || reg == 9 ||
+        (console && reg == 1 && scc_rx_pio_enabled ())))
         scc_rx_schedule ();
     }
 else {
@@ -537,6 +628,7 @@ else {
         }
     scc_input (chip, channel);
     switch (reg) {
+        case 2: byte = channel ? scc[chip][0].wr[2] : scc_rr2 (chip); break;
         case 3: byte = channel ? scc_pending (chip) : 0; break;
         case 0: byte = 4 | ch->rx_full; break; /* TX buffer empty, RX available */
         case 1: byte = 1; break;               /* all sent */
@@ -754,7 +846,8 @@ if (length == L_QUAD && sparse_address (pa)) {
         case IO_SSR: data = ssr; break;
         case IO_SIR: data = SIR_SERIAL | m300x_io_status (); break;
         case IO_IMR: data = imr; break;
-        default: handled = scc_access (dense, &data, FALSE); break;
+        default: handled = scc_access (dense, &data, FALSE) ||
+            m300x_tcds_access_q (dense, &data, M32, FALSE); break;
         }
     if (handled) {
         *value = data | ((t_uint64)data << 32);
@@ -824,6 +917,8 @@ if (length == L_QUAD && sparse_address (pa)) {
         value = (data & lanes) | (saved & ~lanes);
         length = L_LONG;
         }
+    else if (m300x_tcds_access_q (dense, &data, lanes, TRUE))   /* uranus-2.0cache: OpenVMS */
+        return TRUE;
     }
 if (ioctl_buffer_access (pa, length, &value, TRUE))
     return TRUE;
@@ -834,8 +929,12 @@ if (length == L_LONG) {
         return TRUE;
     switch (pa) {
         case IO_SSR:
-            if ((ssr & SSR_SCC_RUN) && !(data & SSR_SCC_RUN))
+            if ((ssr & SSR_SCC_RUN) && !(data & SSR_SCC_RUN)) {
+                uint32 k;
                 memset (scc, 0, sizeof (scc));
+                for (k = 6; k < 10; k++)
+                    sim_cancel (&m300x_unit[k]);
+                }
             if ((ssr & SSR_ISDN_RUN) && !(data & SSR_ISDN_RUN))
                 memset (&isdn, 0, sizeof (isdn));
             ssr = data & SSR_WRITABLE;
@@ -878,12 +977,15 @@ ssr &= ~(1u << 16);
 
 static t_stat m300x_reset (DEVICE *dptr)
 {
+uint32 i;
 sim_set_uname (&m300x_unit[3], "M300X-NVR");
 ir = tcsr = led = imr = ssr = 0;
 memset (&isdn, 0, sizeof (isdn));
 m300x_lance_reset ();
 int_req[TC_ERROR_PIN] &= ~TC_ERROR_SRC;
 memset (scc, 0, sizeof (scc));
+for (i = 6; i < 10; i++)
+    sim_cancel (&m300x_unit[i]);
 scc_tx_ptr = scc_rx_ptr = scc_dma_status = 0;
 lk_dev.reset (&lk_dev);
 vs_dev.reset (&vs_dev);
@@ -922,7 +1024,11 @@ static UNIT m300x_unit[] = {
     { UDATA (&m300x_scc_rx_svc, 0, 0) },
     { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE, 0) },
     { UDATA (&m300x_sfb_vblank, 0, 0) },
-    { UDATA (&m300x_display_service, 0, 0) }
+    { UDATA (&m300x_display_service, 0, 0) },
+    { UDATA (&m300x_scc_txint_svc, 0, 0) },     /* uranus-2.0cache: TxIP timers, SCC0 B/A, SCC1 B/A */
+    { UDATA (&m300x_scc_txint_svc, 0, 0) },
+    { UDATA (&m300x_scc_txint_svc, 0, 0) },
+    { UDATA (&m300x_scc_txint_svc, 0, 0) }
     };
 
 static uint8 m300x_rom_byte (uint32 descriptor, uint32 offset)
@@ -1120,7 +1226,7 @@ static MTAB m300x_mod[] = {
     };
 
 DEVICE m300x_dev = {
-    .name = "M300X", .units = m300x_unit, .numunits = 6, .modifiers = m300x_mod,
+    .name = "M300X", .units = m300x_unit, .numunits = 10, .modifiers = m300x_mod,
     .registers = m300x_reg, .aradix = 16,
     .awidth = 34, .aincr = 1, .dradix = 16, .dwidth = 32,
     .reset = m300x_reset, .attach = m300x_attach, .detach = m300x_detach

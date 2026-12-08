@@ -99,6 +99,33 @@ t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length);
 #define ALPHA_MODEL_500AU           ALPHA_PLATFORM_500AU
 #define ALPHA_MODEL_MIKASA_4_266    ALPHA_PLATFORM_MIKASA
 
+/* Cycle counter low half (PCC_L) and the Mikasa fractional cycle count
+   share one 64-bit word, so adding mikasa_pcc_step to the word does both
+   (the carry out of the fraction goes into PCC_L). */
+
+typedef union {
+    t_uint64                    q;
+    struct {
+#if defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+        uint32                  l;                      /* PCC<31:0> */
+        uint32                  frac;                   /* fraction */
+#else
+        uint32                  frac;                   /* fraction */
+        uint32                  l;                      /* PCC<31:0> */
+#endif
+        } w;
+    } ALPHA_PCC_FX;
+
+extern ALPHA_PCC_FX alpha_pcc_fx;
+#define PCC_L                   (alpha_pcc_fx.w.l)
+
+/* Amount added to alpha_pcc_fx.q at each instruction: 0 if the PCC is
+   disabled.  alpha_pcc_update_add recomputes it; call it after every change
+   of pcc_enb, mikasa_pcc_step, mikasa_scc_scale or cpu_model. */
+
+extern t_uint64 alpha_pcc_add;
+extern void alpha_pcc_update_add (void);
+
 typedef struct {
     const char *name;
     const char *architecture;
@@ -478,7 +505,8 @@ memcpy (&word, (const unsigned char *)memory + offset, sizeof (word));
 return word;
 }
 
-extern t_bool mikasa_boot_fetch_override_enabled;
+uint32 ReadI (t_uint64 va);
+extern t_bool mikasa_boot_fetch_plain;
 void mikasa_trace_boot_fetch (t_uint64 va, t_uint64 pa);
 t_bool mikasa_sysboot_data_assists_active (void);
 t_bool mikasa_read_boot_fetch_override (t_uint64 pa, uint32 *insn);

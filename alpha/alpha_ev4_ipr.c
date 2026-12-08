@@ -9,7 +9,7 @@ extern t_uint64 ev5_excaddr, ev5_palbase;
 extern t_uint64 ev5_itb_pte, ev5_itb_pte_temp;
 extern t_uint64 ev5_dtb_pte, ev5_dtb_pte_temp;
 extern t_uint64 ev5_va;
-extern uint32 ev5_sirr, ev5_astrr, ev5_asten;
+extern uint32 ev5_sirr, ev5_astrr, ev5_asten; extern const uint32 ast_map[4];
 extern uint32 ev5_crd;
 extern uint32 ev5_itb_tag, ev5_dtb_tag;
 extern uint32 ev5_alt_mode;
@@ -17,7 +17,7 @@ extern uint32 ev5_mm_stat, ev5_va_lock;
 extern uint32 ev5_mcsr;
 extern t_uint64 ev5_icsr;
 extern t_uint64 ev5_dc_test_tag;
-extern uint32 pcc_h, pcc_l, pcc_enb;
+extern uint32 pcc_h, pcc_enb;
 extern uint32 int_req[IPL_HLVL];
 extern uint32 mikasa_irq_mask;
 extern uint32 cpu_model;
@@ -187,7 +187,7 @@ return pins;
 uint32 ev4_m300x_intr_summary (void)
 {
 uint32 summary = 0;
-uint32 ast_modes = AST_MASK << (itlb_cm & 3);
+uint32 ast_modes = ast_map[itlb_cm & 3];   /* uranus-2.0cache: AST of mode n is taken when n <= current mode (OpenVMS) */
 
 if (ev4_m300x_irq_pins () & ev4_hier)
     summary |= EV4_HIRR_HWR;
@@ -342,7 +342,7 @@ switch (idx) {
         return alpha_cpu_get_profile ()->dc_stat_chip_id;
 
     case 16:                                            /* CC */
-        return (((t_uint64) pcc_h) << 32) | ((t_uint64) pcc_l);
+        return (((t_uint64) pcc_h) << 32) | ((t_uint64) PCC_L);
 
     default:
         return ev4_state.abox_ipr_raw[idx & 0x1F];
@@ -471,8 +471,9 @@ switch (idx) {
         break;
 
     case 17:                                            /* CC_CTL */
-        pcc_l = ((uint32) val) & (M32 & ~CC_CTL_MBZ);
+        PCC_L = ((uint32) val) & (M32 & ~CC_CTL_MBZ);
         pcc_enb = (val & CC_CTL_ENB)? 1: 0;
+        alpha_pcc_update_add ();
         break;
 
     case 21:                                            /* FLUSH_IC */
@@ -709,7 +710,7 @@ if (is_abox) switch (idx) {
         res = ev4_read_abox_ipr (idx);
         break;
     case 16:                                            /* CC */
-        res = (((t_uint64) pcc_h) << 32) | ((t_uint64) pcc_l);
+        res = (((t_uint64) pcc_h) << 32) | ((t_uint64) PCC_L);
         break;
     default:
         res = ev4_state.abox_ipr_raw[idx];
@@ -886,8 +887,9 @@ if (is_abox) switch (idx) {
         pcc_h = (uint32) ((val >> 32) & M32);
         break;
     case 17:                                            /* CC_CTL */
-        pcc_l = ((uint32) val) & (M32 & ~CC_CTL_MBZ);
+        PCC_L = ((uint32) val) & (M32 & ~CC_CTL_MBZ);
         pcc_enb = (val & CC_CTL_ENB)? 1: 0;
+        alpha_pcc_update_add ();
         break;
     default:
         ev4_state.abox_ipr_raw[idx] = val;

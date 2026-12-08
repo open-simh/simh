@@ -87,6 +87,60 @@ typedef struct {
     uint32                      pte;                    /* swre/pte */
     } TLBENT;
 
+/* trans_i_kind result classes, used by the ReadI translation cache */
+
+#define TRANS_I_NOCACHE         0
+#define TRANS_I_TLB             1
+#define TRANS_I_SPAGE           2
+
+/* Translation of the last instruction page fetched outside PAL mode */
+
+typedef struct {
+    t_uint64                    vpage;                  /* va >> VA_N_OFF */
+    t_uint64                    pbase;                  /* page base pa */
+    t_uint64                    *mem;                   /* &M[pbase >> 3] or NULL */
+    uint32                      gen;                    /* itlb_gen at fill */
+    uint32                      cm;                     /* itlb_cm at fill */
+    uint32                      eacc;                   /* cm_eacc at fill */
+    uint32                      spage;                  /* itlb_spage at fill */
+    uint32                      tag;                    /* i_mini_tlb.tag at fill */
+    uint32                      kind;                   /* TRANS_I_xxx */
+    } IFETCH_CACHE;
+
+/* A TLB-derived entry is reused only while the instruction mini TLB still
+   holds the same entry, so itlb_search side effects are unchanged.
+   itlb_gen also changes when itlb_cm, cm_eacc, itlb_spage or the
+   instruction mini TLB tag change, so comparing it covers them. */
+
+#define IFC_HIT(va) \
+    ((((va) >> VA_N_OFF) == ifc.vpage) && (ifc.gen == itlb_gen))
+
+/* Page of the sim_instr fetch fast path.  sim_instr sets it to ifc.vpage
+   after a fetch that met all fast path conditions (IFC_HIT, ifc.mem set,
+   no debug output, plain Mikasa boot fetch).  It is invalidated whenever
+   one of them may change: with every itlb_gen change, every ifc refill,
+   every mikasa_boot_fetch_plain update and at sim_instr entry. */
+
+extern t_uint64 ifc_fast_vpage;
+extern t_uint64 *ifc_fast_mem;
+#define IFC_FAST_INVALIDATE()   (ifc_fast_vpage = M64)
+
+/* Data search cache: the result of a dtlb_search hit, kept while dtlb_gen
+   and dtlb_asn are unchanged.  dtlb_gen changes whenever the DTLB contents
+   change, and the search result depends only on them and dtlb_asn, so a
+   valid entry gives what the search would give. */
+
+#define DVC_SIZE                64                      /* power of 2 */
+
+typedef struct {
+    uint32                      gen;                    /* dtlb_gen; 0 = empty */
+    uint32                      vpn;                    /* searched vpn */
+    uint32                      asn;                    /* dtlb_asn */
+    uint32                      pte;                    /* d_mini_tlb.pte */
+    uint32                      pfn;                    /* d_mini_tlb.pfn */
+    uint32                      idx;                    /* dtlb[p].idx */
+    } DTLB_VCACHE;
+
 #define TLB_PHYS_ADDR(t,v) \
     (((((t_uint64) ((t)->pfn | (VA_GETVPN (v) & (t)->gh_mask))) << \
     VA_N_OFF) | VA_GETOFF (v)) & EV5_PA_MASK)

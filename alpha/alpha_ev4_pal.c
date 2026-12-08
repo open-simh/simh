@@ -34,8 +34,9 @@ extern t_uint64 ev5_palshad[PALSHAD_SIZE], ev5_palsave[PALSHAD_SIZE];
 extern t_uint64 pcq[PCQ_SIZE];
 extern int32 pcq_p;
 extern uint32 pc_align, pal_mode, itlb_cm, dtlb_cm;
+extern uint32 itlb_gen;
 extern uint32 ir;
-extern uint32 fpen, pcc_h, pcc_l, lock_flag;
+extern uint32 fpen, pcc_h, lock_flag;
 extern uint32 ev5_ipl;
 extern t_uint64 ev5_icsr;
 extern t_uint64 ev5_excaddr, ev5_palbase;
@@ -209,7 +210,7 @@ ev4_state.dtlb_cm = dtlb_cm;
 ev4_state.ipl = ev5_ipl;
 ev4_state.fpen = fpen;
 ev4_state.pcc_h = pcc_h;
-ev4_state.pcc_l = pcc_l;
+ev4_state.pcc_l = PCC_L;
 ev4_state.lock_flag = lock_flag;
 }
 
@@ -219,11 +220,12 @@ PC = ev4_state.pc;
 pc_align = ev4_state.pc_align;
 pal_mode = ev4_state.pal_mode;
 itlb_cm = ev4_state.itlb_cm;
+itlb_gen++, IFC_FAST_INVALIDATE ();                                             /* itlb_cm may change */
 dtlb_cm = ev4_state.dtlb_cm;
 ev5_ipl = ev4_state.ipl;
 fpen = ev4_state.fpen;
 pcc_h = ev4_state.pcc_h;
-pcc_l = ev4_state.pcc_l;
+PCC_L = ev4_state.pcc_l;
 lock_flag = ev4_state.lock_flag;
 }
 
@@ -278,6 +280,20 @@ if (!ev5_va_lock) {
 return ev4_palent (PC - 4, vector);
 }
 
+/* uranus-2.0cache: an unaligned data reference raises the 21064 UNALIGN
+   trap.  Like a data fault it latches VA and MM_CSR (opcode, Ra and the
+   WR bit, set for stores); the PALcode UNALIGN flow then emulates the
+   access.  This helper gives the WR bit. */
+static uint32 ev4_align_wr (void)
+{
+switch (I_GETOP (ir)) {
+    case OP_STW: case OP_STL: case OP_STQ: case OP_STL_C: case OP_STQ_C:
+    case OP_STF: case OP_STG: case OP_STS: case OP_STT:
+        return 1;
+    }
+return 0;
+}
+
 t_stat pal_proc_excp (uint32 abval)
 {
 if (cpu_model == ALPHA_PLATFORM_M300X) {
@@ -298,6 +314,8 @@ if (cpu_model == ALPHA_PLATFORM_M300X) {
             return ev4_data_exception (EV4_PAL_OFF_DFAULT, 4);
         case EXC_FOX + EXC_W:
             return ev4_data_exception (EV4_PAL_OFF_DFAULT, 9);
+        case EXC_ALIGN:
+            return ev4_data_exception (EV4_PAL_OFF_UNALIGN, ev4_align_wr ());
         case EXC_RSVI:  return ev4_palent (PC - 4, EV4_PAL_OFF_OPCDEC);
         case EXC_FPDIS: return ev4_palent (PC - 4, EV4_PAL_OFF_FEN);
         default:

@@ -595,3 +595,30 @@ t_bool m300x_tcds_access (t_uint64 pa, uint32 *value, t_bool write)
     sim_debug (DBG_REG, &tcds_dev, "%c %06X %08X\n", write ? 'W' : 'R', offset, *value);
     return TRUE;
 }
+
+/* uranus-2.0cache: STQ to sparse space.  The data is in the low longword and
+   the byte lane enables of the store are in the high one.  OpenVMS V6.1 and
+   V6.2 drive the NCR 53C94 and the TCDS registers this way (the SRM console,
+   the OpenVMS boot driver and OSF/1 use longword accesses).  A longword
+   register changes only in the enabled lanes; an 8 bit ESP register sits on
+   byte lane 0 and is written only when that lane is enabled (reading it has
+   side effects, so there is no read-modify-write).  Reads are the same as
+   with a longword access. */
+t_bool m300x_tcds_access_q (t_uint64 pa, uint32 *value, uint32 lanes, t_bool write)
+{
+    uint32 offset, cur;
+
+    if (!write)
+        return m300x_tcds_access (pa, value, FALSE);
+    if (pa < TCDS_BASE || pa >= TCDS_BASE + TCDS_BUF + TCDS_CHAN_B + TCDS_BUF_LEN || (pa & 3))
+        return FALSE;
+    offset = (uint32)(pa - TCDS_BASE);
+    if (offset >= TCDS_ESP && offset < TCDS_ESP + 64)
+        return (lanes & 0xFF) ? m300x_tcds_access (pa, value, TRUE) : TRUE;
+    if (lanes == 0xFFFFFFFFu)
+        return m300x_tcds_access (pa, value, TRUE);
+    if (!m300x_tcds_access (pa, &cur, FALSE))
+        return FALSE;
+    cur = (cur & ~lanes) | (*value & lanes);
+    return m300x_tcds_access (pa, &cur, TRUE);
+}

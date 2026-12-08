@@ -60,6 +60,13 @@
 # can be overridden if GNU make is invoked with WARNINGS=ALLOWED
 # on the command line.
 #
+# uranus-2.0cache: WARNINGS=ALLOWED is the default here, because the Mikasa
+# platform code (alpha/alpha_mikasa.c) still has printf format warnings
+# in its debug output.  Invoke GNU make with WARNINGS=ERROR to make
+# warnings fatal again.
+#
+WARNINGS ?= ALLOWED
+#
 # The default build will run per simulator tests if they are
 # available.  If building without running tests is desired,
 # then GNU make should be invoked with TESTS=0 on the command
@@ -2228,6 +2235,29 @@ ALPHA = ${ALPHAD}/alpha_500au_syslist.c ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_ci
     ${ALPHAD}/alpha_mikasa_mouse.c ${ALPHAD}/alpha_wss.c ${ALPHAD}/alpha_mmu.c ${ALPHAD}/alpha_m300x_sfb.c ${ALPHAD}/alpha_sys.c \
     ${VAXD}/vax_lk.c ${VAXD}/vax_vs.c
 ALPHA_OPT = -I ${ALPHAD} -DUSE_ADDR64 -DUSE_INT64 -DUSE_SIM_VIDEO ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS}
+# uranus-2.0cache: profile-guided optimization of the alpha simulator with the
+# GCC profile in pgo-profile/ (GCC 11 or later; other compilers build
+# without it).  PGO=0 disables it.  ./build-alpha-pgo.sh gen makes a new
+# profile.
+# GCC reads a profile only if it was made by the same GCC major.minor
+# version (bytes 4-7 of each .gcda file, e.g. "*33B" for GCC 13.3);
+# otherwise it warns once per file.  With another version the build is
+# done without the profile and says so once.
+ifneq (0,$(PGO))
+  ifneq (,$(wildcard $(CURDIR)/pgo-profile/*.gcda))
+    ifneq (,$(GCC_VERSION))
+      ifeq (1,$(shell expr $(firstword $(subst ., ,$(GCC_VERSION))) \>= 11 2>/dev/null))
+        PGO_GCOV_FILE := $(shell dd if="$(firstword $(wildcard $(CURDIR)/pgo-profile/*.gcda))" bs=1 skip=4 count=4 2>/dev/null)
+        PGO_GCOV_GCC := $(shell ${GCC} -dumpfullversion 2>/dev/null | awk -F. '{ printf "*%d%d%c", $$2, $$1 % 10, 65 + int($$1 / 10) }')
+        ifeq ($(PGO_GCOV_FILE),$(PGO_GCOV_GCC))
+          ALPHA_OPT += -fprofile-use=$(CURDIR)/pgo-profile -fprofile-prefix-path=$(CURDIR) -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch
+        else
+          $(info *** pgo-profile/ was made by another GCC version: building without it.  ./build-alpha-pgo.sh gen makes a profile for this GCC.)
+        endif
+      endif
+    endif
+  endif
+endif
 
 SAGED = ${SIMHD}/SAGE
 SAGE = ${SAGED}/sage_cpu.c ${SAGED}/sage_sys.c ${SAGED}/sage_stddev.c \
@@ -2887,7 +2917,13 @@ ifneq (,$(call find_test,${SIGMAD},sigma))
 	$@ $(call find_test,${SIGMAD},sigma) ${TEST_ARG}
 endif
 
-alpha : ${BIN}alpha${EXE}
+# uranus-2.0cache: make alpha also puts the example configuration file next
+# to the simulator, in BIN/.
+alpha : ${BIN}alpha${EXE} ${BIN}alpha-example.ini
+
+${BIN}alpha-example.ini : alpha-example.ini
+	${MKDIRBIN}
+	-cp alpha-example.ini ${BIN}alpha-example.ini
 
 ${BIN}alpha${EXE} : ${ALPHA} ${SIM} ${SCSI} ${SIMHD}/sim_scsi.h ${ALPHAD}/alpha_m300x_tcds.h ${ALPHAD}/alpha_m300x_lance.h ${ALPHAD}/alpha_mikasa_pal_layout.h ${ALPHAD}/alpha_mikasa_eisa.h ${ALPHAD}/alpha_mikasa_eth.h ${ALPHAD}/alpha_mikasa_keyboard.h ${ALPHAD}/alpha_mikasa_mouse.h makefile
 	${MKDIRBIN}

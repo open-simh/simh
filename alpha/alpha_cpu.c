@@ -124,6 +124,7 @@
 
 #include "alpha_defs.h"
 #include "alpha_ev5_defs.h"
+#include "alpha_ev4_state.h"
 
 extern void mikasa_trace_low_pc_cpu_jump (t_uint64 inst_pc, uint32 ir,
     uint32 ra, uint32 rb, t_uint64 rbv, t_uint64 new_pc);
@@ -228,7 +229,8 @@ uint32 pc_align = 0;                                    /* PC<1:0> */
 t_uint64 trap_mask = 0;                                 /* trap reg mask */
 uint32 trap_summ = 0;                                   /* trap summary */
 uint32 fpcr = 0;                                        /* fp ctrl reg */
-uint32 pcc_l = 0;                                       /* rpcc high */
+ALPHA_PCC_FX alpha_pcc_fx = { 0 };
+t_uint64 alpha_pcc_add = 0;                            /* see alpha_defs.h */                      /* rpcc low, fraction */
 uint32 pcc_h = 0;                                       /* rpcc low */
 uint32 pcc_enb = 0;
 uint32 arch_mask = AMASK_BWX | AMASK_PRC;               /* arch mask */
@@ -276,15 +278,139 @@ t_stat cpu_set_model (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat cpu_set_hist (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat cpu_show_model (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_stat cpu_show_hist (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+t_stat cpu_set_cache (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+t_stat cpu_show_cache (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_stat cpu_show_virt (FILE *of, UNIT *uptr, int32 val, CONST void *desc);
 t_stat cpu_fprint_one_inst (FILE *st, uint32 ir, t_uint64 pc, t_uint64 ra, t_uint64 rb);
 t_stat mikasa_boot_rom (int32 unitno);
 extern uint32 itlb_cm;
+extern uint32 itlb_gen;
+extern uint32 dtlb_gen;
+extern uint32 itlb_spage;
+extern uint32 cm_eacc;
+extern TLBENT i_mini_tlb;
+extern IFETCH_CACHE ifc;
+extern t_bool mikasa_boot_fetch_plain;
+extern void mikasa_mmu_update_quiet (void);
+extern void mikasa_mmu_refresh_env_quiet (void);
 extern t_uint64 trans_i (t_uint64 va);
 extern uint32 mikasa_scc_scale;
 extern t_uint64 mikasa_pcc_step;
-static uint32 mikasa_pcc_fraction;
+#define mikasa_pcc_fraction (alpha_pcc_fx.w.frac)
 extern DEVICE mikasa_dev;
+extern t_bool mikasa_mmu_quiet;
+extern t_bool mikasa_mmu_fast;
+extern uint32 dtlb_spage;
+extern uint32 cm_racc, cm_wacc;
+extern UNIT cpu_unit;
+extern TLBENT d_mini_tlb;
+extern uint32 dtlb_asn, dtlb_nlu;
+extern DTLB_VCACHE dvc[DVC_SIZE];
+extern void mikasa_mem_write (t_uint64 pa, t_uint64 dat, uint32 lnt);
+
+/* Inline data access for the quiet path (see MMU_QUIET in alpha_mmu.c).
+   fast_dpa returns TRUE and the physical address only when ReadL/ReadQ/
+   WriteL/WriteQ would take their quiet path, translate through the data
+   mini TLB as trans_d_fast does (a mini TLB miss that the data search
+   cache answers refills the mini TLB with the same side effects) and reach
+   memory.  The caller then does exactly what those routines do on that
+   path.  In every other case it returns FALSE and the caller calls the
+   routine itself, which then finds the same translation state as it would
+   have without fast_dpa. */
+
+/* The mapped part of fast_dpa (dmapen set), with dtlb_spage in spage.
+   The fast loop of sim_instr calls it directly. */
+
+#if defined (__GNUC__)
+__attribute__ ((always_inline))
+#endif
+static inline t_bool fast_dpa_mapped (t_uint64 va, uint32 acc, uint32 spage,
+    t_uint64 *pa)
+{
+uint32 vpn = VA_GETVPN (va);
+uint32 va_sext = VA_GETSEXT (va);
+
+if (((va_sext != 0) && (va_sext != VA_M_SEXT)) ||
+    ((spage & SPEN_43) && (VPN_GETSP43 (vpn) == 2)) ||
+    ((spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)))
+    return FALSE;
+if (vpn != d_mini_tlb.tag) {                            /* mini TLB miss? */
+    DTLB_VCACHE *c = &dvc[vpn & (DVC_SIZE - 1)];
+
+    if ((c->gen != dtlb_gen) || (c->vpn != vpn) ||
+        (c->asn != dtlb_asn))                           /* search needed? */
+        return FALSE;
+    d_mini_tlb.tag = vpn;                               /* as trans_d_fast */
+    d_mini_tlb.pte = c->pte;
+    d_mini_tlb.pfn = c->pfn;
+    d_mini_tlb.gh_mask = 0;
+    if ((cpu_model != ALPHA_MODEL_MIKASA_4_266) ||
+        ((dtlb_nlu == c->idx) &&
+         !(ev4_state.abox_ipr_raw[14] & EV4_ABOX_DTB_RR)))
+        dtlb_nlu = (c->idx + 1) % DTLB_SIZE;
+    }
+if (acc & ~d_mini_tlb.pte)
+    return FALSE;
+*pa = TLB_PHYS_ADDR (&d_mini_tlb, va);
+return ADDR_IS_MEM (*pa);
+}
+
+#if defined (__GNUC__)
+__attribute__ ((always_inline))
+#endif
+static inline t_bool fast_dpa (t_uint64 va, uint32 acc, t_uint64 *pa)
+{
+if (!mikasa_mmu_fast)                                   /* quiet, no debug */
+    return FALSE;
+if (dmapen)
+    return fast_dpa_mapped (va, acc, dtlb_spage, pa);
+*pa = va;
+return ADDR_IS_MEM (*pa);
+}
+
+static inline t_uint64 fast_read_l (t_uint64 va)
+{
+t_uint64 pa;
+
+if (!(va & 3) && fast_dpa (va, cm_racc, &pa))
+    return (pa & 4) ? ((M[pa >> 3] >> 32) & M32) : (M[pa >> 3] & M32);
+return ReadL (va);
+}
+
+static inline t_uint64 fast_read_q (t_uint64 va)
+{
+t_uint64 pa;
+
+if (!(va & 7) && fast_dpa (va, cm_racc, &pa))
+    return M[pa >> 3];
+return ReadQ (va);
+}
+
+static inline void fast_write_l (t_uint64 va, t_uint64 dat)
+{
+t_uint64 pa;
+
+if (!(va & 3) && fast_dpa (va, cm_wacc, &pa)) {
+    dat = dat & M32;
+    if (pa & 4) M[pa >> 3] = (M[pa >> 3] & M32) | (dat << 32);
+    else M[pa >> 3] = (M[pa >> 3] & ~((t_uint64) M32)) | dat;
+    mikasa_mem_write (pa, dat, L_LONG);
+    return;
+    }
+WriteL (va, dat);
+}
+
+static inline void fast_write_q (t_uint64 va, t_uint64 dat)
+{
+t_uint64 pa;
+
+if (!(va & 7) && fast_dpa (va, cm_wacc, &pa)) {
+    M[pa >> 3] = dat;
+    mikasa_mem_write (pa, dat, L_QUAD);
+    return;
+    }
+WriteQ (va, dat);
+}
 
 #define MIKASA_DBG_TRACE 0x0100
 
@@ -394,7 +520,7 @@ REG cpu_reg[] = {
     { HRDATA (TRAPS, trap_summ, 8) },
     { HRDATA (TRAPM, trap_mask, 64) },
     { HRDATA (PCCH, pcc_h, 32) },
-    { HRDATA (PCCL, pcc_l, 32) },
+    { HRDATA (PCCL, PCC_L, 32) },
     { FLDATA (LOCK, lock_flag, 0) },
     { FLDATA (VAXF, vax_flag, 0) },
     { FLDATA (PALMODE, pal_mode, 0) },
@@ -451,6 +577,9 @@ MTAB cpu_mod[] = {
       NULL, &cpu_show_tlb },
     { MTAB_XTD|MTAB_VDV|MTAB_NMO|MTAB_SHP, 0, "HISTORY", "HISTORY",
       &cpu_set_hist, &cpu_show_hist },
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR|MTAB_NMO|MTAB_SHP, 0, "CACHE", "CACHE",
+      &cpu_set_cache, &cpu_show_cache, NULL,
+      "Decoded instruction cache of the fast loop: CACHE=ENABLE or CACHE=DISABLE (default)" },
     { 0 }
     };
 
@@ -468,11 +597,11 @@ static void mikasa_advance_pcc (uint32 intervals)
 {
 if (mikasa_pcc_step) {
     t_uint64 cycles = mikasa_pcc_step * intervals + mikasa_pcc_fraction;
-    pcc_l += (uint32)(cycles >> 32);
+    PCC_L += (uint32)(cycles >> 32);
     mikasa_pcc_fraction = (uint32)cycles;
     }
 else
-    pcc_l += intervals * (mikasa_scc_scale ? mikasa_scc_scale : 1);
+    PCC_L += intervals * (mikasa_scc_scale ? mikasa_scc_scale : 1);
 }
 
 void mikasa_idle (t_bool respect_ipl)
@@ -588,37 +717,754 @@ if (trace_alloc &&
     }
 }
 
-static SIM_INLINE uint32 ReadI (t_uint64 va)
-{
-t_uint64 pa;
-uint32 insn;
+/* Integer operate functions (opcodes 10, 11, 12), shared by the main
+   instruction switch and the fast loop in sim_instr.  rav, rbv and rcv
+   are R[ra], the second operand and the old R[rc]; the result goes to
+   R[rc] unless rc is 31. */
 
-if (!pal_mode) {                                        /* mapping on? */
-    pa = trans_i (va);
-    if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_TRACE) &&
-        cpu_model == ALPHA_PLATFORM_MIKASA)
-        mikasa_trace_boot_fetch (va, pa);
-    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
-        mikasa_boot_fetch_override_enabled &&
-        mikasa_read_boot_fetch_override (pa, &insn))
-        return insn;
+#if defined (__GNUC__)
+#define ALPHA_OP_INLINE inline __attribute__ ((always_inline))
+#else
+#define ALPHA_OP_INLINE inline
+#endif
+
+static ALPHA_OP_INLINE t_uint64 alpha_op_ialu (uint32 ir, t_uint64 rav, t_uint64 rbv,
+    t_uint64 rcv)
+{
+int32 i;
+t_uint64 res;
+uint32 fnc = I_GETIFNC (ir);
+
+switch (fnc) {                                  /* case on function */
+
+    case 0x00:                                      /* ADDL */
+        res = SEXT_L_Q (rav + rbv);
+        break;
+
+    case 0x02:                                      /* S4ADDL */
+        res = SEXT_L_Q ((rav << 2) + rbv);
+        break;
+
+    case 0x09:                                      /* SUBL */
+        res = SEXT_L_Q (rav - rbv);
+        break;
+
+    case 0x0B:                                      /* S4SUBL */
+        res = SEXT_L_Q ((rav << 2) - rbv);
+        break;
+
+    case 0x0F:                                      /* CMPBGE */
+        for (i = 0, res = 0; i < 8; i++) {
+            if ((rav & byte_mask[i]) >= (rbv & byte_mask[i]))
+                res = res | ((t_uint64) 1u << i);
+            }
+        break;
+
+    case 0x12:                                      /* S8ADDL */
+        res = SEXT_L_Q ((rav << 3) + rbv);
+        break;
+
+    case 0x1B:                                      /* S8SUBL */
+        res = SEXT_L_Q ((rav << 3) - rbv);
+        break;
+
+    case 0x1D:                                      /* CMPULT */
+        res = (rav < rbv);
+        break;
+
+    case 0x20:                                      /* ADDQ */
+        res = rav + rbv;
+        break;
+
+    case 0x22:                                      /* S4ADDQ */
+        res = (rav << 2) + rbv;
+        break;
+
+    case 0x29:                                      /* SUBQ */
+        res = rav - rbv;
+        break;
+
+    case 0x2B:                                      /* S4SUBQ */
+        res = (rav << 2) - rbv;
+        break;
+
+    case 0x2D:                                      /* CMPEQ */
+        res = (rav == rbv);
+        break;
+
+    case 0x32:                                      /* S8ADDQ */
+        res = (rav << 3) + rbv;
+        break;
+
+    case 0x3B:                                      /* S8SUBQ */
+        res = (rav << 3) - rbv;
+        break;
+
+    case 0x3D:                                      /* CMPULE */
+        res = (rav <= rbv);
+        break;
+
+    case 0x40:                                      /* ADDL/V */
+        res = SEXT_L_Q (rav + rbv);
+        if (((~rav ^ rbv) & (rav ^ res)) & L_SIGN)
+            arith_trap (TRAP_IOV, ir);
+        break;
+
+    case 0x49:                                      /* SUBL/V */
+        res = SEXT_L_Q (rav - rbv);
+        if (((rav ^ rbv) & (~rbv ^ res)) & L_SIGN)
+            arith_trap (TRAP_IOV, ir);
+        break;
+
+    case 0x4D:                                      /* CMPLT */
+        res = (rav ^ Q_SIGN) < (rbv ^ Q_SIGN);
+        break;
+
+    case 0x60:                                      /* ADDQ/V */
+        res = rav + rbv;
+        if (((~rav ^ rbv) & (rav ^ res)) & Q_SIGN)
+            arith_trap (TRAP_IOV, ir);
+        break;
+
+    case 0x69:                                      /* SUBQ/V */
+        res = rav - rbv;
+        if (((rav ^ rbv) & (~rbv ^ res)) & Q_SIGN)
+            arith_trap (TRAP_IOV, ir);
+        break;
+
+    case 0x6D:                                      /* CMPLE */
+        res = (rav ^ Q_SIGN) <= (rbv ^ Q_SIGN);
+        break;
+    default:
+        res = rcv;
+        break;
     }
-else {
-    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
-        mikasa_read_pal_rom_word (va, &insn))
-        return insn;
-    pa = va;
-    }
-if (ADDR_IS_MEM (pa))
-    return alpha_ram_read_longword (M, pa);
-return (uint32) ReadPL (pa);
+return res;
 }
 
+static ALPHA_OP_INLINE t_uint64 alpha_op_ilog (uint32 ir, t_uint64 rav, t_uint64 rbv,
+    t_uint64 rcv)
+{
+t_uint64 res;
+uint32 fnc = I_GETIFNC (ir);
+
+switch (fnc) {                                  /* case on function */
+
+    case 0x00:                                      /* AND */
+        res = rav & rbv;
+        break;
+
+    case 0x08:                                      /* BIC */
+        res = rav & ~rbv;
+        break;
+
+    case 0x14:                                      /* CMOVLBS */
+        if ((rav & 1) != 0) res = rbv;
+        else res = rcv;
+        break;
+
+    case 0x16:                                      /* CMOVLBC */
+        if ((rav & 1) == 0) res = rbv;
+        else res = rcv;
+        break;
+
+    case 0x20:                                      /* BIS */
+        res = rav | rbv;
+        break;
+
+    case 0x24:                                      /* CMOVEQ */
+        if (rav == 0) res = rbv;
+        else res = rcv;
+        break;
+
+    case 0x26:                                      /* CMOVNE */
+        if (rav != 0) res = rbv;
+        else res = rcv;
+        break;
+
+    case 0x28:                                      /* ORNOT */
+        res = rav | ~rbv;
+        break;
+
+    case 0x40:                                      /* XOR */
+        res = rav ^ rbv;
+        break;
+
+    case 0x44:                                      /* CMOVLT */
+        if (rav & Q_SIGN) res = rbv;
+        else res = rcv;
+        break;
+
+    case 0x46:                                      /* CMOVGE */
+        if (!(rav & Q_SIGN)) res = rbv;
+        else res = rcv;
+        break;
+
+    case 0x48:                                      /* EQV */
+        res = rav ^ ~rbv;
+        break;
+
+    case 0x61:                                      /* AMASK */
+        res = rbv & ~arch_mask;
+        break;
+
+    case 0x64:                                      /* CMOVLE */
+        if ((rav & Q_SIGN) || (rav == 0)) res = rbv;
+        else res = rcv;
+        break;
+
+    case 0x66:                                      /* CMOVGT */
+        if (!(rav & Q_SIGN) && (rav != 0)) res = rbv;
+        else res = rcv;
+        break;
+
+    case 0x6C:                                      /* IMPLVER */
+        res = impl_ver;
+        break;
+
+    default:
+        res = rcv;
+        break;
+    }
+return res;
+}
+
+static ALPHA_OP_INLINE t_uint64 alpha_op_ishft (uint32 ir, t_uint64 rav, t_uint64 rbv,
+    t_uint64 rcv)
+{
+uint32 sc;
+t_uint64 res;
+uint32 fnc = I_GETIFNC (ir);
+
+switch (fnc) {                                  /* case on function */
+
+    case 0x02:                                      /* MSKBL */
+        sc = ((uint32) rbv) & 7;
+        res = byte_zap (rav, 0x1 << sc);
+        break;
+
+    case 0x06:                                      /* EXTBL */
+        sc = (((uint32) rbv) << 3) & 0x3F;
+        res = (rav >> sc) & M8;
+        break;
+
+    case 0x0B:                                      /* INSBL */
+        sc = (((uint32) rbv) << 3) & 0x3F;
+        res = (rav & M8) << sc;
+        break;
+
+    case 0x12:                                      /* MSKWL */
+        sc = ((uint32) rbv) & 7;
+        res = byte_zap (rav, 0x3 << sc);
+        break;
+
+    case 0x16:                                      /* EXTWL */
+        sc = (((uint32) rbv) << 3) & 0x3F;
+        res = (rav >> sc) & M16;
+        break;
+
+    case 0x1B:                                      /* INSWL */
+        sc = (((uint32) rbv) << 3) & 0x3F;
+        res = (rav & M16) << sc;
+        break;
+
+    case 0x22:                                      /* MSKLL */
+        sc = ((uint32) rbv) & 7;
+        res = byte_zap (rav, 0xF << sc);
+        break;
+
+    case 0x26:                                      /* EXTLL */
+        sc = (((uint32) rbv) << 3) & 0x3F;
+        res = (rav >> sc) & M32;
+        break;
+
+    case 0x2B:                                      /* INSLL */
+        sc = (((uint32) rbv) << 3) & 0x3F;
+        res = (rav & M32) << sc;
+        break;
+
+    case 0x30:                                      /* ZAP */
+        res = byte_zap (rav, (uint32) rbv);
+        break;
+
+    case 0x31:                                      /* ZAPNOT */
+        res = byte_zap (rav, ~((uint32) rbv));
+        break;
+
+    case 0x32:                                      /* MSKQL */
+        sc = ((uint32) rbv) & 7;
+        res = byte_zap (rav, 0xFF << sc);
+        break;
+
+    case 0x34:                                      /* SRL */
+        sc = ((uint32) rbv) & 0x3F;
+        res = rav >> sc;
+        break;
+
+    case 0x36:                                      /* EXTQL */
+        sc = (((uint32) rbv) << 3) & 0x3F;
+        res = rav >> sc;
+        break;
+
+    case 0x39:                                      /* SLL */
+        sc = ((uint32) rbv) & 0x3F;
+        res = rav << sc;
+        break;
+
+    case 0x3B:                                      /* INSQL */
+        sc = (((uint32) rbv) << 3) & 0x3F;
+        res = rav << sc;
+        break;
+
+    case 0x3C:                                      /* SRA */
+        sc = ((uint32) rbv) & 0x3F;
+        res = (rav >> sc);
+        if (sc && (rav & Q_SIGN)) res = res |
+            (((t_uint64) M64) << (64 - sc));
+        break;
+
+    case 0x52:                                      /* MSKWH */
+        sc = 8 - (((uint32) rbv) & 7);
+        res = byte_zap (rav, 0x3 >> sc);
+        break;
+
+    case 0x57:                                      /* INSWH */
+        sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
+        res = sc ? (rav & M16) >> sc : 0;
+        break;
+
+    case 0x5A:                                      /* EXTWH */
+        sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
+        res = (rav << sc) & M16;
+        break;
+
+    case 0x62:                                      /* MSKLH */
+        sc = 8 - (((uint32) rbv) & 7);
+        res = byte_zap (rav, 0xF >> sc);
+        break;
+
+    case 0x67:                                      /* INSLH */
+        sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
+        res = sc ? (rav & M32) >> sc : 0;
+        break;
+
+    case 0x6A:                                      /* EXTLH */
+        sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
+        res = (rav << sc) & M32;
+        break;
+
+    case 0x72:                                      /* MSKQH */
+        sc = 8 - (((uint32) rbv) & 7);
+        res = byte_zap (rav, 0xFF >> sc);
+        break;
+
+    case 0x77:                                      /* INSQH */
+        sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
+        res = sc ? rav >> sc : 0;
+        break;
+
+    case 0x7A:                                      /* EXTQH */
+        sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
+        res = rav << sc;
+        break;
+
+    default:
+        res = rcv;
+        break;
+    }
+return res;
+}
+
+/* PCC increment per instruction (see alpha_defs.h).  The same as the
+   original in-line code: Mikasa adds mikasa_pcc_step to the fixed-point
+   word if set, otherwise SCCSCALE (at least 1) cycles; other models add 1
+   cycle.  Adding n << 32 to the word adds n to PCC_L modulo 2^32 and
+   leaves the fraction unchanged. */
+
+void alpha_pcc_update_add (void)
+{
+if (!pcc_enb)
+    alpha_pcc_add = 0;
+else if (cpu_model == ALPHA_PLATFORM_MIKASA) {
+    if (mikasa_pcc_step)
+        alpha_pcc_add = mikasa_pcc_step;
+    else alpha_pcc_add = ((t_uint64) (mikasa_scc_scale ? mikasa_scc_scale : 1)) << 32;
+    }
+else alpha_pcc_add = ((t_uint64) 1) << 32;
+}
+
+
+/* Decoded instruction cache of the fast loop in sim_instr.  One page of
+   entries per physical memory page that the fast loop has fetched from,
+   one entry per longword: the instruction word it was decoded from, the
+   handler (a label in sim_instr) and a displacement already sign-extended
+   and shifted.  The fast loop uses an entry only if its word is the word
+   now in memory, and decodes it again otherwise, so memory written by
+   anything (stores, DMA, the console) can never run stale code.  A new
+   page starts with every entry pointing at the decoder.  The pages are
+   allocated when first needed and all freed past FDEC_MAX_PAGES. */
+
+typedef struct {
+    const void          *h;                             /* handler */
+    uint32              w;                              /* instruction */
+    int32               imm;                            /* displacement */
+    } FAST_DEC;
+
+#define FDEC_PAGE_N     (1u << (VA_N_OFF - 2))          /* entries per page */
+#define FDEC_MAX_PAGES  2048                            /* 64 MB of entries */
+
+/* Switch of the decoded instruction cache: SET CPU CACHE=ENABLE or
+   DISABLE.  Off unless the configuration file turns it on; then the fast
+   loop runs without the cache (the second fast loop below). */
+
+static t_bool alpha_fast_cache = FALSE;
+
+static FAST_DEC **fdec_tab = NULL;                      /* by physical page */
+static uint32 fdec_ntab = 0;
+static uint32 fdec_used = 0;
+static const t_uint64 *fdec_m = NULL;                   /* M of fdec_tab */
+
+static void fdec_free_all (void)
+{
+uint32 i;
+
+for (i = 0; i < fdec_ntab; i++) {
+    free (fdec_tab[i]);
+    fdec_tab[i] = NULL;
+    }
+fdec_used = 0;
+}
+
+/* Give back all memory of the cache. */
+
+static void fdec_release (void)
+{
+fdec_free_all ();
+free (fdec_tab);
+fdec_tab = NULL;
+fdec_ntab = 0;
+fdec_m = NULL;
+}
+
+/* Called at sim_instr start: the table follows M and MEMSIZE. */
+
+static void fdec_check_mem (void)
+{
+uint32 n = (uint32) (((t_uint64) MEMSIZE) >> VA_N_OFF);
+
+if ((fdec_m == M) && (fdec_ntab == n) && ((fdec_tab != NULL) || (n == 0)))
+    return;
+fdec_free_all ();
+free (fdec_tab);
+fdec_tab = NULL;
+fdec_ntab = 0;
+fdec_m = M;
+if ((M == NULL) || (n == 0))
+    return;
+fdec_tab = (FAST_DEC **) calloc (n, sizeof (FAST_DEC *));
+if (fdec_tab != NULL)
+    fdec_ntab = n;
+}
+
+/* New page of entries for physical page ppn, all pointing at init. */
+
+static FAST_DEC *fdec_alloc (uint32 ppn, const void *init)
+{
+FAST_DEC *p;
+uint32 i;
+
+if (fdec_used >= FDEC_MAX_PAGES)                        /* too many? */
+    fdec_free_all ();                                   /* start again */
+p = (FAST_DEC *) malloc (FDEC_PAGE_N * sizeof (FAST_DEC));
+if (p == NULL)
+    return NULL;
+for (i = 0; i < FDEC_PAGE_N; i++) {
+    p[i].h = init;
+    p[i].w = 0;
+    p[i].imm = 0;
+    }
+fdec_tab[ppn] = p;
+fdec_used++;
+return p;
+}
+
+t_stat cpu_set_cache (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+if ((cptr == NULL) || (*cptr == 0))
+    return SCPE_MISVAL;
+if (MATCH_CMD (cptr, "ENABLE") == 0)
+    alpha_fast_cache = TRUE;
+else if (MATCH_CMD (cptr, "DISABLE") == 0) {
+    alpha_fast_cache = FALSE;
+    fdec_release ();
+    }
+else return SCPE_ARG;
+return SCPE_OK;
+}
+
+t_stat cpu_show_cache (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+fprintf (st, "cache=%s\n", alpha_fast_cache? "enable": "disable");
+return SCPE_OK;
+}
+
+/* The fast loop without the decoded instruction cache (CACHE=DISABLE) is a
+   function of its own: a function with computed gotos links every indirect
+   jump to every label whose address is taken, so two such loops in one
+   function slow each other down.  It returns 1 to go on at the loop head of
+   sim_instr and 0 to run the instruction at PC there; the state is passed in
+   the globals (PC, sim_interval, PCC, ir). */
+
+#if defined (__GNUC__) && defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#if !defined (__clang__)
+__attribute__ ((noinline, optimize ("no-crossjumping")))
+#else
+__attribute__ ((noinline))
+#endif
+static int alpha_fast_loop3 (void)
+{
+uint32 ra, rb, rc, fnc;
+t_uint64 rbv, res;
+    static const void *const fast_op[64] = {
+        [0 ... 63] = &&fast3_exit_slow,
+        [OP_LDA] = &&fast3_lda,      [OP_LDAH] = &&fast3_ldah,
+        [OP_LDQ_U] = &&fast3_ldq_u,  [OP_STQ_U] = &&fast3_stq_u,
+        [OP_IALU] = &&fast3_ialu,    [OP_ILOG] = &&fast3_ilog,
+        [OP_ISHFT] = &&fast3_ishft,  [OP_JMP] = &&fast3_jmp,
+        [OP_LDL] = &&fast3_ldl,      [OP_LDQ] = &&fast3_ldq,
+        [OP_STL] = &&fast3_stl,      [OP_STQ] = &&fast3_stq,
+        [OP_BR] = &&fast3_br,        [OP_BSR] = &&fast3_br,
+        [OP_BLBC] = &&fast3_blbc,    [OP_BEQ] = &&fast3_beq,
+        [OP_BLT] = &&fast3_blt,      [OP_BLE] = &&fast3_ble,
+        [OP_BLBS] = &&fast3_blbs,    [OP_BNE] = &&fast3_bne,
+        [OP_BGE] = &&fast3_bge,      [OP_BGT] = &&fast3_bgt
+        };
+    t_uint64 fpc = PC;
+    int32 fint = sim_interval;
+    t_uint64 fpcc = alpha_pcc_fx.q;
+    t_uint64 fpcc_add = alpha_pcc_add;
+    const t_uint64 fvpage = ifc_fast_vpage;
+    const uint8 *const fmem = (const uint8 *) ifc_fast_mem;
+    uint32 fir = ir;
+    uint32 fspage = dtlb_spage;                     /* for fast_dpa_mapped */
+    uint32 fracc = cm_racc;
+    uint32 fwacc = cm_wacc;
+    uint32 w;
+    t_uint64 fea, fpa, fdat;
+
+#define FAST_NEXT       if (fint <= 0) goto fast3_exit_top; \
+                    if ((fpc >> VA_N_OFF) != fvpage) goto fast3_exit_slow; \
+                    memcpy (&w, fmem + (fpc & (VA_M_OFF & ~3)), sizeof (w)); \
+                    ra = I_GETRA (w); \
+                    rb = I_GETRB (w); \
+                    goto *fast_op[I_GETOP (w)]
+#define FAST_COMMIT     fint = fint - 1, fpcc = fpcc + fpcc_add, \
+                    fpc = (fpc + 4) & M64, fir = w
+#define FAST_SYNC_OUT   PC = fpc, sim_interval = fint, \
+                    alpha_pcc_fx.q = fpcc, ir = fir
+#define FAST_PCQ        pcq[pcq_p = (pcq_p - 1) & PCQ_MASK] = (fpc - 4) & M64
+#define FAST_BRANCH     fpc = (fpc + (SEXT_BDSP (I_GETBDSP (w)) << 2)) & M64
+#define FAST_COND_BR(c) FAST_COMMIT; \
+                    if (c) { FAST_PCQ; FAST_BRANCH; } \
+                    FAST_NEXT
+#define FAST_MEM_EA     ((R[rb] + SEXT_MDSP (I_GETMDSP (w))) & M64)
+#define FAST_OPR(f)     rc = I_GETRC (w); \
+                    rbv = (w & I_ILIT)? I_GETLIT8 (w): R[rb]; \
+                    res = f (w, R[ra], rbv, R[rc]); \
+                    if (rc != 31) R[rc] = res & M64; \
+                    FAST_NEXT
+
+    FAST_NEXT;
+
+fast3_ialu:
+    fnc = I_GETIFNC (w);
+    if (((fnc & 0x5F) == 0x40) || ((fnc & 0x5F) == 0x49))
+        goto fast3_exit_slow;                        /* /V: may trap */
+    FAST_COMMIT;
+    FAST_OPR (alpha_op_ialu);
+
+fast3_ilog:
+    FAST_COMMIT;
+    FAST_OPR (alpha_op_ilog);
+
+fast3_ishft:
+    FAST_COMMIT;
+    FAST_OPR (alpha_op_ishft);
+
+fast3_lda:
+    FAST_COMMIT;
+    if (ra != 31)
+        R[ra] = (R[rb] + SEXT_MDSP (I_GETMDSP (w))) & M64;
+    FAST_NEXT;
+
+fast3_ldah:
+    FAST_COMMIT;
+    if (ra != 31)
+        R[ra] = (R[rb] + SEXT_L_Q (I_GETMDSP (w) << 16)) & M64;
+    FAST_NEXT;
+
+fast3_ldq_u:
+    if (ra != 31) {
+        fea = FAST_MEM_EA & ~7;
+        if (!fast_dpa_mapped (fea, fracc, fspage, &fpa))
+            goto fast3_exit_slow;
+        FAST_COMMIT;
+        R[ra] = M[fpa >> 3];
+        }
+    else FAST_COMMIT;
+    FAST_NEXT;
+
+fast3_ldl:
+    if (ra != 31) {
+        fea = FAST_MEM_EA;
+        if ((fea & 3) || !fast_dpa_mapped (fea, fracc, fspage, &fpa))
+            goto fast3_exit_slow;
+        FAST_COMMIT;
+        fdat = (fpa & 4)? ((M[fpa >> 3] >> 32) & M32):
+            (M[fpa >> 3] & M32);
+        R[ra] = SEXT_L_Q (fdat);
+        }
+    else FAST_COMMIT;
+    FAST_NEXT;
+
+fast3_ldq:
+    if (ra != 31) {
+        fea = FAST_MEM_EA;
+        if ((fea & 7) || !fast_dpa_mapped (fea, fracc, fspage, &fpa))
+            goto fast3_exit_slow;
+        FAST_COMMIT;
+        R[ra] = M[fpa >> 3];
+        }
+    else FAST_COMMIT;
+    FAST_NEXT;
+
+fast3_stl:
+    fea = FAST_MEM_EA;
+    if ((fea & 3) || !fast_dpa_mapped (fea, fwacc, fspage, &fpa))
+        goto fast3_exit_slow;
+    FAST_COMMIT;
+    fdat = R[ra] & M32;
+    if (fpa & 4) M[fpa >> 3] = (M[fpa >> 3] & M32) | (fdat << 32);
+    else M[fpa >> 3] = (M[fpa >> 3] & ~((t_uint64) M32)) | fdat;
+    FAST_SYNC_OUT;
+    mikasa_mem_write (fpa, fdat, L_LONG);
+    goto fast3_store_done;
+
+fast3_stq:
+    fea = FAST_MEM_EA;
+    if ((fea & 7) || !fast_dpa_mapped (fea, fwacc, fspage, &fpa))
+        goto fast3_exit_slow;
+    FAST_COMMIT;
+    fdat = R[ra];
+    M[fpa >> 3] = fdat;
+    FAST_SYNC_OUT;
+    mikasa_mem_write (fpa, fdat, L_QUAD);
+    goto fast3_store_done;
+
+fast3_stq_u:
+    fea = FAST_MEM_EA & ~7;
+    if (!fast_dpa_mapped (fea, fwacc, fspage, &fpa))
+        goto fast3_exit_slow;
+    FAST_COMMIT;
+    fdat = R[ra];
+    M[fpa >> 3] = fdat;
+    FAST_SYNC_OUT;
+    mikasa_mem_write (fpa, fdat, L_QUAD);
+    goto fast3_store_done;
+
+fast3_jmp:                                           /* JMP, JSR, RET, JSR_CO */
+    FAST_COMMIT;                                    /* trace hooks are off */
+    FAST_PCQ;
+    fdat = R[rb];                                   /* in case Ra = Rb */
+    if (ra != 31) R[ra] = fpc & ~((t_uint64) 3);
+    fpc = (fdat & ~((t_uint64) 3)) | (fpc & 3);
+    FAST_NEXT;
+
+fast3_br:                                            /* BR, BSR */
+    if (w == 0xc3ffff78)                            /* VMS idle branch */
+        goto fast3_exit_slow;
+    FAST_COMMIT;
+    FAST_PCQ;
+    if (ra != 31) R[ra] = fpc & ~((t_uint64) 3);
+    FAST_BRANCH;
+    FAST_NEXT;
+
+fast3_blbc:
+    FAST_COND_BR ((R[ra] & 1) == 0);
+
+fast3_beq:
+    FAST_COND_BR (R[ra] == 0);
+
+fast3_blt:
+    FAST_COND_BR (R[ra] & Q_SIGN);
+
+fast3_ble:
+    FAST_COND_BR ((R[ra] == 0) || (R[ra] & Q_SIGN));
+
+fast3_blbs:
+    FAST_COND_BR ((R[ra] & 1) != 0);
+
+fast3_bne:
+    if ((w == 0xf63fff8a) || (w == 0xf63fff89))
+        goto fast3_exit_slow;                        /* VMS idle branches */
+    FAST_COND_BR (R[ra] != 0);
+
+fast3_bge:
+    FAST_COND_BR (!(R[ra] & Q_SIGN));
+
+fast3_bgt:
+    FAST_COND_BR ((R[ra] != 0) && !(R[ra] & Q_SIGN));
+
+fast3_store_done:                                    /* after the call */
+    fpc = PC;                                       /* read state again */
+    fint = sim_interval;
+    fpcc = alpha_pcc_fx.q;
+    fpcc_add = alpha_pcc_add;
+    fir = ir;
+    fspage = dtlb_spage;
+    fracc = cm_racc;
+    fwacc = cm_wacc;
+    if (pal_mode || (intr_summ != 0) || (trap_summ != 0) ||
+        !mikasa_mmu_fast || !dmapen ||
+        (ifc_fast_vpage != fvpage) ||
+        ((const uint8 *) ifc_fast_mem != fmem))
+        goto fast3_exit_top;
+    FAST_NEXT;
+
+fast3_exit_top:                                      /* to the loop head */
+    FAST_SYNC_OUT;
+    return 1;
+
+fast3_exit_slow:                                     /* run it below */
+    FAST_SYNC_OUT;
+    return 0;
+
+#undef FAST_NEXT
+#undef FAST_COMMIT
+#undef FAST_SYNC_OUT
+#undef FAST_PCQ
+#undef FAST_BRANCH
+#undef FAST_COND_BR
+#undef FAST_MEM_EA
+#undef FAST_OPR
+}
+#endif
+
+/* Keep a copy of the fast loop dispatch at the end of every instruction
+   (see the fast loop below): do not let GCC merge them. */
+
+#if defined (__GNUC__) && !defined (__clang__)
+__attribute__ ((optimize ("no-crossjumping")))
+#endif
 t_stat sim_instr (void)
 {
 t_stat reason;
 int abortval;
 t_bool tracing;
+t_bool slow_trace;                                      /* any trace or debug */
+t_bool is_mikasa;
+t_bool stop_check;                                      /* astop or breakpoints */
+t_bool fast_loop_ok;                                    /* fast loop allowed */
 t_bool trace_jmp_post = FALSE;
 t_bool trace_postinit = FALSE, trace_alloc = FALSE;
 
@@ -628,11 +1474,14 @@ if (cpu_model == ALPHA_PLATFORM_MIKASA) {
     trace_postinit = getenv ("MIKASA_TRACE_EXECINIT_POSTINIT_STDOUT") != NULL;
     trace_alloc = getenv ("MIKASA_TRACE_EXEC_ALLOC_CPU") != NULL;
     }
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    mikasa_mmu_refresh_env_quiet ();
+mikasa_mmu_update_quiet ();                             /* cpu_model may change */
 PC = PC | pc_align;                                     /* put PC together */
 abortval = setjmp (save_env);                           /* set abort hdlr */
 if (abortval != 0) {                                    /* exception? */
     if (abortval < 0) {                                 /* SCP stop? */
-        pcc_l = pcc_l & M32;
+        PCC_L = PCC_L & M32;
         pcq_r->qptr = pcq_p;                            /* update pc q ptr */
         pc_align = ((uint32) PC) & 3;                   /* separate PC<1:0> */
         PC = PC & 0xFFFFFFFFFFFFFFFC;
@@ -642,7 +1491,17 @@ if (abortval != 0) {                                    /* exception? */
     }
 else reason = 0;
 tlb_set_cm (-1);                                        /* resync cm */
+itlb_gen++;                                             /* console may have changed TLBs */
+dtlb_gen++;
+IFC_FAST_INVALIDATE ();                                 /* sim_deb, M may have changed */
+if (alpha_fast_cache)
+    fdec_check_mem ();                                  /* M may have changed */
 tracing = ((hst_lnt != 0) || DEBUG_PRS (cpu_dev));
+slow_trace = tracing || trace_postinit || trace_alloc || (sim_deb != NULL);
+is_mikasa = (cpu_model == ALPHA_PLATFORM_MIKASA);
+stop_check = (cpu_astop != 0) || (sim_brk_summ != 0);   /* set only by SCP */
+alpha_pcc_update_add ();                                /* SCP may have changed it */
+fast_loop_ok = !slow_trace && !stop_check;
 
 intr_summ = pal_eval_intr (1);                          /* eval interrupts */
 
@@ -656,63 +1515,468 @@ while (reason == 0) {
     t_int64 s1, s2, sr;
     t_uint64 ea, dsp, rbv, res, s64, t64;
 
-    if (cpu_astop) {                                    /* debug stop? */
-        cpu_astop = 0;                                  /* clear */
-        reason = SCPE_STOP;                             /* stop simulation */
-        break;
+    if ((sim_interval <= 0) | (intr_summ != 0) |        /* anything to do? */
+        stop_check) {
+
+        if (cpu_astop) {                                /* debug stop? */
+            cpu_astop = 0;                              /* clear */
+            reason = SCPE_STOP;                         /* stop simulation */
+            break;
+            }
+
+        if (sim_interval <= 0) {                        /* chk clock queue */
+            if ((reason = sim_process_event ())) break;
+            intr_summ = pal_eval_intr (1);              /* eval interrupts */
+            }
+
+        if (intr_summ && !pal_mode) {                   /* interrupt pending? */
+            reason = pal_proc_intr (intr_summ);         /* pal processing */
+            intr_summ = pal_eval_intr (1);              /* eval interrupts */
+            continue;
+            }
+
+        if (sim_brk_summ && sim_brk_test (PC, SWMASK ('E'))) {  /* breakpoint? */
+            reason = STOP_IBKPT;                        /* stop simulation */
+            break;
+            }
         }
 
-    if (sim_interval <= 0) {                            /* chk clock queue */
-        if ((reason = sim_process_event ())) break;
-        intr_summ = pal_eval_intr (1);                  /* eval interrupts */
-        }
+/* Fast loop.  It runs the common instructions (integer operates without
+   overflow traps, LDA, LDAH, aligned LDL, LDQ, LDQ_U, STL, STQ, STQ_U on
+   memory through fast_dpa, the integer branches, JMP, JSR and RET) with
+   PC, the event counter and the PCC in registers.  It is entered only in
+   the state where the loop head above has nothing to do for them: no
+   PALmode, no pending interrupt, no trace, debug, breakpoint or
+   pre-instruction hook, and PC on the fast fetch page.  It also needs
+   mikasa_mmu_fast (with it the JMP trace hooks do nothing, as they test
+   MIKASA_* environment variables) and data mapping on; it keeps
+   dtlb_spage, cm_racc and cm_wacc in registers.  Each instruction is checked before it
+   changes anything; one it cannot run whole (other opcode, unaligned or
+   slow access, idle branch, page change) leaves the loop untouched and
+   runs below as before.  The only call is mikasa_mem_write after a store:
+   the state is written back before it and read again after it.
 
-    if (intr_summ && !pal_mode) {                       /* interrupt pending? */
-        reason = pal_proc_intr (intr_summ);             /* pal processing */
-        intr_summ = pal_eval_intr (1);                  /* eval interrupts */
+   With CACHE=ENABLE instructions go through the decoded instruction cache (see
+   FAST_DEC): each entry goes straight to a handler made for its opcode
+   and function (register or literal operand), with the instructions that
+   do nothing (operates to R31, LDA and loads to R31) sent to fast_nop and
+   the ones the loop does not run sent to fast_exit_slow.  An entry is
+   used only if its word is the word fetched now; otherwise fast_decode
+   fills it again.
+
+   The loop dispatches with computed gotos (a GCC extension), repeated at
+   the end of every instruction.  Other compilers skip the fast loop. */
+
+#if defined (__GNUC__) && defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (alpha_fast_cache && fast_loop_ok && !pal_mode && (intr_summ == 0) &&
+        mikasa_mmu_fast && dmapen &&
+        ((PC >> VA_N_OFF) == ifc_fast_vpage)) {
+
+/* Integer operate functions the loop runs, by group (not the /V ones,
+   which may trap). */
+
+#define FAST_IALU_FNCS(X,g,v)  X(g,v,00) X(g,v,02) X(g,v,09) X(g,v,0B) \
+    X(g,v,0F) X(g,v,12) X(g,v,1B) X(g,v,1D) X(g,v,20) X(g,v,22) \
+    X(g,v,29) X(g,v,2B) X(g,v,2D) X(g,v,32) X(g,v,3B) X(g,v,3D) \
+    X(g,v,4D) X(g,v,6D)
+#define FAST_ILOG_FNCS(X,g,v)  X(g,v,00) X(g,v,08) X(g,v,14) X(g,v,16) \
+    X(g,v,20) X(g,v,24) X(g,v,26) X(g,v,28) X(g,v,40) X(g,v,44) \
+    X(g,v,46) X(g,v,48) X(g,v,61) X(g,v,64) X(g,v,66) X(g,v,6C)
+#define FAST_ISHFT_FNCS(X,g,v) X(g,v,02) X(g,v,06) X(g,v,0B) X(g,v,12) \
+    X(g,v,16) X(g,v,1B) X(g,v,22) X(g,v,26) X(g,v,2B) X(g,v,30) \
+    X(g,v,31) X(g,v,32) X(g,v,34) X(g,v,36) X(g,v,39) X(g,v,3B) \
+    X(g,v,3C) X(g,v,52) X(g,v,57) X(g,v,5A) X(g,v,62) X(g,v,67) \
+    X(g,v,6A) X(g,v,72) X(g,v,77) X(g,v,7A)
+#define FAST_TAB(g,v,f) [0x##f] = &&fast_##g##_##v##_##f,
+
+        static const void *const fast_ialu_tab[2][128] = {
+            { [0 ... 127] = &&fast_exit_slow, FAST_IALU_FNCS (FAST_TAB, ialu, r) },
+            { [0 ... 127] = &&fast_exit_slow, FAST_IALU_FNCS (FAST_TAB, ialu, l) }
+            };
+        static const void *const fast_ilog_tab[2][128] = {
+            { [0 ... 127] = &&fast_exit_slow, FAST_ILOG_FNCS (FAST_TAB, ilog, r) },
+            { [0 ... 127] = &&fast_exit_slow, FAST_ILOG_FNCS (FAST_TAB, ilog, l) }
+            };
+        static const void *const fast_ishft_tab[2][128] = {
+            { [0 ... 127] = &&fast_exit_slow, FAST_ISHFT_FNCS (FAST_TAB, ishft, r) },
+            { [0 ... 127] = &&fast_exit_slow, FAST_ISHFT_FNCS (FAST_TAB, ishft, l) }
+            };
+        t_uint64 fpc = PC;
+        int32 fint = sim_interval;
+        t_uint64 fpcc = alpha_pcc_fx.q;
+        t_uint64 fpcc_add = alpha_pcc_add;
+        const t_uint64 fvpage = ifc_fast_vpage;
+        const uint8 *const fmem = (const uint8 *) ifc_fast_mem;
+        uint32 fir = ir;
+        uint32 fspage = dtlb_spage;                     /* for fast_dpa_mapped */
+        uint32 fracc = cm_racc;
+        uint32 fwacc = cm_wacc;
+        uint32 w;
+        t_uint64 fea, fpa, fdat;
+        uintptr_t fmoff = (uintptr_t) fmem - (uintptr_t) M;
+        FAST_DEC *fdec, *fe;
+        uint32 fo;                                      /* offset in page */
+        const void *fh;
+
+        if ((fmem == NULL) || ((uintptr_t) fmem < (uintptr_t) M) ||
+            (fmoff & VA_M_OFF) || ((fmoff >> VA_N_OFF) >= fdec_ntab))
+            goto fast_exit_slow;                        /* not a memory page */
+        fdec = fdec_tab[fmoff >> VA_N_OFF];
+        if ((fdec == NULL) &&
+            ((fdec = fdec_alloc ((uint32) (fmoff >> VA_N_OFF), &&fast_decode)) == NULL))
+            goto fast_exit_slow;
+
+#define FAST_NEXT       if (fint <= 0) goto fast_exit_top; \
+                        if ((fpc >> VA_N_OFF) != fvpage) goto fast_exit_slow; \
+                        fo = ((uint32) fpc) & (VA_M_OFF & ~3); \
+                        memcpy (&w, fmem + fo, sizeof (w)); \
+                        fe = (FAST_DEC *) (((uint8 *) fdec) + \
+                            fo * (sizeof (FAST_DEC) / sizeof (w))); \
+                        if (fe->w != w) goto fast_decode; \
+                        goto *fe->h
+#define FAST_COMMIT     fint = fint - 1, fpcc = fpcc + fpcc_add, \
+                        fpc = (fpc + 4) & M64, fir = w
+#define FAST_SYNC_OUT   PC = fpc, sim_interval = fint, \
+                        alpha_pcc_fx.q = fpcc, ir = fir
+#define FAST_PCQ        pcq[pcq_p = (pcq_p - 1) & PCQ_MASK] = (fpc - 4) & M64
+#define FAST_IMM        ((t_uint64) (t_int64) fe->imm)
+#define FAST_BRANCH     fpc = (fpc + FAST_IMM) & M64
+#define FAST_RA         R[I_GETRA (w)]
+#define FAST_COND_BR(c) FAST_COMMIT; \
+                        if (c) { FAST_PCQ; FAST_BRANCH; } \
+                        FAST_NEXT
+#define FAST_MEM_EA     ((R[I_GETRB (w)] + FAST_IMM) & M64)
+#define FAST_OPR(g,v,f) fast_##g##_##v##_##f: \
+                        FAST_COMMIT; \
+                        rc = I_GETRC (w); \
+                        R[rc] = alpha_op_##g (0x##f << I_V_IFNC, FAST_RA, \
+                            FAST_LIT_##v? I_GETLIT8 (w): R[I_GETRB (w)], \
+                            R[rc]) & M64; \
+                        FAST_NEXT;
+#define FAST_LIT_r      0                               /* register operand */
+#define FAST_LIT_l      1                               /* literal operand */
+
+        FAST_NEXT;
+
+        FAST_IALU_FNCS (FAST_OPR, ialu, r)
+        FAST_IALU_FNCS (FAST_OPR, ialu, l)
+        FAST_ILOG_FNCS (FAST_OPR, ilog, r)
+        FAST_ILOG_FNCS (FAST_OPR, ilog, l)
+        FAST_ISHFT_FNCS (FAST_OPR, ishft, r)
+        FAST_ISHFT_FNCS (FAST_OPR, ishft, l)
+
+    fast_nop:                                           /* result unused */
+        FAST_COMMIT;
+        FAST_NEXT;
+
+    fast_lda:                                           /* LDA, LDAH */
+        FAST_COMMIT;
+        FAST_RA = (R[I_GETRB (w)] + FAST_IMM) & M64;
+        FAST_NEXT;
+
+    fast_ldq_u:                                         /* Ra not 31 */
+        fea = FAST_MEM_EA & ~7;
+        if (!fast_dpa_mapped (fea, fracc, fspage, &fpa))
+            goto fast_exit_slow;
+        FAST_COMMIT;
+        FAST_RA = M[fpa >> 3];
+        FAST_NEXT;
+
+    fast_ldl:                                           /* Ra not 31 */
+        fea = FAST_MEM_EA;
+        if ((fea & 3) || !fast_dpa_mapped (fea, fracc, fspage, &fpa))
+            goto fast_exit_slow;
+        FAST_COMMIT;
+        fdat = (fpa & 4)? ((M[fpa >> 3] >> 32) & M32):
+            (M[fpa >> 3] & M32);
+        FAST_RA = SEXT_L_Q (fdat);
+        FAST_NEXT;
+
+    fast_ldq:                                           /* Ra not 31 */
+        fea = FAST_MEM_EA;
+        if ((fea & 7) || !fast_dpa_mapped (fea, fracc, fspage, &fpa))
+            goto fast_exit_slow;
+        FAST_COMMIT;
+        FAST_RA = M[fpa >> 3];
+        FAST_NEXT;
+
+    fast_stl:
+        fea = FAST_MEM_EA;
+        if ((fea & 3) || !fast_dpa_mapped (fea, fwacc, fspage, &fpa))
+            goto fast_exit_slow;
+        FAST_COMMIT;
+        fdat = FAST_RA & M32;
+        if (fpa & 4) M[fpa >> 3] = (M[fpa >> 3] & M32) | (fdat << 32);
+        else M[fpa >> 3] = (M[fpa >> 3] & ~((t_uint64) M32)) | fdat;
+        FAST_SYNC_OUT;
+        mikasa_mem_write (fpa, fdat, L_LONG);
+        goto fast_store_done;
+
+    fast_stq:
+        fea = FAST_MEM_EA;
+        if ((fea & 7) || !fast_dpa_mapped (fea, fwacc, fspage, &fpa))
+            goto fast_exit_slow;
+        FAST_COMMIT;
+        fdat = FAST_RA;
+        M[fpa >> 3] = fdat;
+        FAST_SYNC_OUT;
+        mikasa_mem_write (fpa, fdat, L_QUAD);
+        goto fast_store_done;
+
+    fast_stq_u:
+        fea = FAST_MEM_EA & ~7;
+        if (!fast_dpa_mapped (fea, fwacc, fspage, &fpa))
+            goto fast_exit_slow;
+        FAST_COMMIT;
+        fdat = FAST_RA;
+        M[fpa >> 3] = fdat;
+        FAST_SYNC_OUT;
+        mikasa_mem_write (fpa, fdat, L_QUAD);
+        goto fast_store_done;
+
+    fast_jmp:                                           /* JMP, JSR, RET, JSR_CO */
+        FAST_COMMIT;                                    /* trace hooks are off */
+        FAST_PCQ;
+        fdat = R[I_GETRB (w)];                          /* in case Ra = Rb */
+        if (I_GETRA (w) != 31) FAST_RA = fpc & ~((t_uint64) 3);
+        fpc = (fdat & ~((t_uint64) 3)) | (fpc & 3);
+        FAST_NEXT;
+
+    fast_br:                                            /* BR, BSR to R31 */
+        FAST_COMMIT;
+        FAST_PCQ;
+        FAST_BRANCH;
+        FAST_NEXT;
+
+    fast_bsr:                                           /* BR, BSR, Ra not 31 */
+        FAST_COMMIT;
+        FAST_PCQ;
+        FAST_RA = fpc & ~((t_uint64) 3);
+        FAST_BRANCH;
+        FAST_NEXT;
+
+    fast_blbc:
+        FAST_COND_BR ((FAST_RA & 1) == 0);
+
+    fast_beq:
+        FAST_COND_BR (FAST_RA == 0);
+
+    fast_blt:
+        FAST_COND_BR (FAST_RA & Q_SIGN);
+
+    fast_ble:
+        FAST_COND_BR ((FAST_RA == 0) || (FAST_RA & Q_SIGN));
+
+    fast_blbs:
+        FAST_COND_BR ((FAST_RA & 1) != 0);
+
+    fast_bne:
+        FAST_COND_BR (FAST_RA != 0);
+
+    fast_bge:
+        FAST_COND_BR (!(FAST_RA & Q_SIGN));
+
+    fast_bgt:
+        FAST_COND_BR ((FAST_RA != 0) && !(FAST_RA & Q_SIGN));
+
+    fast_decode:                                        /* fill entry fe for w */
+        fe->w = w;
+        fe->imm = 0;
+        switch (I_GETOP (w)) {
+
+        case OP_IALU:
+            fh = fast_ialu_tab[(w & I_ILIT) != 0][I_GETIFNC (w)];
+            goto fast_dec_opr;
+
+        case OP_ILOG:
+            fh = fast_ilog_tab[(w & I_ILIT) != 0][I_GETIFNC (w)];
+            goto fast_dec_opr;
+
+        case OP_ISHFT:
+            fh = fast_ishft_tab[(w & I_ILIT) != 0][I_GETIFNC (w)];
+        fast_dec_opr:
+            if ((fh != &&fast_exit_slow) && (I_GETRC (w) == 31))
+                fh = &&fast_nop;                        /* no trap, no result */
+            break;
+
+        case OP_LDA:
+            fe->imm = (int32) SEXT_MDSP (I_GETMDSP (w));
+            fh = (I_GETRA (w) == 31)? &&fast_nop: &&fast_lda;
+            break;
+
+        case OP_LDAH:
+            fe->imm = (int32) (I_GETMDSP (w) << 16);
+            fh = (I_GETRA (w) == 31)? &&fast_nop: &&fast_lda;
+            break;
+
+        case OP_LDQ_U:
+            fe->imm = (int32) SEXT_MDSP (I_GETMDSP (w));
+            fh = (I_GETRA (w) == 31)? &&fast_nop: &&fast_ldq_u;
+            break;
+
+        case OP_LDL:
+            fe->imm = (int32) SEXT_MDSP (I_GETMDSP (w));
+            fh = (I_GETRA (w) == 31)? &&fast_nop: &&fast_ldl;
+            break;
+
+        case OP_LDQ:
+            fe->imm = (int32) SEXT_MDSP (I_GETMDSP (w));
+            fh = (I_GETRA (w) == 31)? &&fast_nop: &&fast_ldq;
+            break;
+
+        case OP_STL:
+            fe->imm = (int32) SEXT_MDSP (I_GETMDSP (w));
+            fh = &&fast_stl;
+            break;
+
+        case OP_STQ:
+            fe->imm = (int32) SEXT_MDSP (I_GETMDSP (w));
+            fh = &&fast_stq;
+            break;
+
+        case OP_STQ_U:
+            fe->imm = (int32) SEXT_MDSP (I_GETMDSP (w));
+            fh = &&fast_stq_u;
+            break;
+
+        case OP_JMP:
+            fh = &&fast_jmp;
+            break;
+
+        case OP_BR:
+        case OP_BSR:
+            fe->imm = (int32) (SEXT_BDSP (I_GETBDSP (w)) << 2);
+            if (w == 0xc3ffff78)                        /* VMS idle branch */
+                fh = &&fast_exit_slow;
+            else fh = (I_GETRA (w) == 31)? &&fast_br: &&fast_bsr;
+            break;
+
+        case OP_BLBC: fh = &&fast_blbc; goto fast_dec_br;
+        case OP_BEQ:  fh = &&fast_beq;  goto fast_dec_br;
+        case OP_BLT:  fh = &&fast_blt;  goto fast_dec_br;
+        case OP_BLE:  fh = &&fast_ble;  goto fast_dec_br;
+        case OP_BLBS: fh = &&fast_blbs; goto fast_dec_br;
+        case OP_BGE:  fh = &&fast_bge;  goto fast_dec_br;
+        case OP_BGT:  fh = &&fast_bgt;  goto fast_dec_br;
+        case OP_BNE:
+            if ((w == 0xf63fff8a) || (w == 0xf63fff89))
+                fh = &&fast_exit_slow;                  /* VMS idle branches */
+            else fh = &&fast_bne;
+        fast_dec_br:
+            fe->imm = (int32) (SEXT_BDSP (I_GETBDSP (w)) << 2);
+            break;
+
+        default:
+            fh = &&fast_exit_slow;
+            break;
+            }
+        fe->h = fh;
+        goto *fh;
+
+    fast_store_done:                                    /* after the call */
+        fpc = PC;                                       /* read state again */
+        fint = sim_interval;
+        fpcc = alpha_pcc_fx.q;
+        fpcc_add = alpha_pcc_add;
+        fir = ir;
+        fspage = dtlb_spage;
+        fracc = cm_racc;
+        fwacc = cm_wacc;
+        if (pal_mode || (intr_summ != 0) || (trap_summ != 0) ||
+            !mikasa_mmu_fast || !dmapen ||
+            (ifc_fast_vpage != fvpage) ||
+            ((const uint8 *) ifc_fast_mem != fmem))
+            goto fast_exit_top;
+        FAST_NEXT;
+
+    fast_exit_top:                                      /* to the loop head */
+        FAST_SYNC_OUT;
         continue;
-        }
 
-    if (sim_brk_summ && sim_brk_test (PC, SWMASK ('E'))) {      /* breakpoint? */
-        reason = STOP_IBKPT;                            /* stop simulation */
-        break;
+    fast_exit_slow:                                     /* run it below */
+        FAST_SYNC_OUT;
+
+#undef FAST_IALU_FNCS
+#undef FAST_ILOG_FNCS
+#undef FAST_ISHFT_FNCS
+#undef FAST_TAB
+#undef FAST_NEXT
+#undef FAST_COMMIT
+#undef FAST_SYNC_OUT
+#undef FAST_PCQ
+#undef FAST_IMM
+#undef FAST_BRANCH
+#undef FAST_RA
+#undef FAST_COND_BR
+#undef FAST_MEM_EA
+#undef FAST_OPR
+#undef FAST_LIT_r
+#undef FAST_LIT_l
         }
+#endif
+
+/* The cache is off: the fast loop without the decoded instruction cache. */
+
+#if defined (__GNUC__) && defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (!alpha_fast_cache && fast_loop_ok && !pal_mode && (intr_summ == 0) &&
+        mikasa_mmu_fast && dmapen &&
+        ((PC >> VA_N_OFF) == ifc_fast_vpage)) {
+        if (alpha_fast_loop3 ())                        /* 1: loop head */
+            continue;
+        }
+#endif
 
     sim_interval = sim_interval - 1;                    /* count instr */
-    if (pcc_enb) {
-        if (cpu_model == ALPHA_PLATFORM_MIKASA)
-            mikasa_advance_pcc (1);
-        else
-            pcc_l = pcc_l + 1;
-        }
+    alpha_pcc_fx.q += alpha_pcc_add;                    /* PCC; fraction carries */
     inst_pc = PC & M64;
-    ir = ReadI (PC);                                    /* get instruction */
-    if (trace_postinit || trace_alloc)
-        mikasa_trace_instruction (inst_pc, trace_postinit, trace_alloc);
+    if (!pal_mode && ((PC >> VA_N_OFF) == ifc_fast_vpage)) {
+#if defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        uint32 iw;                                      /* longword in page */
+
+        memcpy (&iw, ((uint8 *) ifc_fast_mem) + (PC & (VA_M_OFF & ~3)),
+            sizeof (iw));
+        ir = iw;
+#else
+        t_uint64 iq = ifc_fast_mem[VA_GETOFF (PC) >> 3];  /* fast path page */
+        ir = (PC & 4) ? (uint32) (iq >> 32) : (uint32) iq;
+#endif
+        }
+    else if (!pal_mode && (sim_deb == NULL) && IFC_HIT (PC) && (ifc.mem != NULL) &&
+        ((cpu_model != ALPHA_MODEL_MIKASA_4_266) || mikasa_boot_fetch_plain)) {
+        t_uint64 iq = ifc.mem[VA_GETOFF (PC) >> 3];     /* ReadI fast path */
+        ir = (PC & 4) ? (uint32) (iq >> 32) : (uint32) iq;
+        ifc_fast_mem = ifc.mem;                         /* page meets them all */
+        ifc_fast_vpage = ifc.vpage;
+        }
+    else ir = ReadI (PC);                               /* get instruction */
     op = I_GETOP (ir);                                  /* get opcode */
     ra = I_GETRA (ir);                                  /* get ra */
     rb = I_GETRB (ir);                                  /* get rb */
 
-    if ((cpu_model == ALPHA_PLATFORM_MIKASA) &&
-        (inst_pc >= 0x1B940) && (inst_pc <= 0x1B954))
-        sim_debug (MIKASA_DBG_TRACE, &mikasa_dev,
-            "MIKASA CPU pre pc=%llX ir=%08X op=%02X ra=%u rb=%u "
-            "r26=%llX r29=%llX sp=%llX\n",
-            (unsigned long long) inst_pc, ir, op, ra, rb,
-            (unsigned long long) R[26], (unsigned long long) R[29],
-            (unsigned long long) SP);
+    if (slow_trace) {                                   /* trace or debug? */
+        if (trace_postinit || trace_alloc)
+            mikasa_trace_instruction (inst_pc, trace_postinit, trace_alloc);
+        if (is_mikasa &&
+            (inst_pc >= 0x1B940) && (inst_pc <= 0x1B954))
+            sim_debug (MIKASA_DBG_TRACE, &mikasa_dev,
+                "MIKASA CPU pre pc=%llX ir=%08X op=%02X ra=%u rb=%u "
+                "r26=%llX r29=%llX sp=%llX\n",
+                (unsigned long long) inst_pc, ir, op, ra, rb,
+                (unsigned long long) R[26], (unsigned long long) R[29],
+                (unsigned long long) SP);
 
-    if (tracing) {                                      /* trace or history? */
-        if (hst_lnt) {                                  /* history enabled? */
-            hst_p = (hst_p + 1);                        /* next entry */
-            if (hst_p >= hst_lnt) hst_p = 0;
-            hst[hst_p].pc = PC | pc_align | HIST_PC;    /* save PC */
-            hst[hst_p].ir = ir;                         /* save ir */
-            hst[hst_p].ra = R[ra];                      /* save Ra */
-            hst[hst_p].rb = R[rb];                      /* save Rb */
+        if (tracing) {                                  /* trace or history? */
+            if (hst_lnt) {                              /* history enabled? */
+                hst_p = (hst_p + 1);                    /* next entry */
+                if (hst_p >= hst_lnt) hst_p = 0;
+                hst[hst_p].pc = PC | pc_align | HIST_PC;    /* save PC */
+                hst[hst_p].ir = ir;                     /* save ir */
+                hst[hst_p].ra = R[ra];                  /* save Ra */
+                hst[hst_p].rb = R[rb];                  /* save Rb */
+                }
+            if (DEBUG_PRS (cpu_dev))                    /* trace enabled? */
+                cpu_fprint_one_inst (sim_deb, ir, PC | pc_align, R[ra], R[rb]);
             }
-        if (DEBUG_PRS (cpu_dev))                        /* trace enabled? */
-            cpu_fprint_one_inst (sim_deb, ir, PC | pc_align, R[ra], R[rb]);
         }
 
     PC = (PC + 4) & M64;                                /* advance PC */
@@ -749,7 +2013,7 @@ while (reason == 0) {
         if (ra != 31) {
             dsp = I_GETMDSP (ir);
             ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-            R[ra] = ReadQ (ea & ~7);                    /* ignore ea<2:0> */
+            R[ra] = fast_read_q (ea & ~7);              /* ignore ea<2:0> */
             }
         break;
 
@@ -779,7 +2043,7 @@ while (reason == 0) {
     case OP_STQ_U:                                      /* STQ_U */
         dsp = I_GETMDSP (ir);
         ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-        WriteQ (ea & ~7, R[ra]);                        /* ignore ea<2:0> */
+        fast_write_q (ea & ~7, R[ra]);                  /* ignore ea<2:0> */
         break;
 
     case OP_LDF:                                        /* LDF */
@@ -850,7 +2114,7 @@ while (reason == 0) {
         if (ra != 31) {
             dsp = I_GETMDSP (ir);
             ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-            res = ReadL (ea);
+            res = fast_read_l (ea);
             R[ra] = SEXT_L_Q (res);
             }
         break;
@@ -859,7 +2123,7 @@ while (reason == 0) {
         if (ra != 31) {
             dsp = I_GETMDSP (ir);
             ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-            R[ra] = ReadQ (ea);
+            R[ra] = fast_read_q (ea);
             }
         break;
 
@@ -885,13 +2149,13 @@ while (reason == 0) {
     case OP_STL:                                        /* STL */
         dsp = I_GETMDSP (ir);
         ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-        WriteL (ea, R[ra]);
+        fast_write_l (ea, R[ra]);
         break;
 
     case OP_STQ:                                        /* STQ */
         dsp = I_GETMDSP (ir);
         ea = (R[rb] + SEXT_MDSP (dsp)) & M64;
-        WriteQ (ea, R[ra]);
+        fast_write_q (ea, R[ra]);
         break;
 
     case OP_STL_C:                                      /* STL_C */
@@ -1108,112 +2372,7 @@ while (reason == 0) {
         rc = I_GETRC (ir);                              /* get rc */
         if (ir & I_ILIT) rbv = I_GETLIT8 (ir);          /* literal? rbv = lit */
         else rbv = R[rb];                               /* no, rbv = R[rb] */
-        fnc = I_GETIFNC (ir);                           /* get function */                              
-        switch (fnc) {                                  /* case on function */
-
-        case 0x00:                                      /* ADDL */
-            res = SEXT_L_Q (R[ra] + rbv);
-            break;
-
-        case 0x02:                                      /* S4ADDL */
-            res = SEXT_L_Q ((R[ra] << 2) + rbv);
-            break;
-
-        case 0x09:                                      /* SUBL */
-            res = SEXT_L_Q (R[ra] - rbv);
-            break;
-
-        case 0x0B:                                      /* S4SUBL */
-            res = SEXT_L_Q ((R[ra] << 2) - rbv);
-            break;
-
-        case 0x0F:                                      /* CMPBGE */
-            for (i = 0, res = 0; i < 8; i++) {
-                if ((R[ra] & byte_mask[i]) >= (rbv & byte_mask[i]))
-                    res = res | ((t_uint64) 1u << i);
-                }
-            break;
-
-        case 0x12:                                      /* S8ADDL */
-            res = SEXT_L_Q ((R[ra] << 3) + rbv);
-            break;
-
-        case 0x1B:                                      /* S8SUBL */
-            res = SEXT_L_Q ((R[ra] << 3) - rbv);
-            break;
-
-        case 0x1D:                                      /* CMPULT */
-            res = (R[ra] < rbv);
-            break;
-
-        case 0x20:                                      /* ADDQ */
-            res = R[ra] + rbv;
-            break;
-
-        case 0x22:                                      /* S4ADDQ */
-            res = (R[ra] << 2) + rbv;
-            break;
-
-        case 0x29:                                      /* SUBQ */
-            res = R[ra] - rbv;
-            break;
-
-        case 0x2B:                                      /* S4SUBQ */
-            res = (R[ra] << 2) - rbv;
-            break;
-
-        case 0x2D:                                      /* CMPEQ */
-            res = (R[ra] == rbv);
-            break;
-
-        case 0x32:                                      /* S8ADDQ */
-            res = (R[ra] << 3) + rbv;
-            break;
-
-        case 0x3B:                                      /* S8SUBQ */
-            res = (R[ra] << 3) - rbv;
-            break;
-
-        case 0x3D:                                      /* CMPULE */
-            res = (R[ra] <= rbv);
-            break;
-
-        case 0x40:                                      /* ADDL/V */
-            res = SEXT_L_Q (R[ra] + rbv);
-            if (((~R[ra] ^ rbv) & (R[ra] ^ res)) & L_SIGN)
-                arith_trap (TRAP_IOV, ir);
-            break;
-
-        case 0x49:                                      /* SUBL/V */
-            res = SEXT_L_Q (R[ra] - rbv);
-            if (((R[ra] ^ rbv) & (~rbv ^ res)) & L_SIGN)
-                arith_trap (TRAP_IOV, ir);
-            break;
-
-        case 0x4D:                                      /* CMPLT */
-            res = (R[ra] ^ Q_SIGN) < (rbv ^ Q_SIGN);
-            break;
-
-        case 0x60:                                      /* ADDQ/V */
-            res = R[ra] + rbv;
-            if (((~R[ra] ^ rbv) & (R[ra] ^ res)) & Q_SIGN)
-                arith_trap (TRAP_IOV, ir);
-            break;
-
-        case 0x69:                                      /* SUBQ/V */
-            res = R[ra] - rbv;
-            if (((R[ra] ^ rbv) & (~rbv ^ res)) & Q_SIGN)
-                arith_trap (TRAP_IOV, ir);
-            break;
-
-        case 0x6D:                                      /* CMPLE */
-            res = (R[ra] ^ Q_SIGN) <= (rbv ^ Q_SIGN);
-            break;
-        default:
-            res = R[rc];
-            break;
-            }
-
+        res = alpha_op_ialu (ir, R[ra], rbv, R[rc]);
         if (rc != 31) R[rc] = res & M64;
         break;
 
@@ -1223,86 +2382,7 @@ while (reason == 0) {
         rc = I_GETRC (ir);                              /* get rc */
         if (ir & I_ILIT) rbv = I_GETLIT8 (ir);          /* literal? rbv = lit */
         else rbv = R[rb];                               /* no, rbv = R[rb] */
-        fnc = I_GETIFNC (ir);                           /* get function */                              
-        switch (fnc) {                                  /* case on function */
-
-        case 0x00:                                      /* AND */
-            res = R[ra] & rbv;
-            break;
-
-        case 0x08:                                      /* BIC */
-            res = R[ra] & ~rbv;
-            break;
-
-        case 0x14:                                      /* CMOVLBS */
-            if ((R[ra] & 1) != 0) res = rbv;
-            else res = R[rc];
-            break;
-
-        case 0x16:                                      /* CMOVLBC */
-            if ((R[ra] & 1) == 0) res = rbv;
-            else res = R[rc];
-            break;
-
-        case 0x20:                                      /* BIS */
-            res = R[ra] | rbv;
-            break;
-
-        case 0x24:                                      /* CMOVEQ */
-            if (R[ra] == 0) res = rbv;
-            else res = R[rc];
-            break;
-
-        case 0x26:                                      /* CMOVNE */
-            if (R[ra] != 0) res = rbv;
-            else res = R[rc];
-            break;
-
-        case 0x28:                                      /* ORNOT */
-            res = R[ra] | ~rbv;
-            break;
-
-        case 0x40:                                      /* XOR */
-            res = R[ra] ^ rbv;
-            break;
-
-        case 0x44:                                      /* CMOVLT */
-            if (R[ra] & Q_SIGN) res = rbv;
-            else res = R[rc];
-            break;
-
-        case 0x46:                                      /* CMOVGE */
-            if (!(R[ra] & Q_SIGN)) res = rbv;
-            else res = R[rc];
-            break;
-
-        case 0x48:                                      /* EQV */
-            res = R[ra] ^ ~rbv;
-            break;
-
-        case 0x61:                                      /* AMASK */
-            res = rbv & ~arch_mask;
-            break;
-
-        case 0x64:                                      /* CMOVLE */
-            if ((R[ra] & Q_SIGN) || (R[ra] == 0)) res = rbv;
-            else res = R[rc];
-            break;
-
-        case 0x66:                                      /* CMOVGT */
-            if (!(R[ra] & Q_SIGN) && (R[ra] != 0)) res = rbv;
-            else res = R[rc];
-            break;
-
-        case 0x6C:                                      /* IMPLVER */
-            res = impl_ver;
-            break;
-
-        default:
-            res = R[rc];
-            break;
-            }
-
+        res = alpha_op_ilog (ir, R[ra], rbv, R[rc]);
         if (rc != 31) R[rc] = res & M64;
         break;
 
@@ -1312,144 +2392,7 @@ while (reason == 0) {
         rc = I_GETRC (ir);                              /* get rc */
         if (ir & I_ILIT) rbv = I_GETLIT8 (ir);          /* literal? rbv = lit */
         else rbv = R[rb];                               /* no, rbv = R[rb] */
-        fnc = I_GETIFNC (ir);                           /* get function */                              
-        switch (fnc) {                                  /* case on function */
-
-        case 0x02:                                      /* MSKBL */
-            sc = ((uint32) rbv) & 7;
-            res = byte_zap (R[ra], 0x1 << sc);
-            break;
-
-        case 0x06:                                      /* EXTBL */
-            sc = (((uint32) rbv) << 3) & 0x3F;
-            res = (R[ra] >> sc) & M8;
-            break;
-
-        case 0x0B:                                      /* INSBL */
-            sc = (((uint32) rbv) << 3) & 0x3F;
-            res = (R[ra] & M8) << sc;
-            break;
-
-        case 0x12:                                      /* MSKWL */
-            sc = ((uint32) rbv) & 7;
-            res = byte_zap (R[ra], 0x3 << sc);
-            break;
-
-        case 0x16:                                      /* EXTWL */
-            sc = (((uint32) rbv) << 3) & 0x3F;
-            res = (R[ra] >> sc) & M16;
-            break;
-
-        case 0x1B:                                      /* INSWL */
-            sc = (((uint32) rbv) << 3) & 0x3F;
-            res = (R[ra] & M16) << sc;
-            break;
-
-        case 0x22:                                      /* MSKLL */
-            sc = ((uint32) rbv) & 7;
-            res = byte_zap (R[ra], 0xF << sc);
-            break;
-
-        case 0x26:                                      /* EXTLL */
-            sc = (((uint32) rbv) << 3) & 0x3F;
-            res = (R[ra] >> sc) & M32;
-            break;
-
-        case 0x2B:                                      /* INSLL */
-            sc = (((uint32) rbv) << 3) & 0x3F;
-            res = (R[ra] & M32) << sc;
-            break;
-
-        case 0x30:                                      /* ZAP */
-            res = byte_zap (R[ra], (uint32) rbv);
-            break;
-
-        case 0x31:                                      /* ZAPNOT */
-            res = byte_zap (R[ra], ~((uint32) rbv));
-            break;
-
-        case 0x32:                                      /* MSKQL */
-            sc = ((uint32) rbv) & 7;
-            res = byte_zap (R[ra], 0xFF << sc);
-            break;
-
-        case 0x34:                                      /* SRL */
-            sc = ((uint32) rbv) & 0x3F;
-            res = R[ra] >> sc;
-            break;
-
-        case 0x36:                                      /* EXTQL */
-            sc = (((uint32) rbv) << 3) & 0x3F;
-            res = R[ra] >> sc;
-            break;
-
-        case 0x39:                                      /* SLL */
-            sc = ((uint32) rbv) & 0x3F;
-            res = R[ra] << sc;
-            break;
-
-        case 0x3B:                                      /* INSQL */
-            sc = (((uint32) rbv) << 3) & 0x3F;
-            res = R[ra] << sc;
-            break;
-
-        case 0x3C:                                      /* SRA */
-            sc = ((uint32) rbv) & 0x3F;
-            res = (R[ra] >> sc);
-            if (sc && (R[ra] & Q_SIGN)) res = res |
-                (((t_uint64) M64) << (64 - sc));
-            break;
-
-        case 0x52:                                      /* MSKWH */
-            sc = 8 - (((uint32) rbv) & 7);
-            res = byte_zap (R[ra], 0x3 >> sc);
-            break;
-
-        case 0x57:                                      /* INSWH */
-            sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
-            res = sc ? (R[ra] & M16) >> sc : 0;
-            break;
-
-        case 0x5A:                                      /* EXTWH */
-            sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
-            res = (R[ra] << sc) & M16;
-            break;
-
-        case 0x62:                                      /* MSKLH */
-            sc = 8 - (((uint32) rbv) & 7);
-            res = byte_zap (R[ra], 0xF >> sc);
-            break;
-
-        case 0x67:                                      /* INSLH */
-            sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
-            res = sc ? (R[ra] & M32) >> sc : 0;
-            break;
-
-        case 0x6A:                                      /* EXTLH */
-            sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
-            res = (R[ra] << sc) & M32;
-            break;
-
-        case 0x72:                                      /* MSKQH */
-            sc = 8 - (((uint32) rbv) & 7);
-            res = byte_zap (R[ra], 0xFF >> sc);
-            break;
-
-        case 0x77:                                      /* INSQH */
-            sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
-            res = sc ? R[ra] >> sc : 0;
-            break;
-
-        case 0x7A:                                      /* EXTQH */
-            sc = (64 - (((uint32) rbv) << 3)) & 0x3F;
-            res = R[ra] << sc;
-            break;
-
-        default:
-            res = R[rc];
-            break;
-            }
-
+        res = alpha_op_ishft (ir, R[ra], rbv, R[rc]);
         if (rc != 31) R[rc] = res & M64;
         break;
 
@@ -1665,8 +2608,8 @@ while (reason == 0) {
         switch (fnc) {                                  /* case on function */
 
         case 0xC000:                                    /* RPCC */
-            pcc_l = pcc_l & M32;
-            if (ra != 31) R[ra] = (((t_uint64) pcc_h) << 32) | ((t_uint64) pcc_l);
+            PCC_L = PCC_L & M32;
+            if (ra != 31) R[ra] = (((t_uint64) pcc_h) << 32) | ((t_uint64) PCC_L);
             break;
 
         case 0xE000:                                    /* RC */
@@ -1894,7 +2837,7 @@ while (reason == 0) {
         trap_mask = 0;
         intr_summ = pal_eval_intr (1);                  /* eval interrupts */
         }
-    if ((cpu_model == ALPHA_PLATFORM_MIKASA) &&
+    if (slow_trace && is_mikasa &&
         (inst_pc >= 0x1B940) && (inst_pc <= 0x1B954))
         sim_debug (MIKASA_DBG_TRACE, &mikasa_dev,
             "MIKASA CPU post pc=%llX next=%llX reason=%d r26=%llX "
@@ -1903,7 +2846,7 @@ while (reason == 0) {
             reason, (unsigned long long) R[26],
             (unsigned long long) R[29], (unsigned long long) SP);
     }                                                   /* end while */
-pcc_l = pcc_l & M32;
+PCC_L = PCC_L & M32;
 pcq_r->qptr = pcq_p;                                    /* update pc q ptr */
 pc_align = ((uint32) PC) & 3;                           /* separate PC<1:0> */
 PC = PC & 0xFFFFFFFFFFFFFFFC;

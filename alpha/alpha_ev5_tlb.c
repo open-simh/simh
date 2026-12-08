@@ -157,21 +157,44 @@ if (vpn == d_mini_tlb.tag)
 return dtlb_search (vpn);
 }
 
-t_uint64 trans_i (t_uint64 va)
+/* Generation of the instruction translation state.  It changes whenever an
+   ITLB entry or the instruction mini TLB is invalidated or replaced, and
+   whenever itlb_cm, cm_eacc or itlb_spage change, so a translation cached
+   by ReadI can be reused only while it is current. */
+
+uint32 itlb_gen = 1;
+
+/* Page of the sim_instr fetch fast path (see IFC_FAST_INVALIDATE in
+   alpha_ev5_defs.h).  Defined here because every itlb_gen change must
+   also invalidate it. */
+
+t_uint64 ifc_fast_vpage = M64;
+t_uint64 *ifc_fast_mem = NULL;
+
+/* Translate an instruction address.  *kind reports whether the result can
+   be reused for other fetches from the same page:
+        TRANS_I_NOCACHE  computed by a fallback; do not reuse
+        TRANS_I_TLB      ITLB hit; reusable while i_mini_tlb holds the entry
+        TRANS_I_SPAGE    superpage; reusable while mode and spage are unchanged */
+
+t_uint64 trans_i_kind (t_uint64 va, uint32 *kind)
 {
 uint32 va_sext = VA_GETSEXT (va);
 uint32 vpn = VA_GETVPN (va);
 TLBENT *tlbp;
 t_uint64 pa;
 
+*kind = TRANS_I_NOCACHE;
 if ((va_sext != 0) && (va_sext != VA_M_SEXT))           /* invalid virt addr? */
     ABORT1 (va, EXC_BVA + EXC_E);
 if ((itlb_spage & SPEN_43) && VPN_GETSP43 (vpn) == 2) { /* 43b superpage? */
     if (itlb_cm != MODE_K) ABORT1 (va, EXC_ACV + EXC_E);
+    *kind = TRANS_I_SPAGE;
     return alpha_sp43_address (va);
     }
 if ((itlb_spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)) {
     if (itlb_cm != MODE_K) ABORT1 (va, EXC_ACV + EXC_E);
+    *kind = TRANS_I_SPAGE;
     return (va & SP32_MASK);                            /* 32b superpage? */
     }
 if (!(tlbp = itlb_lookup (vpn))) {                      /* lookup vpn; miss? */
@@ -187,7 +210,16 @@ if (cm_eacc & ~tlbp->pte) {                             /* check access */
         return pa;
     ABORT1 (va, mm_exc (cm_eacc & ~tlbp->pte) | EXC_E);
     }
+if (tlbp == &i_mini_tlb)
+    *kind = TRANS_I_TLB;
 return TLB_PHYS_ADDR (tlbp, va);                        /* return phys addr */
+}
+
+t_uint64 trans_i (t_uint64 va)
+{
+uint32 kind;
+
+return trans_i_kind (va, &kind);
 }
 
 t_uint64 trans_d (t_uint64 va, uint32 acc)
@@ -328,6 +360,7 @@ do {
         i_mini_tlb.pte = itlb[p].pte;
         i_mini_tlb.pfn = itlb[p].pfn + delta;
         i_mini_tlb.gh_mask = 0;
+        itlb_gen++, IFC_FAST_INVALIDATE ();                                     /* mini TLB replaced */
         itlb_nlu = itlb[p].idx + 1;
         if (itlb_nlu >= ITLB_SIZE) itlb_nlu = 0;
         return &i_mini_tlb;
@@ -341,6 +374,13 @@ while (lo <= hi);
 return NULL;
 }
 
+/* Generation of the DTLB contents, and the data search cache that
+   trans_d_fast (alpha_mmu.c) consults before calling trans_d.  A hit there
+   repeats the side effects of the dtlb_search hit below. */
+
+uint32 dtlb_gen = 1;
+DTLB_VCACHE dvc[DVC_SIZE];
+
 static TLBENT *dtlb_search (uint32 vpn)
 {
 int32 p, hi, lo;
@@ -353,6 +393,13 @@ do {
         (((vpn ^ dtlb[p].tag) &
          ~((uint32) dtlb[p].gh_mask)) == 0)) {          /* match to TLB? */
         uint32 delta = (vpn - dtlb[p].tag) & dtlb[p].gh_mask;
+        DTLB_VCACHE *c = &dvc[vpn & (DVC_SIZE - 1)];
+        c->gen = dtlb_gen;                              /* remember the hit */
+        c->vpn = vpn;
+        c->asn = dtlb_asn;
+        c->pte = dtlb[p].pte;
+        c->pfn = dtlb[p].pfn + delta;
+        c->idx = dtlb[p].idx;
         d_mini_tlb.tag = vpn;
         d_mini_tlb.pte = dtlb[p].pte;
         d_mini_tlb.pfn = dtlb[p].pfn + delta;
@@ -546,6 +593,7 @@ return;
 void itlb_set_spage (uint32 spage)
 {
 itlb_spage = spage;
+itlb_gen++, IFC_FAST_INVALIDATE ();
 return;
 }
 
@@ -561,6 +609,7 @@ void itlb_set_cm (uint32 mode)
 {
 itlb_cm = mode;
 cm_eacc = ACC_E (mode);
+itlb_gen++, IFC_FAST_INVALIDATE ();
 return;
 }
 
@@ -588,6 +637,12 @@ return dtlb_cm;
 
 void tlb_inval (TLBENT *tlbp)
 {
+if ((tlbp == &i_mini_tlb) ||
+    ((tlbp >= itlb) && (tlbp < (itlb + ITLB_SIZE))))
+    itlb_gen++, IFC_FAST_INVALIDATE ();                                         /* drop ReadI cache */
+else if ((tlbp == &d_mini_tlb) ||
+    ((tlbp >= dtlb) && (tlbp < (dtlb + DTLB_SIZE))))
+    dtlb_gen++;                                         /* drop search cache */
 tlbp->tag = INV_TAG;
 tlbp->pte = 0;
 tlbp->pfn = 0;

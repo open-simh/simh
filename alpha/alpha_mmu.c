@@ -50,9 +50,16 @@
 
 #include "alpha_defs.h"
 #include "alpha_ev5_defs.h"
+#include "alpha_ev4_state.h"
 #include <stdlib.h>
 
 extern t_uint64 trans_i (t_uint64 va);
+extern t_uint64 trans_i_kind (t_uint64 va, uint32 *kind);
+extern uint32 itlb_gen;
+extern uint32 itlb_cm;
+extern uint32 itlb_spage;
+extern uint32 cm_eacc;
+extern TLBENT i_mini_tlb;
 extern void mikasa_mem_write (t_uint64 pa, t_uint64 dat, uint32 lnt);
 extern void mikasa_debug_sysboot_image_write (t_uint64 va, t_uint64 pa,
     t_uint64 dat, uint32 size);
@@ -93,6 +100,27 @@ extern t_bool mikasa_sysboot_read_shadow_descriptor (t_uint64 pc,
     t_uint64 va, t_uint64 current, t_uint64 *dat);
 extern t_bool mikasa_phys_addr_is_platform_io (t_uint64 pa);
 
+/* These SYSBOOT hooks begin with "if (mikasa_reference_boot_active) return;".
+   Test that at the call site so a reference boot skips the calls on every
+   store.  A macro name is not expanded again inside its own body, so each
+   one still calls the function. */
+
+#define mikasa_sysboot_mirror_event_dispatch(va,pa,dat,size) \
+    ((void) (mikasa_reference_boot_active || \
+    (mikasa_sysboot_mirror_event_dispatch (va, pa, dat, size), 0)))
+#define mikasa_sysboot_mirror_sp32_alias_write(va,raw_pa,pa,size) \
+    ((void) (mikasa_reference_boot_active || \
+    (mikasa_sysboot_mirror_sp32_alias_write (va, raw_pa, pa, size), 0)))
+#define mikasa_sysboot_materialize_allocmap_pointer(va,pa,size) \
+    ((void) (mikasa_reference_boot_active || \
+    (mikasa_sysboot_materialize_allocmap_pointer (va, pa, size), 0)))
+#define mikasa_remember_sysboot_low_va_mapping(va,pa,size) \
+    ((void) (mikasa_reference_boot_active || \
+    (mikasa_remember_sysboot_low_va_mapping (va, pa, size), 0)))
+#define mikasa_sysboot_note_spt_window_write(va,pa,dat,size) \
+    ((void) (mikasa_reference_boot_active || \
+    (mikasa_sysboot_note_spt_window_write (va, pa, dat, size), 0)))
+
 extern t_uint64 *M;
 extern t_uint64 PC;
 extern t_uint64 R[32];
@@ -102,7 +130,48 @@ extern uint32 cpu_model;
 extern uint32 pal_mode, dmapen;
 extern uint32 cm_eacc, cm_racc, cm_wacc;
 extern uint32 dtlb_spage, dtlb_cm;
+extern TLBENT d_mini_tlb;
+extern uint32 dtlb_gen, dtlb_asn, dtlb_nlu;
+extern DTLB_VCACHE dvc[DVC_SIZE];
 extern uint32 ir;
+
+/* The TLB hit path of trans_d, inline.  After the same address checks in
+   the same order, a data mini TLB miss that the data search cache (dvc)
+   answers is completed here with exactly the side effects of the
+   dtlb_search hit (mini TLB refill, replacement pointer update).  A mini
+   TLB hit with access allowed returns the same address as trans_d, which
+   has no side effects on that path.  Everything else goes to trans_d. */
+
+static inline t_uint64 trans_d_fast (t_uint64 va, uint32 acc)
+{
+uint32 vpn = VA_GETVPN (va);
+uint32 va_sext = VA_GETSEXT (va);
+
+if (((va_sext == 0) || (va_sext == VA_M_SEXT)) &&
+    !((dtlb_spage & SPEN_43) && (VPN_GETSP43 (vpn) == 2)) &&
+    !((dtlb_spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE))) {
+    if (vpn != d_mini_tlb.tag) {                        /* mini TLB miss? */
+        DTLB_VCACHE *c = &dvc[vpn & (DVC_SIZE - 1)];
+
+        if ((c->gen == dtlb_gen) && (c->vpn == vpn) &&
+            (c->asn == dtlb_asn)) {                     /* search would hit */
+            d_mini_tlb.tag = vpn;
+            d_mini_tlb.pte = c->pte;
+            d_mini_tlb.pfn = c->pfn;
+            d_mini_tlb.gh_mask = 0;
+            if ((cpu_model != ALPHA_MODEL_MIKASA_4_266) ||
+                ((dtlb_nlu == c->idx) &&
+                 !(ev4_state.abox_ipr_raw[14] & EV4_ABOX_DTB_RR)))
+                dtlb_nlu = (c->idx + 1) % DTLB_SIZE;
+            }
+        }
+    if ((vpn == d_mini_tlb.tag) && !(acc & ~d_mini_tlb.pte))
+        return TLB_PHYS_ADDR (&d_mini_tlb, va);
+    }
+return trans_d (va, acc);
+}
+
+#define trans_d(va,acc) trans_d_fast (va, acc)
 extern jmp_buf save_env;
 extern UNIT cpu_unit;
 extern DEVICE mikasa_dev;
@@ -142,6 +211,44 @@ static t_bool trace_spm_acv_write;
 static t_bool trace_write_watches;
 static t_bool trace_mmg_alloc;
 
+/* Quiet data path.  With the Mikasa reference boot active, no debug
+   output open and no MIKASA_* environment variable set, the hooks in the
+   virtual read and write routines below only test their conditions and
+   return: the SYSBOOT redirects, shadows and repairs are off in a reference
+   boot, and the trace hooks print only with sim_deb or a MIKASA_TRACE_*
+   variable.  ReadL, ReadQ, WriteL, WriteQ, WritePL and WritePQ then skip
+   them and go straight to memory; mikasa_mem_write is still called on every
+   memory write.  Counters that limit debug output do not advance on this
+   path. */
+
+t_bool mikasa_mmu_quiet = FALSE;
+t_bool mikasa_mmu_fast = FALSE;                         /* MMU_QUIET, kept current */
+static t_bool mikasa_mmu_env_quiet = FALSE;
+
+#define MMU_QUIET (mikasa_mmu_quiet && (sim_deb == NULL))
+
+void mikasa_mmu_update_quiet (void)
+{
+mikasa_mmu_quiet = mikasa_mmu_env_quiet &&
+    (((cpu_model == ALPHA_MODEL_MIKASA_4_266) && mikasa_reference_boot_active) ||
+    (cpu_model == ALPHA_PLATFORM_M300X));
+/* sim_deb changes only from SCP, and sim_instr calls this at every start */
+mikasa_mmu_fast = mikasa_mmu_quiet && (sim_deb == NULL);
+}
+
+static t_bool mikasa_env_has_prefix (const char *prefix)
+{
+extern char **environ;
+size_t len = strlen (prefix);
+char **ep;
+
+for (ep = environ; (ep != NULL) && (*ep != NULL); ep++) {
+    if (strncmp (*ep, prefix, len) == 0)
+        return TRUE;
+    }
+return FALSE;
+}
+
 void mikasa_refresh_mmu_trace_flags (void)
 {
 trace_mmg_alloc = getenv ("MIKASA_TRACE_MMG_ALLOC") != NULL;
@@ -152,6 +259,16 @@ trace_cpu_npp_write = getenv ("MIKASA_TRACE_CPU_NPP_WRITE") != NULL;
 trace_spm_acv_write = getenv ("MIKASA_TRACE_SPM_ACV_WRITE") != NULL;
 trace_write_watches = trace_sync_lock_write || trace_spm_pdsc_write ||
     trace_spm_stable_phys_write || trace_cpu_npp_write || trace_spm_acv_write;
+mikasa_mmu_env_quiet = !mikasa_env_has_prefix ("MIKASA_");
+mikasa_mmu_update_quiet ();
+}
+
+/* The DEC 3000 does not use the Mikasa trace flags: only the quiet state. */
+
+void mikasa_mmu_refresh_env_quiet (void)
+{
+mikasa_mmu_env_quiet = !mikasa_env_has_prefix ("MIKASA_");
+mikasa_mmu_update_quiet ();
 }
 
 static t_bool mikasa_cached_env_flag (int *cache, const char *name)
@@ -956,6 +1073,11 @@ if (va & 3) {
         FALSE, TRUE);
     ABORT1 (va, EXC_ALIGN);                             /* must be L aligned */
     }
+if (MMU_QUIET) {                                        /* hooks idle? */
+    if (dmapen) pa = trans_d (va, cm_racc);
+    else pa = va;
+    return ReadPL (pa);
+    }
 if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
     (mikasa_execinit_acv_readl_trace < 128) &&
     ((va == 0xD0ULL) || (va == 0x46500410ULL)) &&
@@ -1215,6 +1337,11 @@ if (va & 7) {
         FALSE, TRUE);
     ABORT1 (va, EXC_ALIGN);                             /* must be Q aligned */
     }
+if (MMU_QUIET) {                                        /* hooks idle? */
+    if (dmapen) pa = trans_d (va, cm_racc);
+    else pa = va;
+    return ReadPQ (pa);
+    }
 if (dmapen) pa = trans_d (va, cm_racc);                 /* mapping on? */
 else pa = va;
 if (cpu_model == ALPHA_PLATFORM_M300X)
@@ -1472,6 +1599,63 @@ mikasa_sysboot_redirect_data (va, &pa);
 return ReadPQ (pa);
 }
 
+/* Read instruction */
+
+/* Translation of the last page fetched outside PAL mode.  A TLB-derived
+   entry is reused only while the instruction mini TLB still holds the same
+   entry, so itlb_search side effects (mini TLB, NLU) are unchanged. */
+
+IFETCH_CACHE ifc = { M64, 0, NULL, 0, 0, 0, 0, 0, TRANS_I_NOCACHE };
+
+static t_uint64 trans_i_cached (t_uint64 va)
+{
+t_uint64 pa;
+uint32 kind;
+
+if (IFC_HIT (va))
+    return ifc.pbase | VA_GETOFF (va);
+pa = trans_i_kind (va, &kind);
+IFC_FAST_INVALIDATE ();                                 /* ifc changes */
+if (kind != TRANS_I_NOCACHE) {
+    ifc.vpage = va >> VA_N_OFF;
+    ifc.pbase = pa & ~((t_uint64) VA_M_OFF);
+    ifc.mem = ADDR_IS_MEM (ifc.pbase + VA_M_OFF) ? &M[ifc.pbase >> 3] : NULL;
+    ifc.gen = itlb_gen;
+    ifc.cm = itlb_cm;
+    ifc.eacc = cm_eacc;
+    ifc.spage = itlb_spage;
+    ifc.tag = i_mini_tlb.tag;
+    ifc.kind = kind;
+    }
+else ifc.vpage = M64;
+return pa;
+}
+
+uint32 ReadI (t_uint64 va)
+{
+t_uint64 pa;
+uint32 insn;
+
+if (!pal_mode) {                                        /* mapping on? */
+    pa = trans_i_cached (va);
+    if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_TRACE) &&
+        cpu_model == ALPHA_PLATFORM_MIKASA)
+        mikasa_trace_boot_fetch (va, pa);
+    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+        !mikasa_boot_fetch_plain && mikasa_read_boot_fetch_override (pa, &insn))
+        return insn;
+    }
+else {
+    if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+        mikasa_read_pal_rom_word (va, &insn))
+        return insn;
+    pa = va;
+    }
+if (ADDR_IS_MEM (pa))
+    return alpha_ram_read_longword (M, pa);
+return (uint32) ReadPL (pa);
+}
+
 /* Write virtual aligned
 
    Inputs:
@@ -1584,6 +1768,10 @@ t_uint64 raw_pa;
 if (va & 3) ABORT1 (va, EXC_ALIGN);                     /* must be L aligned */
 if (dmapen) pa = trans_d (va, cm_wacc);                 /* mapping on? */
 else pa = va;
+if (MMU_QUIET) {                                        /* hooks idle? */
+    WritePL (pa, dat);
+    return;
+    }
 raw_pa = pa;
 mikasa_sysboot_redirect_data (va, &pa);
 if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
@@ -1755,6 +1943,10 @@ t_uint64 raw_pa;
 if (va & 7) ABORT1 (va, EXC_ALIGN);                     /* must be Q aligned */
 if (dmapen) pa = trans_d (va, cm_wacc);                 /* mapping on? */
 else pa = va;
+if (MMU_QUIET) {                                        /* hooks idle? */
+    WritePQ (pa, dat);
+    return;
+    }
 raw_pa = pa;
 mikasa_sysboot_redirect_data (va, &pa);
     if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT) &&
@@ -2079,6 +2271,12 @@ return;
 INLINE void WritePL (t_uint64 pa, t_uint64 dat)
 {
 dat = dat & M32;
+if (ADDR_IS_MEM (pa) && MMU_QUIET) {                    /* hooks idle? */
+    if (pa & 4) M[pa >> 3] = (M[pa >> 3] & M32) | (dat << 32);
+    else M[pa >> 3] = (M[pa >> 3] & ~((t_uint64) M32)) | dat;
+    mikasa_mem_write (pa, dat, L_LONG);
+    return;
+    }
 if (ADDR_IS_MEM (pa)) {
     if (trace_write_watches) {
         mikasa_trace_write_watches ("WritePL", pa, pa, pa, dat, sizeof (uint32));
@@ -2118,6 +2316,11 @@ return;
 
 INLINE void WritePQ (t_uint64 pa, t_uint64 dat)
 {
+if (ADDR_IS_MEM (pa) && MMU_QUIET) {                    /* hooks idle? */
+    M[pa >> 3] = dat;
+    mikasa_mem_write (pa, dat, L_QUAD);
+    return;
+    }
 		if (ADDR_IS_MEM (pa)) {
     if (trace_write_watches) {
         mikasa_trace_write_watches ("WritePQ", pa, pa, pa, dat, sizeof (t_uint64));

@@ -120,7 +120,7 @@ extern t_uint64 p1;
 extern uint32 ir;
 extern uint32 vax_flag, lock_flag;
 extern uint32 fpen;
-extern uint32 pcc_h, pcc_l, pcc_enb;
+extern uint32 pcc_h, pcc_enb;
 extern uint32 trap_summ;
 extern uint32 arch_mask;
 extern uint32 pal_mode, pal_type;
@@ -666,7 +666,7 @@ switch (fnc) {
         break;
 
     case CC:
-        res = (((t_uint64) pcc_h) << 32) | ((t_uint64) pcc_l);
+        res = (((t_uint64) pcc_h) << 32) | ((t_uint64) PCC_L);
         break;
 
     case DC_TEST_CTL:
@@ -860,9 +860,10 @@ switch (fnc) {
         break;
 
     case CC_CTL:
-        pcc_l = ((uint32) val) & (M32 & ~CC_CTL_MBZ);
+        PCC_L = ((uint32) val) & (M32 & ~CC_CTL_MBZ);
         if (val & CC_CTL_ENB) pcc_enb = 1;
         else pcc_enb = 0;
+        alpha_pcc_update_add ();
         break;
 
     case DC_TEST_CTL:

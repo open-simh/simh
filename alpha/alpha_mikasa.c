@@ -1397,7 +1397,7 @@ extern uint32 itlb_spage;
 extern uint32 dtlb_spage;
 extern TLBENT d_mini_tlb;
 extern TLBENT dtlb[DTLB_SIZE];
-extern uint32 pcc_l;
+extern uint32 dtlb_gen;
 extern uint32 pcc_h;
 extern uint32 pcc_enb;
 extern uint32 ev5_crd;
@@ -1784,7 +1784,19 @@ t_bool mikasa_reference_boot_active = FALSE;
 static t_bool mikasa_srm_bootstrap_pal = FALSE;
 static t_bool mikasa_srm_os_handoff = FALSE;
 static MIKASA_BOOT_STATE mikasa_boot_state = MIKASA_BOOT_STATE_IDLE;
-t_bool mikasa_boot_fetch_override_enabled = TRUE;
+/* TRUE when mikasa_read_boot_fetch_override never overrides a fetch, so the
+   CPU may read instructions straight from memory. */
+t_bool mikasa_boot_fetch_plain = FALSE;
+static void mikasa_update_boot_fetch_plain (void)
+{
+extern void mikasa_mmu_update_quiet (void);
+extern t_uint64 ifc_fast_vpage;
+
+mikasa_boot_fetch_plain = mikasa_reference_boot_active &&
+    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING);
+ifc_fast_vpage = M64;                                   /* fetch fast path */
+mikasa_mmu_update_quiet ();                             /* follows ref boot */
+}
 static t_bool mikasa_hwrpb_repair_active = FALSE;
 static MIKASA_SYSBOOT_LOW_ALIAS mikasa_sysboot_low_aliases[MIKASA_SYSBOOT_LOW_ALIAS_MAX];
 static uint32 mikasa_sysboot_low_alias_count = 0;
@@ -1860,6 +1872,8 @@ t_stat mikasa_set_halt (UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat mikasa_boot_rom (int32 unitno);
 t_stat mikasa_svc (UNIT *uptr);
 void mikasa_mem_write (t_uint64 pa, t_uint64 dat, uint32 lnt);
+extern t_bool mikasa_mmu_quiet;
+extern t_bool mikasa_mmu_fast;                   /* mikasa_mmu_quiet && !sim_deb */
 t_bool mikasa_pal_uses_simh_ipl (void);
 t_stat mikasa_pal_proc_intr (uint32 lvl);
 t_stat mikasa_pal_proc_trap (uint32 summ);
@@ -3575,6 +3589,7 @@ if (delay > 0 && (mikasa_scc_scale <= 1 || mikasa_pcc_step != 0 ||
     (mikasa_rtc_reg[MIKASA_RTC_STATUSB] & MIKASA_RTC_PIE)))
     mikasa_pcc_step = ((t_uint64) alpha_cpu_get_profile ()->frequency_hz << 32) /
         ((t_uint64) mikasa_clock_service_hz * (uint32) delay);
+alpha_pcc_update_add ();
 sim_activate (uptr, delay);
 return SCPE_OK;
 }
@@ -12787,6 +12802,7 @@ static void mikasa_invalidate_dtlb_page_all (t_uint64 va)
 uint32 vpn = VA_GETVPN (va);
 uint32 i;
 
+dtlb_gen++;                                             /* DTLB changes */
 d_mini_tlb.tag = INV_TAG;
 d_mini_tlb.pte = 0;
 d_mini_tlb.pfn = 0;
@@ -24263,6 +24279,7 @@ if (path != NULL) {
     }
 mikasa_rom_loaded = TRUE;
 mikasa_reference_boot_active = FALSE;
+mikasa_update_boot_fetch_plain ();
 mikasa_prepare_rom_cpu (pc, palbase);
 return;
 }
@@ -24549,6 +24566,7 @@ for (i = 0; i < mikasa_rom_fetch_size; i++)
     WritePB (mikasa_rom_fetch_pa + i, mikasa_rom_fetch_buf[i]);
 mikasa_direct_apb = FALSE;
 mikasa_reference_boot_active = TRUE;
+mikasa_update_boot_fetch_plain ();
 mikasa_prepare_rom_cpu (mikasa_rom_pc, mikasa_rom_palbase);
 sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
     "Starting Mikasa SRM ROM from %s: PC=%08llX PALBASE=%08llX\n",
@@ -24680,9 +24698,6 @@ return "UNKNOWN";
 
 static void mikasa_set_boot_state (MIKASA_BOOT_STATE state)
 {
-/* Reference SYSBOOT executes the translated contents of guest RAM. */
-mikasa_boot_fetch_override_enabled =
-    !(mikasa_reference_boot_active && state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING);
 if (mikasa_boot_state == state)
     return;
 if (state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING)
@@ -24797,6 +24812,7 @@ if ((state == MIKASA_BOOT_STATE_IDLE) ||
     mikasa_sysboot_base_image_materializing = FALSE;
     }
 mikasa_boot_state = state;
+mikasa_update_boot_fetch_plain ();
 return;
 }
 
@@ -36738,6 +36754,15 @@ uint32 i;
 
 if (va == NULL)
     return FALSE;
+if ((mikasa_sysboot_recorded_image_block_count == 0) &&  /* nothing recorded? */
+    (mikasa_sysboot_exec_init_section_count == 0) &&
+    (mikasa_sysboot_system_synchronization_uni_section_count == 0) &&
+    (mikasa_sysboot_system_primitives_min_section_count == 0) &&
+    (mikasa_sysboot_opdriver_section_count == 0) &&
+    (mikasa_sysboot_base_image_section_count == 0) &&
+    (mikasa_sysboot_public_vector_section_count == 0) &&
+    (mikasa_sysboot_generic_image_count == 0))
+    return FALSE;
 for (i = 0; i < mikasa_sysboot_recorded_image_block_count; i++) {
     MIKASA_SYSBOOT_IMAGE_BLOCK *block =
         &mikasa_sysboot_recorded_image_blocks[i];
@@ -36857,13 +36882,149 @@ mikasa_trace_sysboot_pfn_page_copy ("mirror-after", va,
 return;
 }
 
-void mikasa_mem_write (t_uint64 pa, t_uint64 dat, uint32 lnt)
+/* Address windows of the mikasa_mem_write blocks that run in quiet mode
+   and test a fixed address range (boot output, SCB, S0 image, page table
+   space, low alias PTEs, base probe and base text).  mikasa_memw_win_page
+   marks every 8KB page that one of them touches; a quiet write outside
+   these pages skips straight to the blocks that test no fixed range. */
+
+static const struct {
+    t_uint64                    lo;
+    t_uint64                    hi;
+    } mikasa_memw_windows[] = {
+    { (t_uint64) MIKASA_HWRPB_PA + MIKASA_SWRPB_OFF +
+        MIKASA_SWRPB_BOOT_OUTPUT_DATA_OFF,
+      (t_uint64) MIKASA_HWRPB_PA + MIKASA_SWRPB_OFF +
+        MIKASA_SWRPB_BOOT_OUTPUT_CODE_OFF + 0x80 },
+    { 0x02000000ULL, 0x02000000ULL + 0x8000 },
+    { MIKASA_SYSBOOT_S0_IMAGE_PA + 0x2000, MIKASA_SYSBOOT_S0_IMAGE_PA + 0x4000 },
+    { MIKASA_PT_SPACE_PA, MIKASA_PT_SPACE_PA + MIKASA_PT_SPACE_SIZE },
+    { 0x20000ULL, 0x21000ULL },
+    { MIKASA_L3_BOOTPTS_PA, MIKASA_L3_BOOTPTS_PA + MIKASA_PAGE_SIZE },
+    { MIKASA_SYSBOOT_BASE_PROBE_PA,
+      MIKASA_SYSBOOT_BASE_PROBE_PA + MIKASA_SYSBOOT_BASE_PROBE_BYTES },
+    { 0x13208180ULL, 0x132081B0ULL }
+    };
+
+#define MIKASA_MEMW_NWIN (sizeof (mikasa_memw_windows) / sizeof (mikasa_memw_windows[0]))
+
+static uint8 *mikasa_memw_win_map = NULL;
+static t_uint64 mikasa_memw_win_limit = 0;              /* above all windows */
+
+static void mikasa_memw_win_map_build (void)
+{
+uint32 w;
+uint8 *map;
+
+for (w = 0; w < MIKASA_MEMW_NWIN; w++) {
+    if (mikasa_memw_windows[w].hi <= mikasa_memw_windows[w].lo) {
+        fprintf (stderr, "mikasa_memw_windows[%u] empty\n", w);
+        abort ();
+        }
+    if (mikasa_memw_windows[w].hi > mikasa_memw_win_limit)
+        mikasa_memw_win_limit = mikasa_memw_windows[w].hi;
+    }
+map = (uint8 *) calloc ((size_t) ((mikasa_memw_win_limit >> 16) + 1), 1);
+if (map == NULL) {
+    fprintf (stderr, "mikasa_memw_win_map: out of memory\n");
+    abort ();
+    }
+for (w = 0; w < MIKASA_MEMW_NWIN; w++) {
+    t_uint64 p;
+
+    for (p = mikasa_memw_windows[w].lo >> 13;
+        p <= ((mikasa_memw_windows[w].hi - 1) >> 13); p++)
+        map[p >> 3] |= (uint8) (1u << (p & 7));
+    }
+mikasa_memw_win_map = map;
+}
+
+static inline t_bool mikasa_memw_win_page (t_uint64 pa)
+{
+t_uint64 page = pa >> 13;
+
+if (mikasa_memw_win_map == NULL)
+    mikasa_memw_win_map_build ();
+return (pa < mikasa_memw_win_limit) &&
+    ((mikasa_memw_win_map[page >> 3] >> (page & 7)) & 1);
+}
+
+/* mikasa_sysboot_event_dispatch_va (mikasa_sysboot_event_dispatch_base_va_cached)
+   without the lookups when the answer does not need them: without the
+   kernel sign extension the system base and high window tests are false,
+   so the result is (va == MIKASA_HWRPB_VA) || low window. */
+
+static inline t_bool mikasa_sysboot_event_dispatch_cached_va_active (void)
+{
+t_uint64 va = mikasa_sysboot_event_dispatch_base_va_cached;
+
+if ((VA_GETSEXT (va) != VA_M_SEXT) && (va != MIKASA_HWRPB_VA) &&
+    !mikasa_sysboot_event_dispatch_low_va (va))
+    return FALSE;
+return mikasa_sysboot_event_dispatch_va (va);
+}
+
+/* Event dispatch cells: a write that overlaps one of them repairs them. */
+
+static void mikasa_memw_event_dispatch (t_uint64 pa, t_uint64 dat,
+    uint32 bytes, t_uint64 write_end)
+{
+static uint32 event_dispatch_phys_trace_count = 0;
+t_uint64 base_va = 0;
+t_uint64 base_pa = 0;
+t_uint64 sp32_pa = mikasa_sysboot_event_dispatch_sp32_pa_cached;
+t_uint64 pt_pa = 0;
+t_uint64 hwrpb_dispatch_pa = mikasa_hwrpb_pa + MIKASA_CRB_OFF;
+t_uint64 sp32_end = sp32_pa + MIKASA_HWRPB_SIZE;
+t_bool have_base = mikasa_sysboot_event_dispatch_base_va (&base_va) &&
+    mikasa_sysboot_event_dispatch_base_pa (base_va, &base_pa);
+t_bool have_pt = mikasa_sysboot_event_dispatch_base_candidate_va (
+    mikasa_sysboot_event_dispatch_base_va_cached) &&
+    mikasa_boot_va_to_pa (
+    mikasa_sysboot_event_dispatch_base_va_cached, &pt_pa);
+t_bool overlaps_hwrpb_dispatch = (pa < (hwrpb_dispatch_pa +
+    sizeof (t_uint64))) && (write_end > hwrpb_dispatch_pa);
+t_bool overlaps_base_dispatch = have_base &&
+    (pa < (base_pa + MIKASA_CRB_OFF + sizeof (t_uint64))) &&
+    (write_end > (base_pa + MIKASA_CRB_OFF));
+t_bool overlaps_sp32 = (sp32_pa != 0) &&
+    (pa < sp32_end) && (write_end > sp32_pa);
+t_bool overlaps_sp32_dispatch = (sp32_pa != 0) &&
+    (pa < (sp32_pa + MIKASA_CRB_OFF + sizeof (t_uint64))) &&
+    (write_end > (sp32_pa + MIKASA_CRB_OFF));
+t_bool overlaps_pt_dispatch = have_pt &&
+    (pa < (pt_pa + MIKASA_CRB_OFF + sizeof (t_uint64))) &&
+    (write_end > (pt_pa + MIKASA_CRB_OFF));
+
+if (overlaps_sp32) {
+    if (event_dispatch_phys_trace_count < 32) {
+        sim_debug (MIKASA_DBG_BOOT, &mikasa_dev,
+            "MIKASA SYSBOOT event dispatch physical write pc=%llX "
+            "pa=%llX len=%u dat=%llX sp32=%llX..%llX q0=%llX "
+            "qc0=%llX q1900=%llX\n",
+            (unsigned long long) PC, (unsigned long long) pa, bytes,
+            (unsigned long long) dat, (unsigned long long) sp32_pa,
+            (unsigned long long) sp32_end,
+            (unsigned long long) mikasa_read_phys_quad (sp32_pa + 0x00),
+            (unsigned long long) mikasa_read_phys_quad (sp32_pa +
+            HWRPB_CRB_OFFSET_OFF),
+            (unsigned long long) mikasa_read_phys_quad (sp32_pa +
+            MIKASA_CRB_OFF));
+        event_dispatch_phys_trace_count++;
+        }
+    }
+if (overlaps_hwrpb_dispatch || overlaps_base_dispatch ||
+    overlaps_sp32_dispatch || overlaps_pt_dispatch)
+    mikasa_repair_sysboot_event_dispatch_cells (
+        "dispatch-field-write");
+}
+
+static void mikasa_mem_write_full (t_uint64 pa, t_uint64 dat, uint32 lnt)
 {
 static t_uint64 hwrpb_crb_last = M64;
 static uint32 hwrpb_crb_trace_count = 0;
 static t_bool hwrpb_repair_pending = FALSE;
 static uint32 hwrpb_repair_trace_count = 0;
-static uint32 event_dispatch_phys_trace_count = 0;
 static uint32 s0_pte_write_trace_count = 0;
 static uint32 s0_pte_watch_trace_count = 0;
 static uint32 s0_pte_repair_trace_count = 0;
@@ -36872,7 +37033,7 @@ static uint32 sysboot_alloc_table_write_trace_count = 0;
 static uint32 opdriver_rva10020_write_trace_count = 0;
 static uint32 sysvm_rva35040_write_trace_count = 0;
 static uint32 sysdevice_rva648_write_trace_count = 0;
-t_uint64 l1_pa = mikasa_boot_l1_pt_pa_active ();
+t_uint64 l1_pa = 0;                                     /* set when needed */
 uint32 bytes = 1u << lnt;
 t_uint64 crb_field_pa = mikasa_hwrpb_pa + HWRPB_CRB_OFFSET_OFF;
 t_uint64 hwrpb_repair_start = mikasa_hwrpb_pa;
@@ -36880,11 +37041,23 @@ t_uint64 hwrpb_repair_end = mikasa_hwrpb_pa + MIKASA_HWRPB_SIZE;
 t_uint64 pmr_bitmap_end = MIKASA_PMR_BITMAP_PA +
     mikasa_pmr_bitmap_storage_bytes ();
 t_uint64 write_end = pa + bytes;
-
-mikasa_trace_sysboot_pfn_record_write ("mem", M64, pa, dat, bytes);
-if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT))
+/* Quiet: the same conditions as the quiet data path in alpha_mmu.c
+   (reference boot, no debug output, no MIKASA_* environment variable).
+   The blocks below that only produce debug output then skip their address
+   tests and lookups; their limit counters do not advance. */
+const t_bool quiet = mikasa_mmu_quiet && (sim_deb == NULL);
+if (!quiet)
+    mikasa_trace_sysboot_pfn_record_write ("mem", M64, pa, dat, bytes);
+/* The trace hooks below return at once outside their address windows;
+   test the windows here so that most writes skip the calls. */
+if (sim_deb && (mikasa_dev.dctrl & MIKASA_DBG_BOOT) &&
+    (pa < ((t_uint64) MIKASA_HWRPB_PA + MIKASA_SWRPB_OFF +
+    MIKASA_SWRPB_BOOT_OUTPUT_CODE_OFF + 0x80)) &&
+    (write_end > ((t_uint64) MIKASA_HWRPB_PA + MIKASA_SWRPB_OFF +
+    MIKASA_SWRPB_BOOT_OUTPUT_DATA_OFF)))
     mikasa_trace_exec_init_boot_output_write ("phys", M64, pa, dat, bytes);
-if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
+if (!quiet &&
+    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     (sysvm_rva35040_write_trace_count < 128) &&
     (write_end >= pa) &&
     (((pa <= (0x010F9040ULL + sizeof (t_uint64) - 1)) &&
@@ -36911,7 +37084,8 @@ if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
         (unsigned long long) R[29], (unsigned long long) SP);
     sysvm_rva35040_write_trace_count++;
     }
-if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
+if (!quiet &&
+    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     (sysdevice_rva648_write_trace_count < 128) &&
     (write_end >= pa) &&
     (pa <= (0x0105A648ULL + sizeof (t_uint64) - 1)) &&
@@ -36932,7 +37106,8 @@ if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
         (unsigned long long) SP);
     sysdevice_rva648_write_trace_count++;
     }
-if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
+if (!quiet &&
+    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     (opdriver_rva10020_write_trace_count < 128) &&
     (write_end >= pa) &&
     (pa >= 0x01000000ULL) && (pa < 0x03000000ULL)) {
@@ -36962,7 +37137,8 @@ if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
         opdriver_rva10020_write_trace_count++;
         }
     }
-if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
+if (!quiet &&
+    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     (write_end >= pa) &&
     (((pa < 0x01E081E0ULL) && (write_end > 0x01E08000ULL)) ||
     ((pa < 0x01E08380ULL) && (write_end > 0x01E08320ULL))) &&
@@ -37051,7 +37227,8 @@ if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     (write_end > MIKASA_PT_SPACE_PA)) ||
     ((pa < 0x21000) && (write_end > 0x20000))))
     tlb_ia (TLB_CI | TLB_CD | TLB_CA);
-if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
+if (!quiet &&
+    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     (write_end >= pa) &&
     (((pa < (MIKASA_L3_BOOTPTS_PA + 0x100)) &&
     (write_end > MIKASA_L3_BOOTPTS_PA)) ||
@@ -37150,10 +37327,14 @@ if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
             }
         }
     }
-mikasa_debug_sysboot_base_probe_write ("WriteMem", pa, dat, bytes);
-mikasa_debug_sysboot_base_text_write ("WriteMem", pa, dat, bytes);
-if (mikasa_srm_bootstrap_pal && !mikasa_srm_os_handoff &&
+if ((pa < (MIKASA_SYSBOOT_BASE_PROBE_PA + MIKASA_SYSBOOT_BASE_PROBE_BYTES)) &&
+    (write_end > MIKASA_SYSBOOT_BASE_PROBE_PA))
+    mikasa_debug_sysboot_base_probe_write ("WriteMem", pa, dat, bytes);
+if ((pa < 0x132081B0ULL) && (write_end > 0x13208180ULL))
+    mikasa_debug_sysboot_base_text_write ("WriteMem", pa, dat, bytes);
+if (!quiet && mikasa_srm_bootstrap_pal && !mikasa_srm_os_handoff &&
     (mikasa_ptbr_write_trace_count < 64) &&
+    ((l1_pa = mikasa_boot_l1_pt_pa_active ()), TRUE) &&
     (pa < (l1_pa + sizeof (t_uint64))) &&
     ((pa + bytes) > l1_pa)) {
     sim_debug (MIKASA_DBG_PAL, &mikasa_dev, "MIKASA PTBR write pa=%llX len=%u dat=%llX "
@@ -37164,7 +37345,8 @@ if (mikasa_srm_bootstrap_pal && !mikasa_srm_os_handoff &&
         (unsigned long long) mikasa_pal_ptbr);
 	    mikasa_ptbr_write_trace_count++;
 	    }
-if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
+if (!quiet &&                                           /* trace only */
+    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     ADDR_IS_MEM (crb_field_pa + sizeof (t_uint64) - 1)) {
     t_uint64 current = ReadPQ (crb_field_pa);
     t_bool overlaps_crb = (pa < (crb_field_pa + sizeof (t_uint64))) &&
@@ -37240,63 +37422,139 @@ if (!mikasa_reference_boot_active &&
     }
 if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     !mikasa_hwrpb_repair_active &&
-    mikasa_sysboot_event_dispatch_va (
-    mikasa_sysboot_event_dispatch_base_va_cached) &&
-    (write_end >= pa)) {
-    t_uint64 base_va = 0;
-    t_uint64 base_pa = 0;
-    t_uint64 sp32_pa = mikasa_sysboot_event_dispatch_sp32_pa_cached;
-    t_uint64 pt_pa = 0;
-    t_uint64 hwrpb_dispatch_pa = mikasa_hwrpb_pa + MIKASA_CRB_OFF;
-    t_uint64 sp32_end = sp32_pa + MIKASA_HWRPB_SIZE;
-    t_bool have_base = mikasa_sysboot_event_dispatch_base_va (&base_va) &&
-        mikasa_sysboot_event_dispatch_base_pa (base_va, &base_pa);
-    t_bool have_pt = mikasa_sysboot_event_dispatch_base_candidate_va (
-        mikasa_sysboot_event_dispatch_base_va_cached) &&
-        mikasa_boot_va_to_pa (
-        mikasa_sysboot_event_dispatch_base_va_cached, &pt_pa);
-    t_bool overlaps_hwrpb_dispatch = (pa < (hwrpb_dispatch_pa +
-        sizeof (t_uint64))) && (write_end > hwrpb_dispatch_pa);
-    t_bool overlaps_base_dispatch = have_base &&
-        (pa < (base_pa + MIKASA_CRB_OFF + sizeof (t_uint64))) &&
-        (write_end > (base_pa + MIKASA_CRB_OFF));
-    t_bool overlaps_sp32 = (sp32_pa != 0) &&
-        (pa < sp32_end) && (write_end > sp32_pa);
-    t_bool overlaps_sp32_dispatch = (sp32_pa != 0) &&
-        (pa < (sp32_pa + MIKASA_CRB_OFF + sizeof (t_uint64))) &&
-        (write_end > (sp32_pa + MIKASA_CRB_OFF));
-    t_bool overlaps_pt_dispatch = have_pt &&
-        (pa < (pt_pa + MIKASA_CRB_OFF + sizeof (t_uint64))) &&
-        (write_end > (pt_pa + MIKASA_CRB_OFF));
-
-    if (overlaps_sp32) {
-        if (event_dispatch_phys_trace_count < 32) {
-            sim_debug (MIKASA_DBG_BOOT, &mikasa_dev,
-                "MIKASA SYSBOOT event dispatch physical write pc=%llX "
-                "pa=%llX len=%u dat=%llX sp32=%llX..%llX q0=%llX "
-                "qc0=%llX q1900=%llX\n",
-                (unsigned long long) PC, (unsigned long long) pa, bytes,
-                (unsigned long long) dat, (unsigned long long) sp32_pa,
-                (unsigned long long) sp32_end,
-                (unsigned long long) mikasa_read_phys_quad (sp32_pa + 0x00),
-                (unsigned long long) mikasa_read_phys_quad (sp32_pa +
-                HWRPB_CRB_OFFSET_OFF),
-                (unsigned long long) mikasa_read_phys_quad (sp32_pa +
-                MIKASA_CRB_OFF));
-            event_dispatch_phys_trace_count++;
-            }
-        }
-    if (overlaps_hwrpb_dispatch || overlaps_base_dispatch ||
-        overlaps_sp32_dispatch || overlaps_pt_dispatch)
-        mikasa_repair_sysboot_event_dispatch_cells (
-            "dispatch-field-write");
-    }
+    mikasa_sysboot_event_dispatch_cached_va_active () &&
+    (write_end >= pa))
+    mikasa_memw_event_dispatch (pa, dat, bytes, write_end);
 if ((pa < mikasa_boot_image_pa) ||
     (pa >= (mikasa_boot_image_pa + mikasa_boot_reserved_size)))
     return;
 if ((lnt == L_LONG) && ((pa & 0x1FF) == MIKASA_APB_IO_CMD_OFF))
     mikasa_apb_iobox_command (pa, dat & M32);
 return;
+}
+
+/* Memory write hooks.  A quiet write (reference boot, no debug output, no
+   MIKASA_* environment variable) outside the fixed address windows of
+   mikasa_mem_write_full can only reach its blocks that test no fixed
+   range: boot fetch cache invalidation, recorded image mirror, event
+   dispatch cells and the APB I/O box command.  They run here in the same
+   order and with the same conditions. */
+
+static void mikasa_mem_write_hooks (t_uint64 pa, t_uint64 dat, uint32 lnt)
+{
+if (mikasa_mmu_fast) {
+    uint32 bytes = 1u << lnt;
+    t_uint64 write_end = pa + bytes;
+
+    if ((write_end >= pa) && !mikasa_memw_win_page (pa) &&
+        !mikasa_memw_win_page (write_end - 1)) {
+        if (((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) ||
+            (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_HANDOFF)) &&
+            ADDR_IS_MEM (write_end - 1)) {
+            t_uint64 line = pa & ~((t_uint64) MIKASA_BOOT_ICACHE_LINE_BYTES - 1);
+
+            if (line == ((write_end - 1) &
+                ~((t_uint64) MIKASA_BOOT_ICACHE_LINE_BYTES - 1))) {
+                uint32 index = (uint32) ((line >> 5) &
+                    (MIKASA_BOOT_ICACHE_LINES - 1));    /* one line */
+
+                if (mikasa_boot_icache_valid[index] &&
+                    (mikasa_boot_icache_pa[index] == line))
+                    mikasa_boot_icache_valid[index] = FALSE;
+                }
+            else mikasa_invalidate_boot_fetch_range (pa, bytes);
+            }
+        /* Outside the S0 image, without the 32-bit superpage and with no
+           recorded image tables the mirror finds no peer and does nothing. */
+        if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
+            (mikasa_va_in_range (pa, MIKASA_SYSBOOT_S0_IMAGE_PA,
+            MIKASA_SYSBOOT_S0_IMAGE_SIZE) || (dtlb_spage & SPEN_32) ||
+            (mikasa_sysboot_recorded_image_block_count != 0) ||
+            (mikasa_sysboot_exec_init_section_count != 0) ||
+            (mikasa_sysboot_system_synchronization_uni_section_count != 0) ||
+            (mikasa_sysboot_system_primitives_min_section_count != 0) ||
+            (mikasa_sysboot_opdriver_section_count != 0) ||
+            (mikasa_sysboot_base_image_section_count != 0) ||
+            (mikasa_sysboot_public_vector_section_count != 0) ||
+            (mikasa_sysboot_generic_image_count != 0)))
+            mikasa_sysboot_mirror_recorded_image_write (pa, bytes);
+        if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
+            !mikasa_hwrpb_repair_active &&
+            mikasa_sysboot_event_dispatch_cached_va_active ())
+            mikasa_memw_event_dispatch (pa, dat, bytes, write_end);
+        if ((pa >= mikasa_boot_image_pa) &&
+            (pa < (mikasa_boot_image_pa + mikasa_boot_reserved_size)) &&
+            (lnt == L_LONG) && ((pa & 0x1FF) == MIKASA_APB_IO_CMD_OFF))
+            mikasa_apb_iobox_command (pa, dat & M32);
+        return;
+        }
+    }
+mikasa_mem_write_full (pa, dat, lnt);
+}
+
+/* mikasa_mem_write_hooks does nothing for most quiet writes.  This test
+   finds them without a call: each condition below is one that
+   mikasa_mem_write_hooks would find false (the event dispatch test is a
+   wider one), so returning has the same effect.  Anything else goes to
+   mikasa_mem_write_hooks. */
+
+void mikasa_mem_write (t_uint64 pa, t_uint64 dat, uint32 lnt)
+{
+t_uint64 write_end = pa + (1u << lnt);
+t_uint64 last = write_end - 1;
+t_uint64 page;
+
+if (cpu_model != ALPHA_PLATFORM_MIKASA)                 /* only the Mikasa has them */
+    return;
+if (!mikasa_mmu_fast || (mikasa_memw_win_map == NULL) || (write_end < pa))
+    goto hooks;
+page = pa >> 13;                                        /* window pages */
+if ((pa < mikasa_memw_win_limit) &&
+    ((mikasa_memw_win_map[page >> 3] >> (page & 7)) & 1))
+    goto hooks;
+page = last >> 13;
+if ((last < mikasa_memw_win_limit) &&
+    ((mikasa_memw_win_map[page >> 3] >> (page & 7)) & 1))
+    goto hooks;
+if (((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) ||
+    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_HANDOFF)) &&
+    ADDR_IS_MEM (last)) {                               /* boot fetch cache */
+    t_uint64 line = pa & ~((t_uint64) MIKASA_BOOT_ICACHE_LINE_BYTES - 1);
+    uint32 index = (uint32) ((line >> 5) & (MIKASA_BOOT_ICACHE_LINES - 1));
+
+    if ((line != (last & ~((t_uint64) MIKASA_BOOT_ICACHE_LINE_BYTES - 1))) ||
+        (mikasa_boot_icache_valid[index] &&
+         (mikasa_boot_icache_pa[index] == line)))
+        goto hooks;
+    }
+if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
+    (mikasa_va_in_range (pa, MIKASA_SYSBOOT_S0_IMAGE_PA,
+    MIKASA_SYSBOOT_S0_IMAGE_SIZE) || (dtlb_spage & SPEN_32) ||
+    (mikasa_sysboot_recorded_image_block_count != 0) ||
+    (mikasa_sysboot_exec_init_section_count != 0) ||
+    (mikasa_sysboot_system_synchronization_uni_section_count != 0) ||
+    (mikasa_sysboot_system_primitives_min_section_count != 0) ||
+    (mikasa_sysboot_opdriver_section_count != 0) ||
+    (mikasa_sysboot_base_image_section_count != 0) ||
+    (mikasa_sysboot_public_vector_section_count != 0) ||
+    (mikasa_sysboot_generic_image_count != 0)))         /* mirror */
+    goto hooks;
+if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
+    !mikasa_hwrpb_repair_active) {                      /* event dispatch */
+    t_uint64 va = mikasa_sysboot_event_dispatch_base_va_cached;
+
+    if ((VA_GETSEXT (va) == VA_M_SEXT) || (va == MIKASA_HWRPB_VA) ||
+        mikasa_sysboot_event_dispatch_low_va (va))
+        goto hooks;
+    }
+if ((pa >= mikasa_boot_image_pa) &&
+    (pa < (mikasa_boot_image_pa + mikasa_boot_reserved_size)) &&
+    (lnt == L_LONG) && ((pa & 0x1FF) == MIKASA_APB_IO_CMD_OFF))
+    goto hooks;                                         /* APB command */
+return;
+
+hooks:
+mikasa_mem_write_hooks (pa, dat, lnt);
 }
 
 static void mikasa_read_callback_string (t_uint64 va, t_uint64 len,
@@ -42383,7 +42641,7 @@ WritePQ (pcbb + MIKASA_PCB_ASTEN_ASTSR,
     ((t_uint64) (mikasa_pal_astsr & MIKASA_PAL_AST_MASK) << 4) |
     (mikasa_pal_asten & MIKASA_PAL_AST_MASK));
 WritePQ (pcbb + MIKASA_PCB_FEN, mikasa_pal_current_pcbb_flags ());
-WritePL (pcbb + MIKASA_PCB_PCC, (pcc_h + pcc_l) & M32);
+WritePL (pcbb + MIKASA_PCB_PCC, (pcc_h + PCC_L) & M32);
 WritePQ (pcbb + MIKASA_PCB_UNIQUE, mikasa_pal_thread);
 return TRUE;
 }
@@ -42487,7 +42745,7 @@ fpen = (uint32) fen & 1;
 mikasa_pal_datfx = (uint32) ((fen >> 63) & 1);
 ev4_write_icsr (mikasa_pal_pcbb_icsr (ev5_icsr, asn, fen));
 mikasa_pal_set_paltemp_raw (2, ev5_icsr);
-pcc_h = (ReadPL (mikasa_pal_pcbb + MIKASA_PCB_PCC) - pcc_l) & M32;
+pcc_h = (ReadPL (mikasa_pal_pcbb + MIKASA_PCB_PCC) - PCC_L) & M32;
 mikasa_pal_thread = ReadPQ (mikasa_pal_pcbb + MIKASA_PCB_UNIQUE);
 mikasa_pal_set_paltemp_raw (30, ev5_palbase);
 mikasa_pal_set_paltemp_raw (9, mikasa_pal_pack_ps (mikasa_pal_ipl,
@@ -42532,7 +42790,7 @@ WritePQ (pcbb + MIKASA_PCB_USP, mikasa_pal_usp);
 WritePQ (pcbb + MIKASA_PCB_ASTEN_ASTSR,
     ((t_uint64) (mikasa_pal_astsr & MIKASA_PAL_AST_MASK) << 4) |
     (mikasa_pal_asten & MIKASA_PAL_AST_MASK));
-WritePL (pcbb + MIKASA_PCB_PCC, (pcc_h + pcc_l) & M32);
+WritePL (pcbb + MIKASA_PCB_PCC, (pcc_h + PCC_L) & M32);
 WritePQ (pcbb + MIKASA_PCB_UNIQUE, mikasa_pal_thread);
 return SCPE_OK;
 }
@@ -42905,7 +43163,7 @@ mikasa_pal_ptbr = ptbr;
 mikasa_pal_store_stack (MODE_K, ReadPQ (pcbb));
 mikasa_pal_store_stack (MODE_U, ReadPQ (pcbb + MIKASA_OSF_PCB_USP));
 SP = mikasa_pal_stkp[MODE_K];
-pcc_h = (ReadPL (pcbb + MIKASA_OSF_PCB_PCC) - pcc_l) & M32;
+pcc_h = (ReadPL (pcbb + MIKASA_OSF_PCB_PCC) - PCC_L) & M32;
 mikasa_pal_thread = ReadPQ (pcbb + MIKASA_OSF_PCB_UNIQUE);
 ev4_write_icsr (mikasa_pal_pcbb_icsr (ev5_icsr, asn, fen));
 itlb_set_asn (asn);
@@ -42923,7 +43181,7 @@ if (!mikasa_osf_valid_pcbb (R[16]) || !mikasa_pal_valid_phys (old_pcbb, MIKASA_O
     ABORT (EXC_RSVO);
 WritePQ (old_pcbb, SP);
 WritePQ (old_pcbb + MIKASA_OSF_PCB_USP, mikasa_pal_usp);
-WritePL (old_pcbb + MIKASA_OSF_PCB_PCC, (pcc_h + pcc_l) & M32);
+WritePL (old_pcbb + MIKASA_OSF_PCB_PCC, (pcc_h + PCC_L) & M32);
 WritePQ (old_pcbb + MIKASA_OSF_PCB_UNIQUE, mikasa_pal_thread);
 mikasa_osf_load_context (R[16]);
 R[0] = old_pcbb;
@@ -43941,7 +44199,7 @@ mikasa_pal_sync_abox_crd ();
  * PCB and let PALcode silently fix those references until VMS changes DATFX.
  */
 mikasa_pal_datfx = 1;
-mikasa_pal_last_pcc = pcc_l;
+mikasa_pal_last_pcc = PCC_L;
 mikasa_apb_dma_valid = FALSE;
 mikasa_clear_io_channels ();
 pal_type = PAL_VMS;
@@ -46210,8 +46468,8 @@ switch (fnc) {
 
     case MPAL_RSCC:
         mikasa_pal_scc = mikasa_pal_scc +
-            (t_uint64) ((pcc_l - mikasa_pal_last_pcc) & M32);
-        mikasa_pal_last_pcc = pcc_l;
+            (t_uint64) ((PCC_L - mikasa_pal_last_pcc) & M32);
+        mikasa_pal_last_pcc = PCC_L;
         R[0] = mikasa_pal_scc;
         break;
 
@@ -46319,6 +46577,7 @@ t_uint64 rebased_sp;
 
 mikasa_direct_apb = TRUE;
 mikasa_reference_boot_active = FALSE;
+mikasa_update_boot_fetch_plain ();
 mikasa_srm_bootstrap_pal = FALSE;
 mikasa_srm_os_handoff = FALSE;
 mikasa_set_boot_state (MIKASA_BOOT_STATE_APB_RUNNING);
@@ -46486,9 +46745,10 @@ ev4_state.ps_sw = mikasa_pal_ps & 0x7;
     mikasa_pal_ps = 0;
     mikasa_pal_datfx = 0;
     pcc_h = 0;
-    pcc_l = 0;
+    PCC_L = 0;
     pcc_enb = 1;
-    mikasa_pal_last_pcc = pcc_l;
+    alpha_pcc_update_add ();
+    mikasa_pal_last_pcc = PCC_L;
     mikasa_pal_init_paltemp_regs ();
     mikasa_pal_init_ipr_shadows ();
     mikasa_pal_reset_impure (mikasa_pal_impure);
@@ -46521,6 +46781,7 @@ mikasa_irq_summary = 0;
 sim_cancel (&mikasa_unit);
 mikasa_direct_apb = FALSE;
 mikasa_reference_boot_active = FALSE;
+mikasa_update_boot_fetch_plain ();
 mikasa_srm_bootstrap_pal = FALSE;
 mikasa_srm_os_handoff = FALSE;
 mikasa_set_boot_state (MIKASA_BOOT_STATE_IDLE);
@@ -46582,9 +46843,9 @@ mikasa_pal_mces = MIKASA_MCES_DPC;
 mikasa_pal_ps = 0;
 mikasa_pal_datfx = 0;
 pcc_h = 0;
-pcc_l = 0;
+PCC_L = 0;
 pcc_enb = 1;
-mikasa_pal_last_pcc = pcc_l;
+mikasa_pal_last_pcc = PCC_L;
 ev4_state.ipl = mikasa_pal_ipl & MIKASA_PSV_M_IPL;
 ev4_state.itlb_cm = MODE_K;
 ev4_state.dtlb_cm = MODE_K;
@@ -46706,6 +46967,7 @@ mikasa_ocp_addr = 0;
 mikasa_ocp_busy_count = 0;
 mikasa_halt_pending = mikasa_halt_switch;
 mikasa_pcc_step = 0;
+alpha_pcc_update_add ();
 mikasa_unit.wait = MIKASA_CLOCK_DELAY;
 sim_activate (&mikasa_unit, sim_rtcn_init_unit (&mikasa_unit,
     mikasa_unit.wait, MIKASA_CLOCK_TMR));
