@@ -952,6 +952,8 @@ SDL_UnlockMutex (vptr->vid_draw_mutex);       /* done protection */
 if (!vid_push_event (vptr, "vid_draw", &user_event)) {
     free (vid_dst);
     free (vid_data);
+    vptr->vid_dst_last = NULL;
+    vptr->vid_data_last = NULL;
     }
 }
 
