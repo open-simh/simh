@@ -91,6 +91,7 @@
 #define ALPHA_PLATFORM_M300X        2
 
 extern uint32 cpu_model;
+t_stat m300x_boot_firmware (void);
 t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length);
 t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length);
 

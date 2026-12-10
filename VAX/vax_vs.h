@@ -29,7 +29,7 @@
 #ifndef _VAX_VS_H_
 #define _VAX_VS_H_
 
-#include "vax_defs.h"
+#include "sim_defs.h"
 #include "sim_video.h"
 
 /* command definitions */

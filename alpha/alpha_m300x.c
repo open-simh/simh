@@ -1,32 +1,791 @@
 /* DEC 3000 Model 300 series TURBOchannel interface.
-   DEC 3000 AXP System Programmer's Manual, sections 3.2.1 to 3.2.4. */
+   DEC 3000 AXP System Programmer's Manual, chapters 3, 7 and 8 and appendix A. */
 
 #include "alpha_defs.h"
+#include "alpha_ev4_ipr.h"
+#include "alpha_ev5_defs.h"
+#include "../VAX/vax_lk.h"
+#include "../VAX/vax_vs.h"
+#include <time.h>
+#include "alpha_m300x_tcds.h"
+#include "alpha_m300x_lance.h"
 
 #define TC_IR       0x1E0000000ULL
 #define TC_TCSR     0x1E0000008ULL
+#define TC_MCR      0x1E0000010ULL
 #define TC_LED      0x1E0000018ULL
 #define TC_SLOT0    0x100000000ULL
 #define TC_SLOT1    0x120000000ULL
 #define TC_SLOT2    0x140000000ULL
+#define TC_SLOT4    0x180000000ULL
 #define TC_TIMEOUT  (1u << 29)
+#define TC_ERROR_PIN 4
+#define TC_ERROR_SRC 0x80000000u
+#define TC_IR_IOCTL (1u << 4)
+#define TC_IRQ_PIN  3
+#define TC_IRQ_IOCTL 0x40000000u
 
-static uint32 ir, tcsr, led;
+extern UNIT cpu_unit;
+extern uint32 lock_flag;
+
+static uint32 ir, tcsr, led, imr, ssr;
+
+#define IO_REG_BASE 0x1A0040000ULL
+#define IO_SSR      (IO_REG_BASE + 0x100)
+#define IO_FEPROM   0x1A0000000ULL
+#define M300X_FLASH_SIZE 0x40000
+#define M300X_SYS_ROM 0x01000170u /* EV4-P3 */
+#define M300X_IO_ROM  0x01010170u
+#define SSR_ROM_SYS (1u << 9)
+#define SSR_ROM_ALT (1u << 7)
+#define SSR_ROM_BYTE (1u << 26)
+#define SSR_ROM_BYTE_SHIFT 24
+#define SSR_SCC_RUN (1u << 11) /* Both SCCs share an active-low reset line. */
+#define SSR_ISDN_RUN (1u << 12)
+#define SSR_SCC_RX_DMA (1u << 30)
+#define SSR_SCC_TX_DMA (1u << 31)
+#define SSR_WRITABLE 0xFF19FFFFu
+#define IO_SIR      0x1A0040110ULL
+#define IO_IMR      0x1A0040120ULL
+#define SIR_SCC_RX_OVERRUN (1u << 28)
+#define SIR_SCC_RX_HALF    (1u << 29)
+#define SIR_SCC_TX_ERROR (1u << 30)
+#define SIR_SCC_TX_END   (1u << 31)
+/* The DS1287A exposes 50 battery-backed bytes after its 14 RTC registers.
+   Each byte occupies the low lane of one dense longword (manual 9.5.2.7). */
+#define RTC_BASE    0x1A0200000ULL
+#define NVR_BASE    (RTC_BASE + 14 * 4)
+static uint8 nvr[50];
+
+/* The RTC divider uses the same simulated cycles as the M300X RPCC. */
+#define RTC_CSRA    10
+#define RTC_CSRB    11
+#define RTC_CSRC    12
+#define RTC_CSRD    13
+#define RTC_SET     0x80
+#define RTC_UIP     0x80
+#define RTC_IRQF    0x80
+#define RTC_PF      0x40
+#define RTC_AF      0x20
+#define RTC_UF      0x10
+#define RTC_SQWE    0x08
+#define RTC_BINARY  0x04
+#define RTC_24H     0x02
+#define RTC_IRQ_PIN 1
+#define RTC_IRQ_SRC 0x80000000u
+
+extern uint32 int_req[IPL_HLVL];
+extern uint32 intr_summ;
+static UNIT m300x_unit[6];
+static uint8 rtc[14] = { [RTC_CSRA] = 0x26, [RTC_CSRB] = RTC_24H, [RTC_CSRD] = 0x80 };
+static double rtc_second, rtc_periodic;
+static t_bool rtc_initialized;
+
+static uint8 rtc_encode (int value)
+{
+return (rtc[RTC_CSRB] & RTC_BINARY) ? value : ((value / 10) << 4) | (value % 10);
+}
+
+static int rtc_decode (uint8 value)
+{
+return (rtc[RTC_CSRB] & RTC_BINARY) ? value : 10 * (value >> 4) + (value & 15);
+}
+
+static void rtc_set_calendar (const struct tm *tm)
+{
+rtc[0] = rtc_encode (tm->tm_sec);
+rtc[2] = rtc_encode (tm->tm_min);
+rtc[4] = (rtc[RTC_CSRB] & RTC_24H) ? rtc_encode (tm->tm_hour) :
+    rtc_encode ((tm->tm_hour + 11) % 12 + 1) | (tm->tm_hour >= 12 ? 0x80 : 0);
+rtc[6] = rtc_encode (tm->tm_wday + 1);
+rtc[7] = rtc_encode (tm->tm_mday);
+rtc[8] = rtc_encode (tm->tm_mon + 1);
+rtc[9] = rtc_encode (tm->tm_year % 100);
+}
+
+static void rtc_advance_calendar (t_uint64 elapsed)
+{
+static const int month_days[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+int year = rtc_decode (rtc[9]), month = rtc_decode (rtc[8]);
+int day = rtc_decode (rtc[7]), weekday = rtc_decode (rtc[6]);
+int hour = rtc_decode (rtc[4] & 0x7F), minute = rtc_decode (rtc[2]);
+int second = rtc_decode (rtc[0]);
+uint32 days, seconds;
+
+if (year > 99 || month < 1 || month > 12 || day < 1 || day > 31)
+    return;
+if (!(rtc[RTC_CSRB] & RTC_24H))
+    hour = hour % 12 + ((rtc[4] & 0x80) ? 12 : 0);
+elapsed += (hour * 60 + minute) * 60 + second;
+seconds = (uint32)(elapsed % 86400);
+elapsed /= 86400;
+hour = seconds / 3600;
+rtc[0] = rtc_encode (seconds % 60);
+rtc[2] = rtc_encode ((seconds / 60) % 60);
+rtc[4] = (rtc[RTC_CSRB] & RTC_24H) ? rtc_encode (hour) :
+    rtc_encode ((hour + 11) % 12 + 1) | (hour >= 12 ? 0x80 : 0);
+if (!elapsed)
+    return;
+if (weekday >= 1 && weekday <= 7)
+    rtc[6] = rtc_encode (1 + (weekday - 1 + (int)(elapsed % 7)) % 7);
+/* The two-digit Dallas calendar repeats after 100 years (25 leap days).
+   It has no host time zone or daylight-saving transition. */
+days = (uint32)(elapsed % 36525) + day - 1;
+for (;;) {
+    uint32 length = month_days[month - 1] + (month == 2 && !(year % 4));
+    if (days < length)
+        break;
+    days -= length;
+    if (++month > 12) {
+        month = 1;
+        year = (year + 1) % 100;
+        }
+    }
+rtc[7] = rtc_encode (days + 1);
+rtc[8] = rtc_encode (month);
+rtc[9] = rtc_encode (year);
+}
+
+static t_bool rtc_alarm_match (uint32 reg)
+{
+return (rtc[reg + 1] & 0xC0) == 0xC0 || rtc[reg] == rtc[reg + 1];
+}
+
+static uint32 rtc_periodic_hz (void)
+{
+uint32 rate = rtc[RTC_CSRA] & 15;
+
+if (rate == 0)
+    return 0;
+if (rate < 3)
+    rate += 7;
+return 32768u >> (rate - 1);
+}
+
+static void rtc_update_irq (void)
+{
+rtc[RTC_CSRC] &= ~RTC_IRQF;
+int_req[RTC_IRQ_PIN] &= ~RTC_IRQ_SRC;
+if (rtc[RTC_CSRC] & rtc[RTC_CSRB] & (RTC_PF | RTC_AF | RTC_UF)) {
+    rtc[RTC_CSRC] |= RTC_IRQF;
+    if (cpu_model == ALPHA_PLATFORM_M300X)
+        int_req[RTC_IRQ_PIN] |= RTC_IRQ_SRC;
+    }
+}
+
+static t_stat m300x_rtc_svc (UNIT *uptr)
+{
+double now = sim_gtime ();
+double clock = alpha_cpu_get_profile ()->frequency_hz;
+uint32 hz = rtc_periodic_hz ();
+double next;
+
+if (cpu_model != ALPHA_PLATFORM_M300X || (rtc[RTC_CSRA] & 0x70) != 0x20) {
+    rtc_update_irq ();
+    return SCPE_OK;
+    }
+if (now >= rtc_second) {
+    rtc_second += clock;
+    if (!(rtc[RTC_CSRB] & RTC_SET)) {
+        rtc_advance_calendar (1);
+        rtc[RTC_CSRC] |= RTC_UF;
+        if (rtc_alarm_match (0) && rtc_alarm_match (2) && rtc_alarm_match (4))
+            rtc[RTC_CSRC] |= RTC_AF;
+        }
+    }
+next = rtc_second;
+if (hz) {
+    if (now >= rtc_periodic) {
+        rtc_periodic += clock / hz;
+        rtc[RTC_CSRC] |= RTC_PF;
+        }
+    if (rtc_periodic < next)
+        next = rtc_periodic;
+    }
+rtc_update_irq ();
+return sim_activate (uptr, (int32) (next - now) + 1);
+}
+
+static void rtc_start (t_bool restart)
+{
+double clock = alpha_cpu_get_profile ()->frequency_hz;
+uint32 hz = rtc_periodic_hz ();
+
+if (!rtc_initialized) {
+    time_t now = time (NULL);
+    const struct tm *tm = localtime (&now);
+    if (tm)
+        rtc_set_calendar (tm);
+    rtc_initialized = TRUE;
+    }
+if (restart)
+    sim_cancel (&m300x_unit[0]);
+if (!sim_is_active (&m300x_unit[0])) {
+    double now = sim_gtime ();
+    rtc_second = now + clock;
+    rtc_periodic = now + (hz ? clock / hz : 0);
+    m300x_rtc_svc (&m300x_unit[0]);
+    }
+}
+
+static uint8 rtc_read (uint32 reg)
+{
+uint8 value;
+
+rtc_start (FALSE);
+value = rtc[reg];
+if (reg == RTC_CSRA && (value & 0x70) == 0x20 && !(rtc[RTC_CSRB] & RTC_SET) &&
+    rtc_second - sim_gtime () <= alpha_cpu_get_profile ()->frequency_hz * 0.000244)
+    value |= RTC_UIP;
+if (reg == RTC_CSRC) {
+    rtc[RTC_CSRC] = 0;
+    rtc_update_irq ();
+    }
+return value;
+}
+
+static void rtc_write (uint32 reg, uint8 value)
+{
+rtc_start (FALSE);
+if (reg == RTC_CSRA) {
+    rtc[reg] = value & ~RTC_UIP;
+    rtc_start (TRUE);
+    }
+else if (reg < RTC_CSRC) {
+    rtc[reg] = value;
+    rtc_update_irq ();
+    }
+}
+
+#define SCC0        0x1A0100000ULL
+#define SCC1        0x1A0180000ULL
+/* The shared LK201 and VSXXX models exchange bytes on SCC channel A. */
+extern DEVICE lk_dev, vs_dev;
+extern void m300x_sfb_reset (UNIT *uptr, UNIT *display);
+extern t_stat m300x_display_service (UNIT *uptr);
+extern t_stat m300x_set_display (UNIT *, int32, CONST char *, void *);
+extern t_stat m300x_sfb_vblank (UNIT *uptr);
+extern t_bool m300x_sfb_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool write);
+#define SIR_SERIAL  (1u << 15)
+
+/* Each integrated SCC has a printer/communications channel B followed by A.
+   The controller drives byte lane 1 of each TURBOchannel longword. */
+typedef struct {
+    uint8 select, wr[16], rx;
+    t_bool rx_full;
+} M300X_SCC_CHANNEL;
+
+static M300X_SCC_CHANNEL scc[2][2];
+static uint32 scc_tx_ptr, scc_rx_ptr, scc_dma_status;
+
+static uint8 m300x_rom_byte (uint32 descriptor, uint32 offset);
+
+static uint8 scc_pending (uint32 chip)
+{
+uint32 channel;
+uint8 pending = 0;
+for (channel = 0; channel < 2; channel++) {
+    M300X_SCC_CHANNEL *ch = &scc[chip][channel];
+    if (ch->rx_full && (ch->wr[1] & 0x18) == 0x10)
+        pending |= channel ? 0x20 : 0x04;
+    }
+return pending;
+}
+
+static uint32 m300x_io_status (void)
+{
+uint32 chip, status = scc_dma_status | m300x_lance_sir ();
+for (chip = 0; chip < 2; chip++)
+    if ((scc[chip][1].wr[9] & 8) && scc_pending (chip))
+        status |= 1u << (6 + chip);
+return status;
+}
+
+void m300x_ioctl_irq (void)
+{
+int_req[TC_IRQ_PIN] &= ~TC_IRQ_IOCTL;
+if (cpu_model == ALPHA_PLATFORM_M300X && (m300x_io_status () & imr))
+    int_req[TC_IRQ_PIN] |= TC_IRQ_IOCTL;
+}
+
+void m300x_sfb_irq (t_bool active)
+{
+/* CXTurbo drives bit 2 of the Model 300 TC interrupt register. */
+if (active && cpu_model == ALPHA_PLATFORM_M300X) {
+    ir |= 4;
+    int_req[TC_IRQ_PIN] |= 0x20000000u;
+    }
+else {
+    ir &= ~4u;
+    int_req[TC_IRQ_PIN] &= ~0x20000000u;
+    }
+}
+
+static void scc_tx_schedule (void)
+{
+M300X_SCC_CHANNEL *channel = &scc[0][0];
+uint32 rate, divider, multiplier;
+
+if (cpu_model != ALPHA_PLATFORM_M300X || (scc_dma_status & (SIR_SCC_TX_ERROR | SIR_SCC_TX_END)) ||
+    (ssr & (SSR_SCC_RUN | SSR_SCC_TX_DMA)) != (SSR_SCC_RUN | SSR_SCC_TX_DMA) ||
+    !(channel->wr[5] & 8)) {
+    sim_cancel (&m300x_unit[1]);
+    return;
+    }
+rate = 9600;
+if ((channel->wr[11] & 0x18) == 0x10 && (channel->wr[14] & 1)) {
+    /* SCC BRG driven by the IOCTL's 7.3728 MHz peripheral clock. */
+    static const uint32 clock_multiplier[] = { 1, 16, 32, 64 };
+    divider = channel->wr[12] | ((uint32)channel->wr[13] << 8);
+    multiplier = clock_multiplier[channel->wr[4] >> 6];
+    rate = 7372800u / (2 * (divider + 2) * multiplier);
+    }
+/* The console usually sends 8N1 frames. Keep DMA interrupt timing tied to
+   the serial rate rather than completing during the SSR write. */
+sim_activate (&m300x_unit[1], (int32)(10.0 * alpha_cpu_get_profile ()->frequency_hz /
+    (rate ? rate : 1)));
+}
+
+static t_uint64 scc_dma_address (uint32 pointer)
+{
+/* IOCTL relocates the upper five physical address bits into pointer<4:0>. */
+return ((t_uint64)(pointer & 31) << 29) | ((pointer & ~31u) >> 3);
+}
+
+static uint32 scc_dma_pointer (t_uint64 pa)
+{
+return ((uint32)(pa << 3) & ~31u) | ((uint32)(pa >> 29) & 31u);
+}
+
+static t_stat m300x_scc_tx_svc (UNIT *uptr)
+{
+t_uint64 pa = scc_dma_address (scc_tx_ptr);
+
+if (cpu_model != ALPHA_PLATFORM_M300X) {
+    m300x_ioctl_irq ();
+    return SCPE_OK;
+    }
+if (!ADDR_IS_MEM (pa + 3))
+    scc_dma_status |= SIR_SCC_TX_ERROR;
+else {
+    sim_putchar ((int32) ReadPB (pa + 1));
+    pa += 4;
+    scc_tx_ptr = scc_dma_pointer (pa);
+    if (!(pa & 0xFFF))
+        scc_dma_status |= SIR_SCC_TX_END;
+    }
+m300x_ioctl_irq ();
+scc_tx_schedule ();
+return SCPE_OK;
+}
+
+static t_bool scc_rx_dma_enabled (void)
+{
+return cpu_model == ALPHA_PLATFORM_M300X &&
+    (ssr & (SSR_SCC_RUN | SSR_SCC_RX_DMA)) == (SSR_SCC_RUN | SSR_SCC_RX_DMA) &&
+    (scc[0][0].wr[3] & 1);
+}
+
+static void scc_rx_schedule (void)
+{
+if (scc_rx_dma_enabled () && !(scc_dma_status & SIR_SCC_RX_OVERRUN))
+    sim_activate (&m300x_unit[2], alpha_cpu_get_profile ()->frequency_hz / 1000);
+else
+    sim_cancel (&m300x_unit[2]);
+}
+
+static t_stat m300x_scc_rx_svc (UNIT *uptr)
+{
+M300X_SCC_CHANNEL *channel = &scc[0][0];
+t_uint64 pa;
+t_stat key;
+
+if (!scc_rx_dma_enabled ())
+    return SCPE_OK;
+key = channel->rx_full ? (t_stat)(SCPE_KFLAG | channel->rx) : sim_poll_kbd ();
+if (key >= SCPE_KFLAG) {
+    pa = scc_dma_address (scc_rx_ptr);
+    if (ADDR_IS_MEM (pa + 3)) {
+        WritePL (pa, (uint32)(key & 0xFF) << 8);
+        channel->rx_full = FALSE;
+        pa += 4;
+        scc_rx_ptr = scc_dma_pointer (pa);
+        if (!(pa & 0x7FF))
+            scc_dma_status |= SIR_SCC_RX_HALF;
+        }
+    if (!ADDR_IS_MEM (pa + 3) || !(pa & 0xFFF))
+        scc_dma_status |= SIR_SCC_RX_OVERRUN | SIR_SCC_RX_HALF;
+    m300x_ioctl_irq ();
+    }
+scc_rx_schedule ();
+return (key > SCPE_OK && key < SCPE_KFLAG) ? key : SCPE_OK;
+}
+
+static t_bool sparse_address (t_uint64 pa)
+{
+return (pa & 0x110000000ULL) == 0x110000000ULL;
+}
+
+static t_uint64 dense_address (t_uint64 pa)
+{
+if (sparse_address (pa))
+    return (pa & ~0x1FFFFFFFULL) | ((pa & 0xFFFFFFFULL) >> 1);
+return pa;
+}
+
+static uint32 m300x_read_feprom (uint32 offset)
+{
+/* DEC's Model 300 updater selects PELI_SYS with SSR<9> set and
+   PELI_IO with it clear. The EV4-P2 SYS image is an alternative to P3. */
+uint32 descriptor = (ssr & SSR_ROM_SYS) ? M300X_SYS_ROM : M300X_IO_ROM;
+uint32 byte;
+uint32 value = 0;
+
+/* The update contains no image for the other FEPROM device. */
+if (ssr & SSR_ROM_ALT)
+    descriptor = 0;
+if (ssr & SSR_ROM_BYTE) {
+    byte = (ssr >> SSR_ROM_BYTE_SHIFT) & 3;
+    return m300x_rom_byte (descriptor, offset + byte);
+    }
+for (byte = 0; byte < 4; byte++)
+    value |= (uint32)m300x_rom_byte (descriptor, offset + byte) << (byte * 8);
+return value;
+}
+
+static void scc_input (uint32 chip, uint32 channel)
+{
+M300X_SCC_CHANNEL *ch = &scc[chip][channel];
+if (channel && !ch->rx_full && (ch->wr[3] & 1) && !(ch->wr[14] & 0x10))
+    ch->rx_full = (chip ? lk_rd (&ch->rx) : vs_rd (&ch->rx)) == SCPE_OK;
+}
+
+void m300x_workstation_input (void)
+{
+    scc_input (0, 1);
+    scc_input (1, 1);
+    m300x_ioctl_irq ();
+}
+
+static t_bool scc_access (t_uint64 pa, uint32 *data, t_bool write)
+{
+uint32 chip, channel, reg;
+uint8 byte = *data >> 8;
+M300X_SCC_CHANNEL *ch;
+t_bool console;
+
+if ((pa & ~15ULL) != SCC0 && (pa & ~15ULL) != SCC1)
+    return FALSE;
+if (pa & 3)
+    return FALSE;
+if (!(ssr & SSR_SCC_RUN)) {
+    if (!write) *data = 0;
+    return TRUE;
+    }
+chip = (pa & ~15ULL) == SCC1;
+channel = (pa >> 3) & 1;
+ch = &scc[chip][channel];
+/* The Model 300 SRM serial console uses SCC0 channel B. */
+console = chip == 0 && channel == 0;
+reg = (pa & 4) ? 8 : ch->select;
+if (!(pa & 4))
+    ch->select = 0;
+if (write) {
+    if (reg == 0) {
+        /* WR0 point-high command selects registers 8..15. */
+        ch->select = byte & 7;
+        if ((byte & 0x38) == 8)
+            ch->select |= 8;
+        }
+    else if (reg == 8) {
+        if (ch->wr[5] & 8) {
+            if (ch->wr[14] & 0x10) {       /* WR14 local loopback */
+                if ((ch->wr[3] & 1) && !ch->rx_full) {
+                    ch->rx = byte;
+                    ch->rx_full = TRUE;
+                    }
+                }
+            else if (channel) {
+                if (chip) lk_wr (byte);
+                else vs_wr (byte);
+                }
+            else if (console)
+                sim_putchar (byte);
+            }
+        }
+    else if (reg == 9) {
+        if (byte & 0x40) memset (&scc[chip][0], 0, sizeof (*ch));
+        if (byte & 0x80) memset (&scc[chip][1], 0, sizeof (*ch));
+        scc[chip][1].wr[9] = byte & 0x3F;
+        }
+    else ch->wr[reg] = byte;
+    if (console && (reg == 4 || reg == 5 || reg == 9 ||
+        (reg >= 11 && reg <= 14)))
+        scc_tx_schedule ();
+    if (chip == 0 && ((console && reg == 3) || reg == 9))
+        scc_rx_schedule ();
+    }
+else {
+    byte = 0;
+    if (console && (reg == 0 || reg == 8) && !ch->rx_full && (ch->wr[3] & 1) &&
+        !scc_rx_dma_enabled ()) {
+        int32 key = sim_poll_kbd ();
+        if (key >= SCPE_KFLAG) {
+            ch->rx = key & 0xFF;
+            ch->rx_full = TRUE;
+            }
+        }
+    scc_input (chip, channel);
+    switch (reg) {
+        case 3: byte = channel ? scc_pending (chip) : 0; break;
+        case 0: byte = 4 | ch->rx_full; break; /* TX buffer empty, RX available */
+        case 1: byte = 1; break;               /* all sent */
+        case 8: byte = ch->rx_full ? ch->rx : 0; ch->rx_full = FALSE; break;
+        case 12: case 13: case 15: byte = ch->wr[reg]; break;
+        }
+    *data = (uint32)byte << 8;
+    }
+scc_input (chip, channel);
+m300x_ioctl_irq ();
+return TRUE;
+}
+
+/* Each IOCTL Dallas address selects one eight-bit register on D<7:0>
+   (manual 9.5.2.7). A sparse quadword still performs one chip access.
+   OSF's kn16aa clock driver uses byte read-modify-write instructions, so
+   the upper longword of its store contains the old register value. */
+static t_bool rtc_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool write)
+{
+t_uint64 dense = dense_address (pa);
+uint32 reg;
+if (dense < RTC_BASE || dense >= NVR_BASE + sizeof (nvr) * 4 || (dense & 3) ||
+    !(length == L_LONG || (length == L_QUAD && sparse_address (pa))))
+    return FALSE;
+reg = (uint32)((dense - RTC_BASE) / 4);
+if (write) {
+    if (reg < sizeof (rtc))
+        rtc_write (reg, (uint8)*value);
+    else
+        nvr[reg - sizeof (rtc)] = (uint8)*value;
+    }
+else {
+    *value = reg < sizeof (rtc) ? rtc_read (reg) : nvr[reg - sizeof (rtc)];
+    if (length == L_QUAD)
+        *value |= *value << 32; /* Sparse LDQ replicates its low longword (table 76). */
+    }
+return TRUE;
+}
 
 static void m300x_option_timeout (t_uint64 pa)
 {
-/* Latch the first failing option port until software acknowledges IR. */
-if (pa >= TC_SLOT0 && pa < TC_SLOT2 && !(ir & TC_TIMEOUT)) {
-    tcsr = pa < TC_SLOT1 ? 1 : 2;
+/* Neither the two empty option connectors nor the unused slot 2/3
+   apertures acknowledge a transaction. The latter select no active
+   TURBOchannel port in TCSR (manual table 6 and section 3.2.2). */
+if (pa >= TC_SLOT0 && pa < TC_SLOT4 && !(ir & TC_TIMEOUT)) {
+    tcsr = pa < TC_SLOT1 ? 1 : pa < TC_SLOT2 ? 2 : 0;
     ir |= TC_TIMEOUT;
+    int_req[TC_ERROR_PIN] |= TC_ERROR_SRC;
+    /* A failed bus read completes with the hard error already pending.
+       Probes may dismiss the expected machine check after the next MB. */
+    intr_summ = ev4_m300x_intr_summary ();
     }
+}
+
+/* Sparse STQ enables individual lanes in bits 35:32. A zero nibble
+   denotes a full longword (System Programmer's Manual, table 78). */
+static uint32 m300x_write_lanes (t_uint64 value, uint32 length)
+{
+uint32 enable = (uint32)(value >> 32) & 15, lanes = 0, i;
+if (length != L_QUAD || !enable)
+    return M32;
+for (i = 0; i < 4; i++)
+    if (enable & (1u << i))
+        lanes |= 0xffu << (8 * i);
+return lanes;
+}
+
+/* Am79C30A microprocessor interface on D<15:8> (manual 7.8.1).
+   CR selects an indirect register; the same address reads interrupt status.
+   The LIU starts deactivated, with no external S-interface attached. */
+#define ISDN_BASE 0x1A0240000ULL
+static struct {
+    uint8 command, index, init, mux[4], liu[3], map[46];
+} isdn;
+
+static uint8 *isdn_indirect (uint8 *mask)
+{
+    uint8 reg = isdn.command;
+    *mask = 0xff;
+    if (reg == 0x45 && isdn.index < 4)
+        reg = 0x41 + isdn.index++;
+    if (reg == 0xa5 && isdn.index < 3)
+        reg = 0xa2 + isdn.index++;
+    if (reg == 0x21)
+        return &isdn.init;
+    if (reg >= 0x41 && reg <= 0x44) {
+        if (reg == 0x44)
+            *mask = 0x3f;
+        return &isdn.mux[reg - 0x41];
+        }
+    if (reg >= 0x61 && reg <= 0x6b) {
+        /* X and R each contain eight coefficient pairs, followed by six
+           pairs for gain and tone and the two one-byte mode registers.
+           Command 6B accesses the same registers in one transaction. */
+        static const uint8 offset[] = {0, 16, 32, 34, 36, 38, 40, 42, 44, 45, 46};
+        unsigned int start = reg == 0x6b ? 0 : offset[reg - 0x61];
+        unsigned int end = reg == 0x6b ? sizeof isdn.map : offset[reg - 0x60];
+        unsigned int pos = start + isdn.index;
+        if (pos >= end)
+            return NULL;
+        if (end - start > 1)
+            isdn.index++;
+        if (pos == 45)
+            *mask = 0x7f;
+        return &isdn.map[pos];
+        }
+    if (reg >= 0xa2 && reg <= 0xa4) {
+        *mask = reg == 0xa2 ? 0x0f : 0x7f;
+        return &isdn.liu[reg - 0xa2];
+        }
+    return NULL;
+}
+
+static t_bool isdn_access (t_uint64 dense, uint32 length, t_uint64 *value, t_bool write)
+{
+    uint8 byte, mask, *reg;
+    if (dense != ISDN_BASE && dense != ISDN_BASE + 4)
+        return FALSE;
+    if (write && !(m300x_write_lanes (*value, length) & 0xff00))
+        return TRUE;
+    byte = write ? (uint8)(*value >> 8) : 0;
+    if (ssr & SSR_ISDN_RUN) {
+        if (dense == ISDN_BASE) {
+            if (write) {
+                isdn.command = byte;
+                isdn.index = 0;
+                }
+            }
+        else {
+            reg = isdn_indirect (&mask);
+            if (reg) {
+                if (write)
+                    *reg = byte & mask;
+                else
+                    byte = *reg;
+                }
+            }
+        }
+    if (!write) {
+        *value = (uint32)byte << 8;
+        if (length == L_QUAD)
+            *value |= *value << 32;
+        }
+    return TRUE;
+}
+
+/* CPU-visible IOCTL DMA and staging registers (manual 7.3). The
+   printer DMA pointers are present in the ASIC even on the Model 300,
+   which does not use this port. */
+static uint32 ioctl_aux[0x1A];
+static t_bool ioctl_buffer_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool write)
+{
+t_uint64 dense = dense_address (pa);
+uint32 *reg, mask = M32;
+uint32 index;
+
+if (!(length == L_LONG || (length == L_QUAD && sparse_address (pa))) ||
+    dense < IO_REG_BASE || dense >= IO_REG_BASE + 0x1A0 || (dense & 15))
+    return FALSE;
+index = (uint32)((dense - IO_REG_BASE) >> 4);
+switch (index) {
+    case 3: reg = &scc_tx_ptr; break;
+    case 4: reg = &scc_rx_ptr; break;
+    case 5: case 6:                     /* Printer DMA */
+    case 8: case 9: case 10: case 11:   /* ISDN DMA */
+    case 12: case 13: case 14: case 15: /* IOCTL data buffers */
+        reg = &ioctl_aux[index];
+        break;
+    case 0x14: case 0x15:               /* ISDN shift data */
+        reg = &ioctl_aux[index];
+        mask = 0xFFFFFF;
+        break;
+    case 0x18: case 0x19:               /* SCC slot decoding */
+        reg = &ioctl_aux[index];
+        mask = 0x3FF;
+        break;
+    default: return FALSE;
+    }
+if (write) {
+    mask &= m300x_write_lanes (*value, length);
+    *reg = (*reg & ~mask) | ((uint32)*value & mask);
+    }
+else {
+    *value = *reg;
+    if (length == L_QUAD)
+        *value |= *value << 32;
+    }
+return TRUE;
 }
 
 t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
 {
+t_uint64 dense = dense_address (pa);
+uint32 lance;
+
+if (m300x_sfb_access (pa, length, value, FALSE))
+    return TRUE;
+if ((length == L_LONG || (length == L_QUAD && sparse_address (pa))) &&
+    m300x_lance_read (dense, &lance)) {
+    *value = lance;
+    if (length == L_QUAD)
+        *value |= *value << 32;
+    return TRUE;
+    }
+
+if ((length == L_LONG || (length == L_QUAD && sparse_address (pa))) &&
+    isdn_access (dense, length, value, FALSE))
+    return TRUE;
+if (rtc_access (pa, length, value, FALSE))
+    return TRUE;
+if (length == L_QUAD && sparse_address (pa)) {
+    uint32 data = 0;
+    t_bool handled = TRUE;
+    switch (dense) {
+        case IO_SSR: data = ssr; break;
+        case IO_SIR: data = SIR_SERIAL | m300x_io_status (); break;
+        case IO_IMR: data = imr; break;
+        default: handled = scc_access (dense, &data, FALSE); break;
+        }
+    if (handled) {
+        *value = data | ((t_uint64)data << 32);
+        return TRUE;
+        }
+    }
+if (ioctl_buffer_access (pa, length, value, FALSE))
+    return TRUE;
 if (length == L_LONG) {
+    uint32 data = 0;
+    pa = dense;
+    if (pa >= IO_FEPROM && pa < IO_FEPROM + M300X_FLASH_SIZE && !(pa & 3)) {
+        *value = m300x_read_feprom ((uint32)(pa - IO_FEPROM));
+        return TRUE;
+        }
+    if (scc_access (pa, &data, FALSE) || m300x_tcds_access (pa, &data, FALSE)) {
+        *value = data;
+        return TRUE;
+        }
     switch (pa) {
-        case TC_IR:   *value = ir; return TRUE;
+        case IO_SSR:  *value = ssr; return TRUE;
+        case IO_SIR:  *value = SIR_SERIAL | m300x_io_status (); return TRUE;
+        case IO_IMR:  *value = imr; return TRUE;
+        case TC_IR:
+            *value = ir | (m300x_tcds_irq () ? 8 : 0) |
+                ((m300x_io_status () & imr) ? TC_IR_IOCTL : 0);
+            return TRUE;
+        case TC_MCR:
+            /* Install 64 MB pairs first. Empty and 16 MB pairs both read zero. */
+            *value = MEMSIZE >= (256u << 20) ? 15 : (1u << (MEMSIZE >> 26)) - 1;
+            return TRUE;
         case TC_TCSR: *value = tcsr; return TRUE;
         }
     }
@@ -36,10 +795,72 @@ return FALSE;
 
 t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length)
 {
+t_uint64 dense = dense_address (pa);
+
+/* On this board an external I/O write breaks the CPU's load-locked
+   reservation, even when the addressed TURBOchannel register is unused. */
+if (pa >= TC_SLOT0 && pa < 0x200000000ULL)
+    lock_flag = 0;
+
+if (m300x_sfb_access (pa, length, &value, TRUE))
+    return TRUE;
+if (length == L_LONG || (length == L_QUAD && sparse_address (pa))) {
+    uint32 lanes = m300x_write_lanes (value, length);
+    if (isdn_access (dense, length, &value, TRUE))
+        return TRUE;
+    if (m300x_lance_write (dense, (uint32)value, lanes))
+        return TRUE;
+    }
+
+if (rtc_access (pa, length, &value, TRUE))
+    return TRUE;
+if (length == L_QUAD && sparse_address (pa)) {
+    uint32 data = (uint32)value;
+    uint32 lanes = m300x_write_lanes (value, length);
+    if ((dense & ~15ULL) == SCC0 || (dense & ~15ULL) == SCC1)
+        return !(lanes & 0xff00) || scc_access (dense, &data, TRUE);
+    if (dense == IO_SSR || dense == IO_SIR || dense == IO_IMR) {
+        uint32 saved = dense == IO_SSR ? ssr : dense == IO_IMR ? imr : M32;
+        value = (data & lanes) | (saved & ~lanes);
+        length = L_LONG;
+        }
+    }
+if (ioctl_buffer_access (pa, length, &value, TRUE))
+    return TRUE;
 if (length == L_LONG) {
+    uint32 data = (uint32)value;
+    pa = dense;
+    if (scc_access (pa, &data, TRUE) || m300x_tcds_access (pa, &data, TRUE))
+        return TRUE;
     switch (pa) {
+        case IO_SSR:
+            if ((ssr & SSR_SCC_RUN) && !(data & SSR_SCC_RUN))
+                memset (scc, 0, sizeof (scc));
+            if ((ssr & SSR_ISDN_RUN) && !(data & SSR_ISDN_RUN))
+                memset (&isdn, 0, sizeof (isdn));
+            ssr = data & SSR_WRITABLE;
+            m300x_lance_control (ssr);
+            m300x_ioctl_irq ();
+            scc_tx_schedule ();
+            scc_rx_schedule ();
+            return TRUE;
+        case IO_SIR:
+            m300x_lance_ack (data);
+            scc_dma_status &= data;
+            m300x_ioctl_irq ();
+            scc_tx_schedule ();
+            scc_rx_schedule ();
+            return TRUE;
+        case IO_IMR:
+            imr = data;
+            m300x_ioctl_irq ();
+            return TRUE;
         case TC_IR:
             ir &= ~(value & TC_TIMEOUT);
+            if (!(ir & TC_TIMEOUT)) {
+                int_req[TC_ERROR_PIN] &= ~TC_ERROR_SRC;
+                intr_summ = ev4_m300x_intr_summary ();
+                }
             return TRUE;
         case TC_LED:
             led = (value >> 16) & 0xFF;
@@ -50,24 +871,257 @@ m300x_option_timeout (pa);
 return FALSE;
 }
 
+void m300x_lance_dma_error (void)
+{
+ssr &= ~(1u << 16);
+}
+
 static t_stat m300x_reset (DEVICE *dptr)
 {
-ir = tcsr = led = 0;
+sim_set_uname (&m300x_unit[3], "M300X-NVR");
+ir = tcsr = led = imr = ssr = 0;
+memset (&isdn, 0, sizeof (isdn));
+m300x_lance_reset ();
+int_req[TC_ERROR_PIN] &= ~TC_ERROR_SRC;
+memset (scc, 0, sizeof (scc));
+scc_tx_ptr = scc_rx_ptr = scc_dma_status = 0;
+lk_dev.reset (&lk_dev);
+vs_dev.reset (&vs_dev);
+m300x_sfb_reset (&m300x_unit[4], &m300x_unit[5]);
+memset (ioctl_aux, 0, sizeof (ioctl_aux));
+sim_cancel (&m300x_unit[0]);
+sim_cancel (&m300x_unit[1]);
+sim_cancel (&m300x_unit[2]);
+m300x_ioctl_irq ();
+rtc[RTC_CSRB] &= ~(RTC_PF | RTC_AF | RTC_UF | RTC_SQWE);
+rtc[RTC_CSRC] = 0;
+rtc_update_irq ();
 return SCPE_OK;
 }
 
-static UNIT m300x_unit;
+/* The console update carries alternate SYS images for P2 and P3. The
+   300X SROM hands off after copying the P3 SYS and I/O ROM bodies into RAM.
+   Keep both headers for firmware reads through the flash aperture. */
+#define M300X_SYS_LOAD   0x4000
+#define M300X_IO_LOAD    (M300X_SYS_LOAD + M300X_FLASH_SIZE)
+
+static struct {
+    uint32 descriptor;
+    const char *module, *object;
+    uint8 width;
+    uint8 *bytes;
+    uint32 size;
+} flash[] = {
+    { M300X_SYS_ROM, "PELI_SYS", "SYSTEM_ROM  ", 1, NULL, 0 },
+    { M300X_IO_ROM, "PELI_IO ", "IO_ROM      ", 4, NULL, 0 }
+};
+
+static UNIT m300x_unit[] = {
+    { UDATA (&m300x_rtc_svc, UNIT_ATTABLE | UNIT_RO, 0) },
+    { UDATA (&m300x_scc_tx_svc, 0, 0) },
+    { UDATA (&m300x_scc_rx_svc, 0, 0) },
+    { UDATA (NULL, UNIT_ATTABLE | UNIT_ROABLE, 0) },
+    { UDATA (&m300x_sfb_vblank, 0, 0) },
+    { UDATA (&m300x_display_service, 0, 0) }
+    };
+
+static uint8 m300x_rom_byte (uint32 descriptor, uint32 offset)
+{
+size_t i;
+for (i = 0; i < sizeof (flash) / sizeof (flash[0]); i++) {
+    if (flash[i].descriptor == descriptor && offset < flash[i].size)
+        return flash[i].bytes[offset];
+    }
+return 0xFF;
+}
+
+static uint32 m300x_le32 (const uint8 *p)
+{
+return p[0] | ((uint32)p[1] << 8) | ((uint32)p[2] << 16) | ((uint32)p[3] << 24);
+}
+
+/* 64 Dallas register bytes followed by a little-endian 64-bit host
+   timestamp. Advance the saved guest calendar for time spent powered off. */
+#define RTC_IMAGE_BYTES (sizeof (rtc) + sizeof (nvr) + 8)
+
+static t_stat m300x_rtc_attach (UNIT *uptr)
+{
+uint8 image[RTC_IMAGE_BYTES];
+t_offset size = sim_fsize_ex (uptr->fileref);
+time_t now = time (NULL);
+t_uint64 saved = 0;
+size_t i;
+
+if (size != 0 && size != sizeof (image))
+    return SCPE_FMT;
+if (size == 0) {
+    memset (rtc, 0, sizeof (rtc));
+    memset (nvr, 0, sizeof (nvr));
+    rtc[RTC_CSRA] = 0x26;
+    rtc[RTC_CSRB] = RTC_24H;
+    rtc[RTC_CSRD] = 0x80;
+    rtc_initialized = FALSE;
+    }
+else {
+    if (fread (image, 1, sizeof (image), uptr->fileref) != sizeof (image))
+        return SCPE_IOERR;
+    memcpy (rtc, image, sizeof (rtc));
+    memcpy (nvr, image + sizeof (rtc), sizeof (nvr));
+    for (i = 0; i < 8; ++i)
+        saved |= (t_uint64)image[sizeof (rtc) + sizeof (nvr) + i] << (8 * i);
+    rtc_initialized = TRUE;
+    if (saved && now > 0 && (t_uint64)now > saved &&
+        !(rtc[RTC_CSRB] & RTC_SET) && (rtc[RTC_CSRA] & 0x70) == 0x20)
+        rtc_advance_calendar ((t_uint64)now - saved);
+    }
+rtc_start (TRUE);
+rtc_update_irq ();
+return SCPE_OK;
+}
+
+static t_stat m300x_rtc_save (UNIT *uptr)
+{
+uint8 image[RTC_IMAGE_BYTES];
+time_t now = time (NULL);
+t_uint64 stamp = now > 0 ? (t_uint64)now : 0;
+size_t i;
+
+memcpy (image, rtc, sizeof (rtc));
+/* Power off deasserts the interrupt enables and clears the latch. */
+image[RTC_CSRB] &= ~(RTC_PF | RTC_AF | RTC_UF | RTC_SQWE);
+image[RTC_CSRC] = 0;
+memcpy (image + sizeof (rtc), nvr, sizeof (nvr));
+for (i = 0; i < 8; ++i)
+    image[sizeof (rtc) + sizeof (nvr) + i] = (uint8)(stamp >> (8 * i));
+if (sim_fseeko (uptr->fileref, 0, SEEK_SET) ||
+    fwrite (image, 1, sizeof (image), uptr->fileref) != sizeof (image) ||
+    fflush (uptr->fileref))
+    return sim_messagef (SCPE_IOERR, "M300X: cannot save RTC/NVRAM to %s\n", uptr->filename);
+return SCPE_OK;
+}
+
+static t_stat m300x_detach (UNIT *uptr)
+{
+size_t i;
+t_stat status;
+if (uptr == &m300x_unit[3]) {
+    if ((uptr->flags & (UNIT_ATT | UNIT_RO)) == UNIT_ATT) {
+        status = m300x_rtc_save (uptr);
+        if (status != SCPE_OK)
+            return status;
+        }
+    return detach_unit (uptr);
+    }
+status = detach_unit (uptr);
+if (status == SCPE_OK) {
+    for (i = 0; i < sizeof (flash) / sizeof (flash[0]); i++) {
+        free (flash[i].bytes);
+        flash[i].bytes = NULL;
+        flash[i].size = 0;
+        }
+    }
+return status;
+}
+
+static t_stat m300x_read_update (FILE *file)
+{
+uint8 header[64];
+t_offset pos, end = sim_fsize_ex (file);
+size_t i;
+
+/* Each object in the BTP update starts on a 512-byte block. The length at
+   offset 44 includes the metadata word at offset 60, but not the header. */
+for (pos = 0; pos <= end - (t_offset)sizeof (header); pos += 512) {
+    if (sim_fseeko (file, pos, SEEK_SET) || fread (header, 1, sizeof (header), file) != sizeof (header))
+        return SCPE_IOERR;
+    if (memcmp (header + 1, "\004\020\001\125\000\252\377", 7) ||
+        memcmp (header + 8, "V7.0    DEC     ", 16) || memcmp (header + 32, "ALPH", 4))
+        continue;
+    for (i = 0; i < sizeof (flash) / sizeof (flash[0]); i++) {
+        uint32 length;
+        if (header[0] != flash[i].width || m300x_le32 (header + 40) != flash[i].descriptor ||
+            memcmp (header + 24, flash[i].module, 8) || memcmp (header + 48, flash[i].object, 12))
+            continue;
+        length = m300x_le32 (header + 44);
+        if (flash[i].bytes || length <= 4 || (length & 3) || length > M300X_FLASH_SIZE - 60 ||
+            length > end - pos - 60)
+            return SCPE_FMT;
+        flash[i].bytes = (uint8 *)malloc (60 + length);
+        if (flash[i].bytes == NULL)
+            return SCPE_MEM;
+        memcpy (flash[i].bytes, header, sizeof (header));
+        if (fread (flash[i].bytes + sizeof (header), 1, length - 4, file) != length - 4)
+            return SCPE_IOERR;
+        flash[i].size = 60 + length;
+        break;
+        }
+    }
+return (flash[0].size && flash[1].size) ? SCPE_OK : SCPE_FMT;
+}
+
+static t_stat m300x_attach (UNIT *uptr, CONST char *path)
+{
+t_stat status = attach_unit (uptr, path);
+if (status != SCPE_OK)
+    return status;
+if (uptr == &m300x_unit[3]) {
+    status = m300x_rtc_attach (uptr);
+    if (status != SCPE_OK) {
+        detach_unit (uptr);
+        return sim_messagef (status, "M300X: cannot load RTC/NVRAM from %s\n", path);
+        }
+    return SCPE_OK;
+    }
+status = m300x_read_update (uptr->fileref);
+if (status != SCPE_OK) {
+    m300x_detach (uptr);
+    return sim_messagef (status, "M300X: cannot load DEC 3000 Model 300 V7.0 firmware update %s\n", path);
+    }
+return SCPE_OK;
+}
+
+t_stat m300x_boot_firmware (void)
+{
+extern t_uint64 PC, R[32];
+extern t_uint64 ev5_paltemp[PALTEMP_SIZE];
+extern uint32 pc_align;
+uint32 i, offset;
+
+if (!(m300x_unit[0].flags & UNIT_ATT))
+    return sim_messagef (SCPE_UNATT, "M300X: attach the m300_v7_0.btp firmware update before BOOT CPU\n");
+for (i = 0; i < 2; i++) {
+    uint32 base = i == 0 ? M300X_SYS_LOAD : M300X_IO_LOAD;
+    for (offset = 64; offset < flash[i].size; offset += 4)
+        WritePL (base + offset - 64, m300x_le32 (flash[i].bytes + offset));
+    }
+R[20] = MEMSIZE >> 20;
+/* Pelican's SROM leaves the CPU MHz in PALTEMP18<15:0> and the
+   platform subtype in <31:24>. Subtype 2 identifies the Model 300X. */
+ev5_paltemp[18] = (2u << 24) | (alpha_cpu_get_profile ()->frequency_hz / 1000000u);
+pc_align = 0;
+PC = M300X_SYS_LOAD;
+return SCPE_OK;
+}
 
 static REG m300x_reg[] = {
+    { BRDATA (NVR, nvr, 16, 8, sizeof (nvr)) },
+    { BRDATA (RTC, rtc, 16, 8, sizeof (rtc)), REG_RO },
+    { HRDATA (SSR, ssr, 32), REG_RO },
     { HRDATA (IR, ir, 32), REG_RO },
     { HRDATA (TCSR, tcsr, 5), REG_RO },
     { HRDATA (LED, led, 8), REG_RO },
     { NULL }
     };
 
+static MTAB m300x_mod[] = {
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "DISPLAY", m300x_set_display, NULL, NULL, "open CXTurbo window" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NODISPLAY", m300x_set_display, NULL, NULL, "close CXTurbo window" },
+    { 0 }
+    };
+
 DEVICE m300x_dev = {
-    .name = "M300X", .units = &m300x_unit, .numunits = 1,
+    .name = "M300X", .units = m300x_unit, .numunits = 6, .modifiers = m300x_mod,
     .registers = m300x_reg, .aradix = 16,
     .awidth = 34, .aincr = 1, .dradix = 16, .dwidth = 32,
-    .reset = m300x_reset
+    .reset = m300x_reset, .attach = m300x_attach, .detach = m300x_detach
     };

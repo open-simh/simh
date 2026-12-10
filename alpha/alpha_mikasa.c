@@ -2897,7 +2897,8 @@ static void mikasa_uart_poll (void)
 {
 t_stat c;
 
-if (mikasa_uart_rbr_valid)
+/* Only the active board's serial controller may consume console input. */
+if (cpu_model != ALPHA_PLATFORM_MIKASA || mikasa_uart_rbr_valid)
     return;
 c = sim_poll_kbd ();
 if (c >= SCPE_KFLAG) {

@@ -1,0 +1,180 @@
+"""Exercise a disk read through guest accesses to the M300X TCDS and 53C94."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+CIR = 0x180040000
+IMER = CIR + 4
+SDA = 0x180041000
+DIC = SDA + 4
+DUD0 = SDA + 8
+DUD1 = SDA + 12
+ESP = 0x180080000
+TC_IR = 0x1E0000000
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sim", type=Path, default=Path("BIN/alpha"))
+    args = parser.parse_args()
+    commands = [
+        "set on", "on error exit 1", "on step ignore",
+        "set cpu dec3000-m300x", "set cpu 32m", "attach -r tcds3 disk.img",
+        # Physical HW_ST R2,0(R1), followed by physical HW_LD R3,0(R1).
+        "dep -q 1000 6C6180007C418000",
+    ]
+
+    def write(address, value):
+        commands.extend((f"dep r1 {address:X}", f"dep r2 {value:X}", "dep pc 1000", "step 1"))
+
+    def read(address, expected):
+        commands.extend((
+            f"dep r1 {address:X}", "dep pc 1004", "step 1",
+            f"if CPU R3!={expected:X} echo Unexpected value at {address:X}",
+            f"if CPU R3!={expected:X} exit 1",
+        ))
+
+    def select(cdb):
+        for byte in (0x80, *cdb):
+            write(ESP + 8, byte)
+        write(ESP + 12, 0x42)
+        read(ESP + 20, 0x18)
+
+    def complete(status=0):
+        write(ESP + 12, 0x11)
+        read(ESP + 20, 8)
+        read(ESP + 8, status)
+        read(ESP + 8, 0)
+        write(ESP + 12, 0x12)
+        read(ESP + 20, 0x20)
+
+    def read_data(address, count):
+        write(SDA, address >> 2)
+        write(DIC, 0x80)
+        write(ESP, count)
+        write(ESP + 4, 0)
+        write(ESP + 12, 0x90)
+        read(ESP + 20, 0x10)
+
+    # The dual TCDS exposes both ASIC register sets on the single-bus 300X.
+    write(SDA + 0x100, 0x76543210)
+    read(SDA + 0x100, 0x76543210)
+    read(SDA, 0)
+    write(DIC + 0x100, 0x1234)
+    read(DIC + 0x100, 0x34)
+    for bank in (0x1800C0000, 0x1800C0100):
+        write(bank + 0x7C, 0x12345678)
+        read(bank + 0x7C, 0x12345678)
+    write(CIR, 0xFFFF0C00)
+    write(CIR, 0xFFFF0800)
+    read(0x1800C007C, 0)
+    read(0x1800C017C, 0x12345678)
+    write(CIR, 0xFFFF0400)
+    read(0x1800C017C, 0)
+    write(IMER, 0x00040004)
+    write(ESP + 32, 7)
+    write(ESP + 16, 3)
+    # IDENTIFY followed by a one-block READ(6) CDB in the ESP FIFO.
+    for byte in (0x80, 8, 0, 0, 0, 1, 0):
+        write(ESP + 8, byte)
+    write(ESP + 12, 0x42)
+    read(ESP + 16, 0x81)
+    read(TC_IR, 8)
+    read(ESP + 20, 0x18)
+    write(CIR, 0xFFFB0400)
+    read(TC_IR, 0)
+
+    # Issue Transfer Information before enabling DMA, as OS drivers may do.
+    # This unaligned DMA crosses an 8-KB boundary in the same ESP command.
+    write(SDA, 0x3FFC >> 2)
+    write(DIC, 0x81)
+    write(ESP, 0)
+    write(ESP + 4, 2)
+    write(ESP + 12, 0x90)
+    read(TC_IR, 0)
+    write(CIR, 0xFFFF0500)
+    read(ESP + 16, 0x93)
+    read(0x3FFC, 0)
+    read(0x4000, 0x06050403)
+    read(0x41F8, 0xFFFFFFFFFEFDFCFB)
+    read(DUD0, 0x0201000E)
+    read(DUD1, 0x010000FF)
+    read(SDA, 0x41FC >> 2)
+    read(ESP + 20, 0x10)
+
+    complete()
+    # Send IDENTIFY and TEST UNIT READY by DMA while selecting the target.
+    commands.append("dep -q 2400 80")
+    write(SDA, 0x2400 >> 2)
+    write(DIC, 0)
+    write(ESP, 7)
+    write(ESP + 4, 0)
+    write(ESP + 12, 0xC2)
+    read(ESP + 16, 0x93)
+    read(ESP + 20, 0x18)
+    complete()
+
+    # READ CAPACITY reports the last LBA of the one-sector image and block size.
+    select((0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    read_data(0x2600, 8)
+    read(0x2600, 0)
+    read(0x2604, 0x00020000)
+    complete()
+
+    # Both mode parameter headers advertise the read-only disk.
+    select((0x1A, 0, 0, 0, 12, 0))
+    read_data(0x2600, 12)
+    read(0x2600, 0x0880000B)
+    complete()
+    select((0x5A, 0, 0, 0, 0, 0, 0, 0, 16, 0))
+    read_data(0x2600, 16)
+    read(0x2600, 0xFFFFFFFF80000F00)
+    complete()
+
+    # Each protected write enters status without requesting a data-out phase.
+    # REQUEST SENSE reports DATA PROTECT / WRITE PROTECTED.
+    for cdb in ((0x0A, 0, 0, 0, 1, 0), (0x2A, 0, 0, 0, 0, 0, 0, 0, 1, 0)):
+        select(cdb)
+        read(ESP + 16, 0x13)
+        complete(status=2)
+        select((3, 0, 0, 0, 18, 0))
+        read_data(0x2600, 18)
+        read(0x2600, 0x000700F0)
+        read(0x260C, 0x27)
+        complete()
+
+    # OSF flushes then writes a NOP before probing each SCSI ID.
+    # An unread FIFO completion must not leak into selection timeout.
+    write(ESP + 12, 0x01)
+    read(ESP + 20, 0x08)
+    write(ESP + 12, 0x01)
+    write(ESP + 12, 0x00)
+    write(ESP + 16, 4)
+    write(ESP + 12, 0x41)
+    read(ESP + 20, 0x20)
+    # Firmware uses the TCDS prefetch interrupt and reads the ESP snapshot
+    # after acknowledging CIR. The prefetch already consumed ESP_INTR.
+    write(CIR, 0xFFFB0500)
+    write(IMER, 0x00100010)
+    write(DIC, 0)
+    write(ESP + 12, 0x41)
+    read(CIR, 0x001005F0)
+    read(TC_IR, 8)
+    read(ESP + 20, 0)
+    write(CIR, 0xFFEF0500)
+    read(TC_IR, 0)
+    read(DIC, 0x20009000)
+    commands.append("exit 0")
+
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work)
+        (path / "disk.img").write_bytes(bytes(range(256)) * 2)
+        (path / "test.ini").write_text("\n".join(commands) + "\n")
+        subprocess.run([args.sim.resolve(), "test.ini"], cwd=path, check=True)
+
+
+if __name__ == "__main__":
+    main()

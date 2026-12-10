@@ -86,6 +86,46 @@ if (ev4_state.shadow_active) {
     }
 }
 
+/* 21064 Hardware Reference Manual, 4.8.2. Bits 11:0 are a single
+   signed displacement; PHY and ALT together select locked physical I/O. */
+t_stat ev4_hw_memory (uint32 inst, t_bool store)
+{
+extern uint32 ev5_alt_mode;
+uint32 ra = I_GETRA (inst);
+uint32 disp = inst & 0xFFF;
+t_bool physical = (inst & 0x8000) != 0;
+t_bool alternate = (inst & 0x4000) != 0;
+t_bool quad = (inst & 0x1000) != 0;
+t_bool locked = physical && alternate;
+t_uint64 addr = R[I_GETRB (inst)] + (int32)(disp ^ 0x800) - 0x800;
+t_uint64 value;
+
+addr &= ~(t_uint64)(quad ? 7 : 3);
+if (!physical) {
+    uint32 mode = alternate ? ev5_alt_mode : dtlb_cm;
+    uint32 access = store ? ACC_W (mode) : ACC_R (mode);
+    if (!store && (inst & 0x2000))
+        access |= ACC_W (mode);
+    addr = trans_d (addr, access);
+    }
+if (store) {
+    if (!locked || lock_flag) {
+        if (quad) WritePQ (addr, R[ra]);
+        else WritePL (addr, R[ra]);
+        }
+    if (locked) {
+        if (ra != 31) R[ra] = lock_flag;
+        lock_flag = 0;
+        }
+    }
+else {
+    value = quad ? ReadPQ (addr) : ReadPL (addr);
+    if (ra != 31) R[ra] = quad ? value : SEXT_L_Q (value);
+    if (locked) lock_flag = 1;
+    }
+return SCPE_OK;
+}
+
 static t_stat ev4_unhandled_event (const char *kind, uint32 code)
 {
 sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
@@ -107,7 +147,9 @@ ev4_state.pal_base = ev5_palbase;
 ev5_excaddr = ev4_state.exc_addr;
 PCQ_ENTRY;
 PC = ev4_state.pal_base + off;
-if (!pal_mode)
+/* Native 21064 PALcode saves scratch GPRs explicitly in PAL_TEMP.
+   Context switches must see and restore the interrupted GPR file. */
+if (!pal_mode && cpu_model != ALPHA_PLATFORM_M300X)
     ev4_use_shadow ();
 pal_mode = 1;
 ev4_state.pal_mode = 1;
@@ -143,8 +185,11 @@ if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
     trace_count++;
     }
 PCQ_ENTRY;
-PC = ev4_state.exc_addr;
-if (pal_mode && !new_pal) {
+/* On the 21064, EXC_ADDR<0> selects PALmode. Both low bits are
+   discarded when loading the virtual program counter (HRM 4.8.3). */
+PC = (cpu_model == ALPHA_PLATFORM_M300X) ?
+    (ev4_state.exc_addr & ~(t_uint64)3) : ev4_state.exc_addr;
+if (pal_mode && !new_pal && cpu_model != ALPHA_PLATFORM_M300X) {
     if (cpu_model == ALPHA_MODEL_MIKASA_4_266)
         mikasa_sync_pal_rom_shadow ();
     ev4_use_main ();
@@ -219,12 +264,42 @@ if (cpu_model == ALPHA_MODEL_MIKASA_4_266) {
 return ev5_pal_proc_trap (summ);
 }
 
+/* 21064 HRM 4.7.1.2 and 5.3.4: keep the first VA and MM_CSR until
+   PAL reads VA. Data references run after the interpreter advances PC. */
+static t_stat ev4_data_exception (uint32 vector, uint32 flags)
+{
+extern uint32 ev5_va_lock, ev5_mm_stat;
+extern t_uint64 ev5_va;
+if (!ev5_va_lock) {
+    ev5_va = p1;
+    ev5_mm_stat = (I_GETOP (ir) << 9) | (I_GETRA (ir) << 4) | flags;
+    ev5_va_lock = 1;
+    }
+return ev4_palent (PC - 4, vector);
+}
+
 t_stat pal_proc_excp (uint32 abval)
 {
 if (cpu_model == ALPHA_PLATFORM_M300X) {
     switch (abval) {
-        case EXC_RSVI:  return ev4_palent (PC, EV4_PAL_OFF_OPCDEC);
-        case EXC_FPDIS: return ev4_palent (PC, EV4_PAL_OFF_FEN);
+        case EXC_TBM + EXC_E: return ev4_palent (PC, EV4_PAL_OFF_ITBM);
+        case EXC_TBM + EXC_R:
+        case EXC_TBM + EXC_W:
+            return ev4_data_exception (pal_mode ? EV4_PAL_OFF_DTBM_PAL : EV4_PAL_OFF_DTBM,
+                abval == EXC_TBM + EXC_W);
+        case EXC_ACV + EXC_E:
+        case EXC_BVA + EXC_E:
+            return ev4_palent (PC, EV4_PAL_OFF_IACV);
+        case EXC_ACV + EXC_R: case EXC_BVA + EXC_R:
+            return ev4_data_exception (EV4_PAL_OFF_DFAULT, 2);
+        case EXC_ACV + EXC_W: case EXC_BVA + EXC_W:
+            return ev4_data_exception (EV4_PAL_OFF_DFAULT, 3);
+        case EXC_FOX + EXC_R:
+            return ev4_data_exception (EV4_PAL_OFF_DFAULT, 4);
+        case EXC_FOX + EXC_W:
+            return ev4_data_exception (EV4_PAL_OFF_DFAULT, 9);
+        case EXC_RSVI:  return ev4_palent (PC - 4, EV4_PAL_OFF_OPCDEC);
+        case EXC_FPDIS: return ev4_palent (PC - 4, EV4_PAL_OFF_FEN);
         default:
             return sim_messagef (SCPE_NOFNC, "M300X: unimplemented EV4 exception %X at PC %llX\n",
                 abval, (unsigned long long) PC);
