@@ -619,7 +619,7 @@ if (write) {
 else {
     byte = 0;
     if (console && (reg == 0 || reg == 8) && !ch->rx_full && (ch->wr[3] & 1) &&
-        !scc_rx_dma_enabled ()) {
+        !scc_rx_dma_enabled () && !scc_rx_pio_enabled ()) {
         int32 key = sim_poll_kbd ();
         if (key >= SCPE_KFLAG) {
             ch->rx = key & 0xFF;
