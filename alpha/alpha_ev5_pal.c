@@ -53,6 +53,10 @@
 #include "alpha_ev4_state.h"
 #include <stdlib.h>
 
+/* getenv of the trace switches in the PAL and MMU code is asked millions of
+   times a second: the answers are kept until the next RUN or CONTINUE. */
+#define getenv(name)    alpha_getenv_cached (name)
+
 #define EV4_PALO_INTR   0x00E0
 
 t_uint64 ev5_palshad[PALSHAD_SIZE] = { 0 };             /* PAL shadow reg */

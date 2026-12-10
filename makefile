@@ -2910,15 +2910,27 @@ ifneq (,$(call find_test,${SIGMAD},sigma))
 	$@ $(call find_test,${SIGMAD},sigma) ${TEST_ARG}
 endif
 
-# uranus-2.0cache: make alpha also puts the example configuration file next
-# to the simulator, in BIN/.
-alpha : ${BIN}alpha${EXE} ${BIN}alpha-example.ini
+# make alpha also puts the example configuration files next to the simulator,
+# in BIN/.
+alpha : ${BIN}alpha${EXE} ${BIN}alpha-example.ini ${BIN}example.ini ${BIN}AS1000.ini ${BIN}DEC3000.ini
 
 ${BIN}alpha-example.ini : alpha-example.ini
 	${MKDIRBIN}
 	-cp alpha-example.ini ${BIN}alpha-example.ini
 
-${BIN}alpha${EXE} : ${ALPHA} ${SIM} ${SCSI} ${SIMHD}/sim_scsi.h ${ALPHAD}/alpha_m300x_tcds.h ${ALPHAD}/alpha_m300x_lance.h ${ALPHAD}/alpha_mikasa_pal_layout.h ${ALPHAD}/alpha_mikasa_eisa.h ${ALPHAD}/alpha_mikasa_eth.h ${ALPHAD}/alpha_mikasa_keyboard.h ${ALPHAD}/alpha_mikasa_mouse.h makefile
+${BIN}example.ini : example.ini
+	${MKDIRBIN}
+	-cp example.ini ${BIN}example.ini
+
+${BIN}AS1000.ini : AS1000.ini
+	${MKDIRBIN}
+	-cp AS1000.ini ${BIN}AS1000.ini
+
+${BIN}DEC3000.ini : DEC3000.ini
+	${MKDIRBIN}
+	-cp DEC3000.ini ${BIN}DEC3000.ini
+
+${BIN}alpha${EXE} : ${ALPHA} ${SIM} ${SCSI} ${SIMHD}/sim_scsi.h ${ALPHAD}/alpha_m300x_tcds.h ${ALPHAD}/alpha_m300x_lance.h ${ALPHAD}/alpha_mikasa_pal_layout.h ${ALPHAD}/alpha_jit_x64.h ${ALPHAD}/alpha_mikasa_eisa.h ${ALPHAD}/alpha_mikasa_eth.h ${ALPHAD}/alpha_mikasa_keyboard.h ${ALPHAD}/alpha_mikasa_mouse.h makefile
 	${MKDIRBIN}
 	${CC} ${ALPHA} ${SIM} ${SCSI} ${ALPHA_OPT} ${CC_OUTSPEC} ${LDFLAGS}
 ifneq (,$(call find_test,${ALPHAD},alpha))

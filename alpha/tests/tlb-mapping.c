@@ -10,6 +10,12 @@
 jmp_buf save_env;
 uint32 cpu_model;
 EV4_SHARED_STATE ev4_state;
+/* The standalone test reads diagnostic settings directly from the host. */
+char *alpha_getenv_cached (const char *name)
+{
+    return getenv (name);
+}
+
 /* The linked TLB module only uses SIMH logging on diagnostic paths. */
 void sim_printf (const char *fmt, ...)
 {

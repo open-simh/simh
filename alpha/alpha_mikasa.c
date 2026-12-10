@@ -39,6 +39,8 @@
 #include <stdio.h>
 #include <time.h>
 
+#define getenv(name) alpha_getenv_cached (name)
+
 static t_bool mikasa_trace_layout_stderr_enabled (void)
 {
 static int enabled = -1;
@@ -2541,6 +2543,57 @@ static t_uint64 mikasa_sysboot_handoff_rpb_va = 0;
 static t_uint64 mikasa_sysboot_handoff_arg_va = 0;
 static t_bool mikasa_boot_icache_valid[MIKASA_BOOT_ICACHE_LINES] = { FALSE };
 static t_uint64 mikasa_boot_icache_pa[MIKASA_BOOT_ICACHE_LINES] = { 0 };
+/* For the JIT of alpha_cpu.c (mikasa_store_quiet_state): how many valid
+   boot icache lines each physical page has, and a count that goes up
+   whenever a line becomes valid. */
+
+static uint16 *mikasa_boot_icache_page_cnt = NULL;
+static uint32 mikasa_boot_icache_page_n = 0;
+static t_bool mikasa_icache_tracking_failed = FALSE;
+static t_uint64 mikasa_boot_icache_gen = 0;
+
+static void mikasa_boot_icache_validate (uint32 index, t_uint64 line_pa)
+{
+t_uint64 page = line_pa >> 13;
+
+if (mikasa_icache_tracking_failed)
+    goto validate;
+if (!mikasa_icache_tracking_failed && mikasa_boot_icache_valid[index] &&
+    ((mikasa_boot_icache_pa[index] >> 13) < mikasa_boot_icache_page_n))
+    mikasa_boot_icache_page_cnt[mikasa_boot_icache_pa[index] >> 13]--;
+if (page >= mikasa_boot_icache_page_n) {
+    uint32 n = (uint32) ((page + 0x10000) & ~((t_uint64) 0xFFFF));
+    uint16 *p = (uint16 *) calloc (n, sizeof (uint16));
+
+    if (p == NULL) {
+        /* Preserve instruction fetches and take the ordinary store path. */
+        mikasa_icache_tracking_failed = TRUE;
+        mikasa_boot_icache_gen++;
+        goto validate;
+        }
+    if (mikasa_boot_icache_page_cnt != NULL) {
+        memcpy (p, mikasa_boot_icache_page_cnt,
+            mikasa_boot_icache_page_n * sizeof (uint16));
+        free (mikasa_boot_icache_page_cnt);
+        }
+    mikasa_boot_icache_page_cnt = p;
+    mikasa_boot_icache_page_n = n;
+    }
+mikasa_boot_icache_page_cnt[page]++;
+mikasa_boot_icache_gen++;
+validate:
+mikasa_boot_icache_valid[index] = TRUE;
+mikasa_boot_icache_pa[index] = line_pa;
+}
+
+static void mikasa_boot_icache_invalidate (uint32 index)
+{
+if (!mikasa_icache_tracking_failed && mikasa_boot_icache_valid[index] &&
+    ((mikasa_boot_icache_pa[index] >> 13) < mikasa_boot_icache_page_n))
+    mikasa_boot_icache_page_cnt[mikasa_boot_icache_pa[index] >> 13]--;
+mikasa_boot_icache_valid[index] = FALSE;
+}
+
 static uint32 mikasa_boot_icache_insn[MIKASA_BOOT_ICACHE_LINES]
     [MIKASA_BOOT_ICACHE_LINE_WORDS] = { { 0 } };
 static uint8 mikasa_uart_lcr = 0;
@@ -17932,6 +17985,10 @@ return;
 static void mikasa_clear_boot_icache (void)
 {
 memset (mikasa_boot_icache_valid, 0, sizeof (mikasa_boot_icache_valid));
+if (mikasa_boot_icache_page_cnt != NULL)
+    memset (mikasa_boot_icache_page_cnt, 0,
+        mikasa_boot_icache_page_n * sizeof (uint16));
+mikasa_boot_icache_gen++;
 return;
 }
 
@@ -17976,7 +18033,7 @@ for (cur = first; cur <= last;
 
     if (mikasa_boot_icache_valid[index] &&
         (mikasa_boot_icache_pa[index] == cur))
-        mikasa_boot_icache_valid[index] = FALSE;
+        mikasa_boot_icache_invalidate (index);
     if (cur > (M64 - MIKASA_BOOT_ICACHE_LINE_BYTES))
         break;
     }
@@ -24114,8 +24171,7 @@ for (i = 0; i < MIKASA_BOOT_ICACHE_LINE_WORDS; i++)
         &mikasa_boot_icache_insn[index][i]))
         mikasa_boot_icache_insn[index][i] = (uint32) ReadPL (line_pa +
             (i * sizeof (uint32)));
-mikasa_boot_icache_valid[index] = TRUE;
-mikasa_boot_icache_pa[index] = line_pa;
+mikasa_boot_icache_validate (index, line_pa);
 *insn = mikasa_boot_icache_insn[index][word];
 if (dbg_boot &&
     (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
@@ -37459,7 +37515,7 @@ if (mikasa_mmu_fast) {
 
                 if (mikasa_boot_icache_valid[index] &&
                     (mikasa_boot_icache_pa[index] == line))
-                    mikasa_boot_icache_valid[index] = FALSE;
+                    mikasa_boot_icache_invalidate (index);
                 }
             else mikasa_invalidate_boot_fetch_range (pa, bytes);
             }
@@ -37497,12 +37553,21 @@ mikasa_mem_write_full (pa, dat, lnt);
    wider one), so returning has the same effect.  Anything else goes to
    mikasa_mem_write_hooks. */
 
+#if defined (ALPHA_STATE_TRACE)
+t_uint64 st_store_hash = 0xCBF29CE484222325ULL;
+#endif
+
 void mikasa_mem_write (t_uint64 pa, t_uint64 dat, uint32 lnt)
 {
 t_uint64 write_end = pa + (1u << lnt);
 t_uint64 last = write_end - 1;
 t_uint64 page;
 
+#if defined (ALPHA_STATE_TRACE)
+t_uint64 mask = (lnt == L_QUAD) ? M64 : ((1ULL << (8u << lnt)) - 1);
+st_store_hash = (((st_store_hash ^ pa) * 0x100000001B3ULL) ^
+    (dat & mask)) * 0x100000001B3ULL;
+#endif
 if (cpu_model != ALPHA_PLATFORM_MIKASA)                 /* only the Mikasa has them */
     return;
 if (!mikasa_mmu_fast || (mikasa_memw_win_map == NULL) || (write_end < pa))
@@ -37554,6 +37619,70 @@ return;
 
 hooks:
 mikasa_mem_write_hooks (pa, dat, lnt);
+}
+
+/* For the JIT of alpha_cpu.c: when are stores to a page quiet for
+   mikasa_mem_write, that is, when does it do nothing for any aligned store
+   of up to 8 bytes in the page.  mikasa_store_quiet_state gives the mode
+   (0: no page is quiet, 1: pages are quiet but for the address windows and
+   the APB boot image [lo, hi), 2 (sysboot handoff) and 3 (sysboot running):
+   also those with valid boot icache lines, and in mode 3 those of the S0
+   image), spage being dtlb_spage, and the count of boot icache lines
+   made valid; mikasa_store_page_quiet then tests one page.  Both read the
+   same state as mikasa_mem_write, so the JIT keeps the answer only while
+   these values do not change. */
+
+uint32 mikasa_store_quiet_state (uint32 spage, t_uint64 *lo, t_uint64 *hi,
+    t_uint64 *gen)
+{
+if (!mikasa_mmu_fast || mikasa_icache_tracking_failed)
+    return 0;
+if (mikasa_memw_win_map == NULL)
+    mikasa_memw_win_map_build ();
+*lo = mikasa_boot_image_pa;
+*hi = mikasa_boot_image_pa + mikasa_boot_reserved_size;
+*gen = mikasa_boot_icache_gen;
+if (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_HANDOFF)
+    return 2;
+if (mikasa_boot_state != MIKASA_BOOT_STATE_SYSBOOT_RUNNING)
+    return 1;
+if ((spage & SPEN_32) ||                                /* mirror */
+    (mikasa_sysboot_recorded_image_block_count != 0) ||
+    (mikasa_sysboot_exec_init_section_count != 0) ||
+    (mikasa_sysboot_system_synchronization_uni_section_count != 0) ||
+    (mikasa_sysboot_system_primitives_min_section_count != 0) ||
+    (mikasa_sysboot_opdriver_section_count != 0) ||
+    (mikasa_sysboot_base_image_section_count != 0) ||
+    (mikasa_sysboot_public_vector_section_count != 0) ||
+    (mikasa_sysboot_generic_image_count != 0))
+    return 0;
+if (!mikasa_hwrpb_repair_active) {                      /* event dispatch */
+    t_uint64 va = mikasa_sysboot_event_dispatch_base_va_cached;
+
+    if ((VA_GETSEXT (va) == VA_M_SEXT) || (va == MIKASA_HWRPB_VA) ||
+        mikasa_sysboot_event_dispatch_low_va (va))
+        return 0;
+    }
+return 3;
+}
+
+t_bool mikasa_store_page_quiet (uint32 mode, t_uint64 pa, t_uint64 lo,
+    t_uint64 hi)
+{
+t_uint64 page = pa & ~((t_uint64) VA_M_OFF);
+
+if (mikasa_memw_win_page (page) ||
+    (((page + VA_M_OFF + 1) > lo) && (page < hi)))
+    return FALSE;
+if (mode >= 2) {
+    if (((page >> 13) < mikasa_boot_icache_page_n) &&
+        (mikasa_boot_icache_page_cnt[page >> 13] != 0))
+        return FALSE;
+    if ((mode == 3) && ((page + VA_M_OFF + 1) > MIKASA_SYSBOOT_S0_IMAGE_PA) &&
+        (page < (MIKASA_SYSBOOT_S0_IMAGE_PA + MIKASA_SYSBOOT_S0_IMAGE_SIZE)))
+        return FALSE;
+    }
+return TRUE;
 }
 
 static void mikasa_read_callback_string (t_uint64 va, t_uint64 len,

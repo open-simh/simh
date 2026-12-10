@@ -53,6 +53,10 @@
 #include "alpha_ev4_state.h"
 #include <stdlib.h>
 
+/* getenv of the trace switches in the PAL and MMU code is asked millions of
+   times a second: the answers are kept until the next RUN or CONTINUE. */
+#define getenv(name)    alpha_getenv_cached (name)
+
 extern t_uint64 trans_i (t_uint64 va);
 extern t_uint64 trans_i_kind (t_uint64 va, uint32 *kind);
 extern uint32 itlb_cm;
@@ -141,7 +145,11 @@ extern uint32 ir;
    TLB hit with access allowed returns the same address as trans_d, which
    has no side effects on that path.  Everything else goes to trans_d. */
 
-static inline t_uint64 trans_d_fast (t_uint64 va, uint32 acc)
+#if defined (ALPHA_STATE_TRACE)
+extern t_bool st_win;
+extern void st_acc (t_uint64 va, t_uint64 pa);
+#endif
+static inline t_uint64 trans_d_fast0 (t_uint64 va, uint32 acc)
 {
 uint32 vpn = VA_GETVPN (va);
 uint32 va_sext = VA_GETSEXT (va);
@@ -168,6 +176,17 @@ if (((va_sext == 0) || (va_sext == VA_M_SEXT)) &&
         return TLB_PHYS_ADDR (&d_mini_tlb, va);
     }
 return trans_d (va, acc);
+}
+
+static inline t_uint64 trans_d_fast (t_uint64 va, uint32 acc)
+{
+t_uint64 r = trans_d_fast0 (va, acc);
+
+#if defined (ALPHA_STATE_TRACE)
+if (st_win)
+    st_acc (va, r);
+#endif
+return r;
 }
 
 #define trans_d(va,acc) trans_d_fast (va, acc)
@@ -222,17 +241,22 @@ static t_bool trace_mmg_alloc;
 
 t_bool mikasa_mmu_quiet = FALSE;
 t_bool mikasa_mmu_fast = FALSE;                         /* MMU_QUIET, kept current */
+t_bool m300x_fast = FALSE;                              /* DEC 3000: fast loop allowed (no debug output) */
 static t_bool mikasa_mmu_env_quiet = FALSE;
 
 #define MMU_QUIET (mikasa_mmu_quiet && (sim_deb == NULL))
 
 void mikasa_mmu_update_quiet (void)
 {
-mikasa_mmu_quiet = mikasa_mmu_env_quiet &&
-    (((cpu_model == ALPHA_MODEL_MIKASA_4_266) && mikasa_reference_boot_active) ||
-    (cpu_model == ALPHA_PLATFORM_M300X));
+mikasa_mmu_quiet = (cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+    mikasa_reference_boot_active && mikasa_mmu_env_quiet;
 /* sim_deb changes only from SCP, and sim_instr calls this at every start */
 mikasa_mmu_fast = mikasa_mmu_quiet && (sim_deb == NULL);
+m300x_fast = (cpu_model == ALPHA_PLATFORM_M300X) && (sim_deb == NULL);
+#if defined (ALPHA_STATE_TRACE)
+if (getenv ("ALPHA_M300X_PLAIN") != NULL)                    /* development: no fast loop */
+    m300x_fast = FALSE;
+#endif
 }
 
 static t_bool mikasa_env_has_prefix (const char *prefix)
@@ -258,14 +282,6 @@ trace_cpu_npp_write = getenv ("MIKASA_TRACE_CPU_NPP_WRITE") != NULL;
 trace_spm_acv_write = getenv ("MIKASA_TRACE_SPM_ACV_WRITE") != NULL;
 trace_write_watches = trace_sync_lock_write || trace_spm_pdsc_write ||
     trace_spm_stable_phys_write || trace_cpu_npp_write || trace_spm_acv_write;
-mikasa_mmu_env_quiet = !mikasa_env_has_prefix ("MIKASA_");
-mikasa_mmu_update_quiet ();
-}
-
-/* The DEC 3000 does not use the Mikasa trace flags: only the quiet state. */
-
-void mikasa_mmu_refresh_env_quiet (void)
-{
 mikasa_mmu_env_quiet = !mikasa_env_has_prefix ("MIKASA_");
 mikasa_mmu_update_quiet ();
 }
@@ -1653,6 +1669,22 @@ else {
 if (ADDR_IS_MEM (pa))
     return alpha_ram_read_longword (M, pa);
 return (uint32) ReadPL (pa);
+}
+
+/* The translation side of ReadI for the fast loop of sim_instr, for a fetch
+   outside PAL mode when the instruction fetch uses unmodified RAM
+   (mikasa_boot_fetch_plain).  Returns TRUE if the page is then the fetch
+   cache page and in memory (the word is then in memory: nothing else of
+   ReadI is needed); otherwise FALSE, with the word ReadI would return. */
+
+t_bool ReadI_page (t_uint64 va, uint32 *insn)
+{
+t_uint64 pa = trans_i_cached (va);
+
+if (IFC_HIT (va) && (ifc.mem != NULL))
+    return TRUE;
+*insn = (uint32) ReadPL (pa);
+return FALSE;
 }
 
 /* Write virtual aligned

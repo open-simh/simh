@@ -507,6 +507,11 @@ return word;
 
 uint32 ReadI (t_uint64 va);
 extern t_bool mikasa_boot_fetch_plain;
+t_bool ReadI_page (t_uint64 va, uint32 *insn);
+t_bool itlb_xfer_page (t_uint64 va);
+char *alpha_getenv_cached (const char *name);
+void alpha_getenv_flush (void);
+
 void mikasa_trace_boot_fetch (t_uint64 va, t_uint64 pa);
 t_bool mikasa_sysboot_data_assists_active (void);
 t_bool mikasa_read_boot_fetch_override (t_uint64 pa, uint32 *insn);

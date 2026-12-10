@@ -79,6 +79,16 @@ extern uint32 intr_summ;
 static UNIT m300x_unit[10];
 static uint8 rtc[14] = { [RTC_CSRA] = 0x26, [RTC_CSRB] = RTC_24H, [RTC_CSRD] = 0x80 };
 static double rtc_second, rtc_periodic;
+
+/* The guest clock follows host time unless ALPHA_M300X_FIXED is set.
+   In real-time mode the RTC service is
+   scheduled with the calibrated SIMH timer (sim_rtcn_calb) and the cycle
+   counter step is set so that PCC advances at the CPU frequency in real
+   time. */
+#define M300X_CLOCK_TMR 0
+t_uint64 m300x_pcc_step = 0;
+static t_bool m300x_rt = FALSE;
+static time_t rt_last_sec;
 static t_bool rtc_initialized;
 
 static uint8 rtc_encode (int value)
@@ -184,6 +194,30 @@ if (cpu_model != ALPHA_PLATFORM_M300X || (rtc[RTC_CSRA] & 0x70) != 0x20) {
     rtc_update_irq ();
     return SCPE_OK;
     }
+if (m300x_rt) {
+    time_t t = time (NULL);
+    uint32 service_hz = hz? hz: 64;
+    int32 delay;
+
+    if (t != rt_last_sec) {
+        rt_last_sec = t;
+        if (!(rtc[RTC_CSRB] & RTC_SET)) {
+            rtc_advance_calendar (1);
+            rtc[RTC_CSRC] |= RTC_UF;
+            if (rtc_alarm_match (0) && rtc_alarm_match (2) && rtc_alarm_match (4))
+                rtc[RTC_CSRC] |= RTC_AF;
+            }
+        }
+    if (hz)
+        rtc[RTC_CSRC] |= RTC_PF;
+    rtc_update_irq ();
+    delay = sim_rtcn_calb (service_hz, M300X_CLOCK_TMR);
+    if (delay > 0)
+        m300x_pcc_step = ((t_uint64) alpha_cpu_get_profile ()->frequency_hz << 32) /
+            ((t_uint64) service_hz * (uint32) delay);
+    alpha_pcc_update_add ();
+    return sim_activate (uptr, delay);
+    }
 if (now >= rtc_second) {
     rtc_second += clock;
     if (!(rtc[RTC_CSRB] & RTC_SET)) {
@@ -218,9 +252,16 @@ if (!rtc_initialized) {
         rtc_set_calendar (tm);
     rtc_initialized = TRUE;
     }
-if (restart)
+if (restart && !m300x_rt)
     sim_cancel (&m300x_unit[0]);
-if (!sim_is_active (&m300x_unit[0])) {
+if (m300x_rt) {
+    if (!sim_is_active (&m300x_unit[0])) {
+        rt_last_sec = time (NULL);
+        sim_activate (&m300x_unit[0], sim_rtcn_init_unit (&m300x_unit[0],
+            (int32) (clock / (hz? hz: 64)), M300X_CLOCK_TMR));
+        }
+    }
+else if (!sim_is_active (&m300x_unit[0])) {
     double now = sim_gtime ();
     rtc_second = now + clock;
     rtc_periodic = now + (hz ? clock / hz : 0);
@@ -234,7 +275,7 @@ uint8 value;
 
 rtc_start (FALSE);
 value = rtc[reg];
-if (reg == RTC_CSRA && (value & 0x70) == 0x20 && !(rtc[RTC_CSRB] & RTC_SET) &&
+if (!m300x_rt && reg == RTC_CSRA && (value & 0x70) == 0x20 && !(rtc[RTC_CSRB] & RTC_SET) &&
     rtc_second - sim_gtime () <= alpha_cpu_get_profile ()->frequency_hz * 0.000244)
     value |= RTC_UIP;
 if (reg == RTC_CSRC) {
@@ -468,6 +509,7 @@ if (!scc_rx_dma_enabled ()) {
     if (!scc_rx_pio_enabled ())
         return SCPE_OK;
     key = channel->rx_full ? SCPE_OK : sim_poll_kbd ();
+    if (getenv ("ALPHA_SCCDBG") != NULL && (key >= SCPE_KFLAG)) fprintf (stderr, "SCCPIO t=%.0f key=%02X\n", sim_gtime (), (unsigned) (key & 0xFF));
     if (key >= SCPE_KFLAG) {
         channel->rx = key & 0xFF;
         channel->rx_full = TRUE;
@@ -565,6 +607,7 @@ reg = (pa & 4) ? 8 : ch->select;
 if (!(pa & 4))
     ch->select = 0;
 if (write) {
+    if (getenv ("ALPHA_SCCDBG") != NULL && chip == 0 && reg != 8) fprintf (stderr, "SCCW t=%.0f ch=%u reg=%u val=%02X rxf=%d\n", sim_gtime (), channel, reg, byte, ch->rx_full);
     if (reg == 0) {
         /* WR0 point-high command selects registers 8..15. */
         ch->select = byte & 7;
@@ -632,7 +675,7 @@ else {
         case 3: byte = channel ? scc_pending (chip) : 0; break;
         case 0: byte = 4 | ch->rx_full; break; /* TX buffer empty, RX available */
         case 1: byte = 1; break;               /* all sent */
-        case 8: byte = ch->rx_full ? ch->rx : 0; ch->rx_full = FALSE; break;
+        case 8: if (getenv ("ALPHA_SCCDBG") != NULL && console) fprintf (stderr, "SCCR8 t=%.0f full=%d rx=%02X\n", sim_gtime (), ch->rx_full, ch->rx); byte = ch->rx_full ? ch->rx : 0; ch->rx_full = FALSE; break;
         case 12: case 13: case 15: byte = ch->wr[reg]; break;
         }
     *data = (uint32)byte << 8;
@@ -1000,6 +1043,9 @@ memset (ioctl_aux, 0, sizeof (ioctl_aux));
 sim_cancel (&m300x_unit[0]);
 sim_cancel (&m300x_unit[1]);
 sim_cancel (&m300x_unit[2]);
+m300x_rt = (getenv ("ALPHA_M300X_FIXED") == NULL);   /* guest time follows host time, as on the Mikasa */
+m300x_pcc_step = 0;
+alpha_pcc_update_add ();
 m300x_ioctl_irq ();
 rtc[RTC_CSRB] &= ~(RTC_PF | RTC_AF | RTC_UF | RTC_SQWE);
 rtc[RTC_CSRC] = 0;

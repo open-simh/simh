@@ -53,6 +53,10 @@
 #include "alpha_ev4_state.h"
 #include <stdlib.h>
 
+/* getenv of the trace switches in the PAL and MMU code is asked millions of
+   times a second: the answers are kept until the next RUN or CONTINUE. */
+#define getenv(name)    alpha_getenv_cached (name)
+
 #define TLB_ESIZE       (sizeof (TLBENT)/sizeof (uint32))
 #define MM_RW(x)        (((x) & PTE_FOW)? EXC_W: EXC_R)
 
@@ -163,6 +167,25 @@ return dtlb_search (vpn);
    by ReadI can be reused only while it is current. */
 
 t_uint64 itlb_gen = 1;
+
+/* Generation of the ITLB entries: it changes whenever an entry or the order
+   of the entries changes (not when the mini TLB is replaced).  The search
+   cache holds the result of itlb_search hits while it and itlb_asn are as
+   they were; a hit in it repeats the side effects of the search hit. */
+
+t_uint64 itlb_cgen = 1;
+
+#define IVC_SIZE        64
+typedef struct {
+    t_uint64                    gen;                    /* itlb_cgen at fill */
+    uint32                      vpn;
+    uint32                      asn;                    /* itlb_asn at fill */
+    uint32                      pte;
+    uint32                      pfn;                    /* with the granularity delta */
+    uint32                      nlu;                    /* itlb_nlu after the hit */
+    } ITLB_VCACHE;
+
+static ITLB_VCACHE ivc[IVC_SIZE];
 
 /* Page of the sim_instr fetch fast path (see IFC_FAST_INVALIDATE in
    alpha_ev5_defs.h).  Defined here because every itlb_gen change must
@@ -342,12 +365,70 @@ if (flags & TLB_CD) {
 return;
 }
 
+/* The part of ReadI_page (alpha_mmu.c) that the translated code needs for
+   a transfer to another page, when the search cache has the page: the same
+   changes, made at once.  It returns TRUE when it did them and the page is
+   then the fetch cache page and in memory; FALSE when it did nothing (the
+   cache has not the page, the page is the mini TLB page, a superpage, in
+   no memory, or a fetch that is not allowed): ReadI_page does it then.  The
+   caller is outside PAL mode. */
+
+extern IFETCH_CACHE ifc;
+extern t_uint64 *M;
+extern UNIT cpu_unit;
+
+t_bool itlb_xfer_page (t_uint64 va)
+{
+uint32 vpn = VA_GETVPN (va);
+uint32 sext = VA_GETSEXT (va);
+ITLB_VCACHE *c = &ivc[vpn & (IVC_SIZE - 1)];
+t_uint64 pa;
+
+if (((sext != 0) && (sext != VA_M_SEXT)) ||
+    ((itlb_spage & SPEN_43) && (VPN_GETSP43 (vpn) == 2)) ||
+    ((itlb_spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)) ||
+    (c->gen != itlb_cgen) || (c->vpn != vpn) || (c->asn != itlb_asn) ||
+    (vpn == i_mini_tlb.tag) || (cm_eacc & ~c->pte))
+    return FALSE;
+pa = (((t_uint64) c->pfn << VA_N_OFF) | VA_GETOFF (va)) & EV5_PA_MASK;
+pa = pa & ~((t_uint64) VA_M_OFF);
+if (!ADDR_IS_MEM (pa + VA_M_OFF))
+    return FALSE;
+i_mini_tlb.tag = vpn;                                   /* the search hit */
+i_mini_tlb.pte = c->pte;
+i_mini_tlb.pfn = c->pfn;
+i_mini_tlb.gh_mask = 0;
+itlb_gen++;
+itlb_nlu = c->nlu;
+ifc.vpage = va >> VA_N_OFF;                             /* trans_i_cached */
+ifc.pbase = pa;
+ifc.mem = &M[pa >> 3];
+ifc.gen = itlb_gen;
+ifc.cm = itlb_cm;
+ifc.eacc = cm_eacc;
+ifc.spage = itlb_spage;
+ifc.tag = vpn;
+ifc.kind = TRANS_I_TLB;
+IFC_FAST_INVALIDATE ();
+return TRUE;
+}
+
 /* TLB lookup */
 
 static TLBENT *itlb_search (uint32 vpn)
 {
 int32 p, hi, lo;
+ITLB_VCACHE *c = &ivc[vpn & (IVC_SIZE - 1)];
 
+if ((c->gen == itlb_cgen) && (c->vpn == vpn) && (c->asn == itlb_asn)) {
+    i_mini_tlb.tag = vpn;                               /* the hit below */
+    i_mini_tlb.pte = c->pte;
+    i_mini_tlb.pfn = c->pfn;
+    i_mini_tlb.gh_mask = 0;
+    itlb_gen++, IFC_FAST_INVALIDATE ();
+    itlb_nlu = c->nlu;
+    return &i_mini_tlb;
+    }
 lo = 0;                                                 /* initial bounds */
 hi = ITLB_SIZE - 1;
 do {
@@ -363,6 +444,12 @@ do {
         itlb_gen++, IFC_FAST_INVALIDATE ();                                     /* mini TLB replaced */
         itlb_nlu = itlb[p].idx + 1;
         if (itlb_nlu >= ITLB_SIZE) itlb_nlu = 0;
+        c->gen = itlb_cgen;                             /* remember the hit */
+        c->vpn = vpn;
+        c->asn = itlb_asn;
+        c->pte = i_mini_tlb.pte;
+        c->pfn = i_mini_tlb.pfn;
+        c->nlu = itlb_nlu;
         return &i_mini_tlb;
         }
     if ((itlb_asn < itlb[p].asn) ||
@@ -381,6 +468,34 @@ return NULL;
 t_uint64 dtlb_gen = 1;
 DTLB_VCACHE dvc[DVC_SIZE];
 
+/* The side effects of a search hit on entry p: the search cache, the mini
+   TLB and the replacement pointer. */
+
+static inline void dtlb_hit (int32 p, uint32 vpn)
+{
+uint32 delta = (vpn - dtlb[p].tag) & dtlb[p].gh_mask;
+DTLB_VCACHE *c = &dvc[vpn & (DVC_SIZE - 1)];
+
+c->gen = dtlb_gen;                                      /* remember the hit */
+c->vpn = vpn;
+c->asn = dtlb_asn;
+c->pte = dtlb[p].pte;
+c->pfn = dtlb[p].pfn + delta;
+c->idx = dtlb[p].idx;
+d_mini_tlb.tag = vpn;
+d_mini_tlb.pte = dtlb[p].pte;
+d_mini_tlb.pfn = dtlb[p].pfn + delta;
+d_mini_tlb.gh_mask = 0;
+/* A Mikasa hit protects the selected victim. Rewinding the
+   replacement pointer on unrelated hits can evict the same slot
+   on every retry of a multi-page PAL operation. */
+if (cpu_model != ALPHA_MODEL_MIKASA_4_266 ||
+    (dtlb_nlu == dtlb[p].idx &&
+     !(ev4_state.abox_ipr_raw[14] & EV4_ABOX_DTB_RR))) {
+    dtlb_nlu = (dtlb[p].idx + 1) % DTLB_SIZE;
+    }
+}
+
 static TLBENT *dtlb_search (uint32 vpn)
 {
 int32 p, hi, lo;
@@ -392,26 +507,7 @@ do {
     if ((dtlb_asn == dtlb[p].asn) && 
         (((vpn ^ dtlb[p].tag) &
          ~((uint32) dtlb[p].gh_mask)) == 0)) {          /* match to TLB? */
-        uint32 delta = (vpn - dtlb[p].tag) & dtlb[p].gh_mask;
-        DTLB_VCACHE *c = &dvc[vpn & (DVC_SIZE - 1)];
-        c->gen = dtlb_gen;                              /* remember the hit */
-        c->vpn = vpn;
-        c->asn = dtlb_asn;
-        c->pte = dtlb[p].pte;
-        c->pfn = dtlb[p].pfn + delta;
-        c->idx = dtlb[p].idx;
-        d_mini_tlb.tag = vpn;
-        d_mini_tlb.pte = dtlb[p].pte;
-        d_mini_tlb.pfn = dtlb[p].pfn + delta;
-        d_mini_tlb.gh_mask = 0;
-        /* A Mikasa hit protects the selected victim. Rewinding the
-           replacement pointer on unrelated hits can evict the same slot
-           on every retry of a multi-page PAL operation. */
-        if (cpu_model != ALPHA_MODEL_MIKASA_4_266 ||
-            (dtlb_nlu == dtlb[p].idx &&
-             !(ev4_state.abox_ipr_raw[14] & EV4_ABOX_DTB_RR))) {
-            dtlb_nlu = (dtlb[p].idx + 1) % DTLB_SIZE;
-            }
+        dtlb_hit (p, vpn);
         return &d_mini_tlb;
         }
     if ((dtlb_asn < dtlb[p].asn) ||
@@ -423,12 +519,84 @@ while (lo <= hi);
 return NULL;
 }
 
+/* dtlb_search without side effects, for the JIT: the entry it would find
+   for vpn (with the current ASN) as the values dvc and the mini TLB would
+   hold after the hit.  FALSE if the search would miss. */
+t_bool dtlb_peek (uint32 vpn, uint32 *pte, uint32 *pfn, uint32 *idx)
+{
+int32 p, hi, lo;
+
+lo = 0;
+hi = DTLB_SIZE - 1;
+do {
+    p = (lo + hi) >> 1;
+    if ((dtlb_asn == dtlb[p].asn) &&
+        (((vpn ^ dtlb[p].tag) & ~((uint32) dtlb[p].gh_mask)) == 0)) {
+        uint32 delta = (vpn - dtlb[p].tag) & dtlb[p].gh_mask;
+
+        *pte = dtlb[p].pte;
+        *pfn = dtlb[p].pfn + delta;
+        *idx = dtlb[p].idx;
+        return TRUE;
+        }
+    if ((dtlb_asn < dtlb[p].asn) ||
+        ((dtlb_asn == dtlb[p].asn) && (vpn < dtlb[p].tag)))
+        hi = p - 1;
+    else lo = p + 1;
+    }
+while (lo <= hi);
+return FALSE;
+}
+
+/* For the JIT: the dtlb_search hit when vpn is not the mini TLB page and
+   the entry allows acc (no exception follows): the same search, the same
+   changes.  FALSE, with nothing changed, if the search misses or the
+   entry does not allow acc. */
+
+t_bool dtlb_jit_refill (uint32 vpn, uint32 acc)
+{
+int32 p, hi, lo;
+
+lo = 0;
+hi = DTLB_SIZE - 1;
+do {
+    p = (lo + hi) >> 1;
+    if ((dtlb_asn == dtlb[p].asn) &&
+        (((vpn ^ dtlb[p].tag) & ~((uint32) dtlb[p].gh_mask)) == 0)) {
+        if (acc & ~dtlb[p].pte)
+            return FALSE;
+        dtlb_hit (p, vpn);
+        return TRUE;
+        }
+    if ((dtlb_asn < dtlb[p].asn) ||
+        ((dtlb_asn == dtlb[p].asn) && (vpn < dtlb[p].tag)))
+        hi = p - 1;
+    else lo = p + 1;
+    }
+while (lo <= hi);
+return FALSE;
+}
+
+/* Set when something other than a refill changed an entry key (invalidate,
+   reset) or when the simulator was stopped (SCP deposit, restore): a refill
+   on the DEC 3000 then verifies the whole order once.  Cleared by that
+   verification and by tlb_sort. */
+static uint32 tlb_dirty_i = 1, tlb_dirty_d = 1;
+
+void tlb_order_dirty (void)
+{
+tlb_dirty_i = tlb_dirty_d = 1;
+}
+
 /* Move the refilled slot to its sorted position. Entries with identical
    keys keep their previous order, including the slot being moved. */
 static TLBENT *tlb_reinsert (TLBENT *entries, uint32 count, uint32 pos)
 {
 TLBENT entry = entries[pos];
 uint32 dest = pos;
+
+if (entries == itlb)
+    itlb_cgen++;
 
 while (dest && tlb_precedes (&entry, &entries[dest - 1]))
     --dest;
@@ -442,16 +610,32 @@ else {
     }
 entries[dest] = entry;
 
-/* Raw SCP deposits and platform invalidations can also change the order. */
-for (uint32 i = 1; i < count; ++i) {
-    if (tlb_precedes (&entries[i], &entries[i - 1])) {
+/* Raw SCP deposits and platform invalidations can also change the order.
+   The test is whether any entry precedes the one before it (key = ASN,
+   tag), made over the whole table without branches. */
+{
+    uint32 *dirty = (entries == itlb)? &tlb_dirty_i: &tlb_dirty_d;
+    t_uint64 prev = ((t_uint64) entries[0].asn << 32) | entries[0].tag;
+    uint32 i, bad = 0;
+
+    if ((cpu_model == ALPHA_PLATFORM_M300X) && !*dirty)
+        return &entries[dest];
+    *dirty = 0;
+
+    for (i = 1; i < count; ++i) {
+        t_uint64 key = ((t_uint64) entries[i].asn << 32) | entries[i].tag;
+
+        bad |= (key < prev);
+        prev = key;
+        }
+    if (bad) {
         tlb_sort (entries, count);
         for (i = 0; i < count; ++i)
             if (entries[i].idx == entry.idx)
                 return &entries[i];
         ABORT (-SCPE_IERR);
         }
-    }
+}
 return &entries[dest];
 }
 
@@ -567,6 +751,7 @@ void itlb_set_asn (uint32 asn)
 int32 i;
 
 itlb_asn = asn;
+itlb_cgen++;
 for (i = 0; i < ITLB_SIZE; i++) {
     if (itlb[i].pte & PTE_ASM) itlb[i].asn = asn;
     }
@@ -662,6 +847,8 @@ return a->asn < b->asn || (a->asn == b->asn && a->tag < b->tag);
 static void tlb_sort (TLBENT *entries, uint32 count)
 {
 uint32 i, j;
+if (entries == itlb)
+    itlb_cgen++;
 for (i = 1; i < count; ++i) {
     if (tlb_precedes (&entries[i], &entries[i - 1])) {
         TLBENT entry = entries[i];
@@ -682,6 +869,7 @@ t_stat itlb_reset (void)
 int32 i;
 
 itlb_nlu = 0;
+itlb_cgen++;
 for (i = 0; i < ITLB_SIZE; i++) {
     itlb[i].tag = INV_TAG;
     itlb[i].pte = 0;

@@ -87,7 +87,7 @@ typedef struct {
     uint32                      pte;                    /* swre/pte */
     } TLBENT;
 
-extern t_uint64 itlb_gen, dtlb_gen;
+extern t_uint64 itlb_gen, itlb_cgen, dtlb_gen;
 
 /* trans_i_kind result classes, used by the ReadI translation cache */
 
