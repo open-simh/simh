@@ -630,7 +630,7 @@ return enabled != 0;
 #define MIKASA_HWRPB_PCS_RESERVED_ARCH 0x250
 #define MIKASA_HWRPB_DEFERRED_MEMTEST_OFF 0x2000
 #define MIKASA_CFLUSH_LINES_PER_ITER 8
-#define MIKASA_CFLUSH_INDEX_MASK    ((((t_uint64) 1u) << (BC_V_SIZE + 1)) - 1)
+#define MIKASA_CFLUSH_INDEX_MASK    ((((t_uint64) 1u) << (MKP_BCACHE_SIZE_BIT + 1)) - 1)
 /* Native SRM FIXUP relocation vector and EVNODE fields. */
 #define MIKASA_SRM_RELOC_EV_FIRST   0x28
 #define MIKASA_SRM_RELOC_EV_END     0x30
@@ -39349,14 +39349,14 @@ if (!mikasa_pal_route_os_events ()) {
 if (lvl & IPL_HALT)
     return STOP_HALT;
 if (ev5_crd && ev4_state.hier_cre &&
-    (ev4_read_abox_ipr (14) & ABOX_M_CRD_EN)) {
+    (ev4_read_abox_ipr (14) & MKP_ABOXCTL_CRD_EN)) {
     return mikasa_pal_crd_logout ();
     }
-if (((mikasa_pal_live_hirr () & HIRR_M_PC0) && ev4_state.hier_pc0) ||
-    ((mikasa_pal_live_hirr () & HIRR_M_PC1) && ev4_state.hier_pc1)) {
+if (((mikasa_pal_live_hirr () & MKP_HIRR_PC0) && ev4_state.hier_pc0) ||
+    ((mikasa_pal_live_hirr () & MKP_HIRR_PC1) && ev4_state.hier_pc1)) {
     t_uint64 hirr = mikasa_pal_live_hirr ();
-    uint32 pc0_pending = ((hirr & HIRR_M_PC0) != 0) && ev4_state.hier_pc0;
-    uint32 pc1 = !pc0_pending && ((hirr & HIRR_M_PC1) != 0) &&
+    uint32 pc0_pending = ((hirr & MKP_HIRR_PC0) != 0) && ev4_state.hier_pc0;
+    uint32 pc1 = !pc0_pending && ((hirr & MKP_HIRR_PC1) != 0) &&
         ev4_state.hier_pc1;
 
     if (pc1) {
@@ -39374,7 +39374,7 @@ if ((lvl > IPL_HMAX) || ((lvl > IPL_SMAX) && (lvl < IPL_HMIN))) {
     return SCPE_IERR;
     }
 if (lvl >= IPL_HMIN) {
-    if ((mikasa_pal_live_hirr () & HIRR_M_HWR) == 0)
+    if ((mikasa_pal_live_hirr () & MKP_HIRR_HWR) == 0)
         return SCPE_OK;
     if (lvl == IPL_HMIN + MIKASA_RTC_HWRE_LEVEL) {
         /* The PAL acknowledgment must preserve the ISA index latch. */
@@ -41944,8 +41944,8 @@ return val & M32;
 #define MIKASA_ICCSR_W_PME \
     ((((t_uint64) 1u) << 44) | (((t_uint64) 1u) << 45))
 #define MIKASA_ICCSR_W_MUX_PC \
-    (((t_uint64) ICCSR_M_MUX0) | ((t_uint64) ICCSR_M_PC0) | \
-     ((t_uint64) ICCSR_M_PC1) | (((t_uint64) ICCSR_M_MUX1) << 32))
+    (((t_uint64) MKP_ICCSR_MUX0) | ((t_uint64) MKP_ICCSR_PC0) | \
+     ((t_uint64) MKP_ICCSR_PC1) | (((t_uint64) MKP_ICCSR_MUX1) << 32))
 
 #define MIKASA_CSERVE_RDIO     0x10
 #define MIKASA_CSERVE_WRIO     0x11
@@ -42005,8 +42005,8 @@ return val & M32;
      MIKASA_ICCSR_W_BHE | MIKASA_ICCSR_W_JSE | MIKASA_ICCSR_W_BPE | \
      MIKASA_ICCSR_W_PIPE)
 #define MIKASA_ABOX_K_INIT \
-    (ABOX_M_DC_ENA | ABOX_M_SPE_2 | ABOX_M_IC_SBUF_EN)
-#define MIKASA_BIU_K_CTL         BIU_M_OE
+    (MKP_ABOXCTL_DC_ENA | MKP_ABOXCTL_SPE_2 | MKP_ABOXCTL_IC_SBUF_EN)
+#define MIKASA_BIU_K_CTL         MKP_BIUCTL_OE
 #define MIKASA_PVPTPTR_RESET     (((t_uint64) 2u) << 32)
 
 static t_bool mikasa_pal_valid_phys (t_uint64 pa, uint32 size)
@@ -42074,31 +42074,31 @@ t_uint64 val;
 if (mikasa_pal_impure == 0)
     return;
 
-base = mikasa_pal_impure + CNS_Q_BASE;
-if (!mikasa_pal_valid_phys (base + CNS_Q_SIGNATURE, sizeof (t_uint64)))
+base = mikasa_pal_impure + MKP_SAVE_BASE;
+if (!mikasa_pal_valid_phys (base + MKP_SAVE_SIGNATURE, sizeof (t_uint64)))
     return;
 
-val = ReadPQ (base + CNS_Q_SIGNATURE);
+val = ReadPQ (base + MKP_SAVE_SIGNATURE);
 if (((val >> 16) & 0xFFFF) != MIKASA_CSERVE_JTOPAL_SIG)
     return;
 
 R[19] = val;
-if (mikasa_pal_valid_phys (base + CNS_Q_ABOX_CTL, sizeof (t_uint64)))
-    R[1] = ReadPQ (base + CNS_Q_ABOX_CTL);
-if (mikasa_pal_valid_phys (base + CNS_Q_BIU_CTL, sizeof (t_uint64)))
-    R[2] = ReadPQ (base + CNS_Q_BIU_CTL);
-if (mikasa_pal_valid_phys (base + CNS_Q_PROC_ID, sizeof (t_uint64)))
-    R[16] = ReadPQ (base + CNS_Q_PROC_ID);
-if (mikasa_pal_valid_phys (base + CNS_Q_MEM_SIZE, sizeof (t_uint64)))
-    R[17] = ReadPQ (base + CNS_Q_MEM_SIZE);
-if (mikasa_pal_valid_phys (base + CNS_Q_CYCLE_CNT, sizeof (t_uint64)))
-    R[18] = ReadPQ (base + CNS_Q_CYCLE_CNT);
-if (mikasa_pal_valid_phys (base + CNS_Q_PROC_MASK, sizeof (t_uint64)))
-    R[20] = ReadPQ (base + CNS_Q_PROC_MASK);
-if (mikasa_pal_valid_phys (base + CNS_Q_SYSCTX, sizeof (t_uint64)))
-    R[21] = ReadPQ (base + CNS_Q_SYSCTX);
-if (mikasa_pal_valid_phys (base + CNS_Q_SROM_REV, sizeof (t_uint64)))
-    R[22] = ReadPQ (base + CNS_Q_SROM_REV);
+if (mikasa_pal_valid_phys (base + MKP_SAVE_ABOX_CTL, sizeof (t_uint64)))
+    R[1] = ReadPQ (base + MKP_SAVE_ABOX_CTL);
+if (mikasa_pal_valid_phys (base + MKP_SAVE_BIU_CTL, sizeof (t_uint64)))
+    R[2] = ReadPQ (base + MKP_SAVE_BIU_CTL);
+if (mikasa_pal_valid_phys (base + MKP_SAVE_PROC_ID, sizeof (t_uint64)))
+    R[16] = ReadPQ (base + MKP_SAVE_PROC_ID);
+if (mikasa_pal_valid_phys (base + MKP_SAVE_MEM_SIZE, sizeof (t_uint64)))
+    R[17] = ReadPQ (base + MKP_SAVE_MEM_SIZE);
+if (mikasa_pal_valid_phys (base + MKP_SAVE_CYCLE_CNT, sizeof (t_uint64)))
+    R[18] = ReadPQ (base + MKP_SAVE_CYCLE_CNT);
+if (mikasa_pal_valid_phys (base + MKP_SAVE_PROC_MASK, sizeof (t_uint64)))
+    R[20] = ReadPQ (base + MKP_SAVE_PROC_MASK);
+if (mikasa_pal_valid_phys (base + MKP_SAVE_SYSCTX, sizeof (t_uint64)))
+    R[21] = ReadPQ (base + MKP_SAVE_SYSCTX);
+if (mikasa_pal_valid_phys (base + MKP_SAVE_SROM_REV, sizeof (t_uint64)))
+    R[22] = ReadPQ (base + MKP_SAVE_SROM_REV);
 R[19] = val;
 }
 
@@ -42118,8 +42118,8 @@ mikasa_pal_set_paltemp_raw (28, mikasa_pal_ptbr);               /* ptPtbr      *
 mikasa_pal_set_paltemp_raw (29, MIKASA_PVPTPTR_RESET);          /* ptVptPtr    */
 mikasa_pal_set_paltemp_raw (30, ev5_palbase);                   /* ptPrevPal   */
 mikasa_pal_set_paltemp_raw (31, (mikasa_pal_impure ?
-    (mikasa_pal_impure + CNS_Q_SCRATCH) : 0));                  /* ptPrcb      */
-mikasa_pal_set_ptintmask (INT_K_MASK);                          /* ptIntMask   */
+    (mikasa_pal_impure + MKP_SAVE_SCRATCH) : 0));                  /* ptPrcb      */
+mikasa_pal_set_ptintmask (MKP_INT_MASK);                          /* ptIntMask   */
 
 mikasa_pal_ipl = ev4_state.ipl & MIKASA_PSV_M_IPL;
 ev4_state.itlb_cm = (ev4_state.itlb_cm & MIKASA_PSV_M_CM);
@@ -42241,16 +42241,16 @@ for (i = 0; i < IPL_HLVL; i++) {
 
 hirr = ev4_hirr_bits (pins);
 if (ev5_crd || ev4_state.hirr_crr)
-    hirr |= HIRR_M_CRR;
+    hirr |= MKP_HIRR_CRR;
 if (ev4_state.hirr_pc0)
-    hirr |= HIRR_M_PC0;
+    hirr |= MKP_HIRR_PC0;
 if (ev4_state.hirr_pc1)
-    hirr |= HIRR_M_PC1;
+    hirr |= MKP_HIRR_PC1;
 if (ev4_state.hirr_slr)
-    hirr |= HIRR_M_SLR;
+    hirr |= MKP_HIRR_SLR;
 /* EV4 HRM table 5-7: HWR summarizes enabled hardware requests. */
 if (hirr & mikasa_pal_read_hier ())
-    hirr |= HIRR_M_HWR;
+    hirr |= MKP_HIRR_HWR;
 return hirr;
 }
 
@@ -42324,108 +42324,108 @@ t_uint64 base;
 uint32 i;
 
 if ((mikasa_pal_impure == 0) ||
-    !mikasa_pal_valid_phys (mikasa_pal_impure + CNS_Q_BASE,
-    CNS_K_SIZE))
+    !mikasa_pal_valid_phys (mikasa_pal_impure + MKP_SAVE_BASE,
+    MKP_SAVE_SIZE))
     return;
 
-base = mikasa_pal_impure + CNS_Q_BASE;
+base = mikasa_pal_impure + MKP_SAVE_BASE;
 for (i = 0; i < 32; i++)
-    WritePQ (base + CNS_Q_GPR + ((t_uint64) i << 3), R[i]);
+    WritePQ (base + MKP_SAVE_GPR + ((t_uint64) i << 3), R[i]);
 for (i = 0; i < PALTEMP_SIZE; i++)
-    WritePQ (base + CNS_Q_PT + ((t_uint64) i << 3),
+    WritePQ (base + MKP_SAVE_PT + ((t_uint64) i << 3),
         ev4_state.paltemp_raw[i]);
 
-WritePQ (base + CNS_Q_EXC_ADDR, ev4_state.exc_addr);
-WritePQ (base + CNS_Q_PS, mikasa_pal_read_ps ());
-WritePQ (base + CNS_Q_PAL_BASE, ev4_state.pal_base);
-WritePQ (base + CNS_Q_HIER, mikasa_pal_read_hier ());
-WritePQ (base + CNS_Q_SIRR, mikasa_pal_sisr);
-WritePQ (base + CNS_Q_ICCSR, ev4_read_icsr ());
-WritePQ (base + CNS_Q_ABOX_CTL, ev4_read_abox_ipr (14));
-WritePQ (base + CNS_Q_BIU_CTL, ev4_read_abox_ipr (18));
+WritePQ (base + MKP_SAVE_EXC_ADDR, ev4_state.exc_addr);
+WritePQ (base + MKP_SAVE_PS, mikasa_pal_read_ps ());
+WritePQ (base + MKP_SAVE_PAL_BASE, ev4_state.pal_base);
+WritePQ (base + MKP_SAVE_HIER, mikasa_pal_read_hier ());
+WritePQ (base + MKP_SAVE_SIRR, mikasa_pal_sisr);
+WritePQ (base + MKP_SAVE_ICCSR, ev4_read_icsr ());
+WritePQ (base + MKP_SAVE_ABOX_CTL, ev4_read_abox_ipr (14));
+WritePQ (base + MKP_SAVE_BIU_CTL, ev4_read_abox_ipr (18));
 }
 
 static void mikasa_pal_reset_impure (t_uint64 impure)
 {
-if ((impure == 0) || !mikasa_pal_valid_phys (impure, CNS_Q_BASE + CNS_K_SIZE))
+if ((impure == 0) || !mikasa_pal_valid_phys (impure, MKP_SAVE_BASE + MKP_SAVE_SIZE))
     return;
 
 mikasa_pal_impure = impure;
-mikasa_zero_phys (impure, CNS_Q_BASE + CNS_K_SIZE);
+mikasa_zero_phys (impure, MKP_SAVE_BASE + MKP_SAVE_SIZE);
 mikasa_pal_set_paltemp_raw (17, mikasa_pal_impure);       /* ptImpure */
-mikasa_pal_set_paltemp_raw (31, mikasa_pal_impure + CNS_Q_SCRATCH);
+mikasa_pal_set_paltemp_raw (31, mikasa_pal_impure + MKP_SAVE_SCRATCH);
 mikasa_pal_save_impure_state ();
 }
 
 static t_uint64 mikasa_pal_build_short_logout (t_uint64 code)
 {
-t_uint64 base = mikasa_pal_impure + LAS_Q_BASE;
+t_uint64 base = mikasa_pal_impure + MKP_LOGOUT_S_BASE;
 t_uint64 logout_code;
 t_uint64 bc_tag;
 
-if ((mikasa_pal_impure == 0) || !mikasa_pal_valid_phys (base, LAS_K_SIZE))
+if ((mikasa_pal_impure == 0) || !mikasa_pal_valid_phys (base, MKP_LOGOUT_S_SIZE))
     return 0;
-mikasa_zero_phys (base, LAS_K_SIZE);
-WritePL (base + LAS_L_FRAME, LAS_K_SIZE);
-WritePL (base + LAS_L_FLAG, 1u << 31);
-WritePL (base + LAS_L_CPU, LAS_Q_BIU_STAT);
-WritePL (base + LAS_L_SYS, (uint32) -1);
+mikasa_zero_phys (base, MKP_LOGOUT_S_SIZE);
+WritePL (base + MKP_LOGOUT_S_FRAME, MKP_LOGOUT_S_SIZE);
+WritePL (base + MKP_LOGOUT_S_FLAG, 1u << 31);
+WritePL (base + MKP_LOGOUT_S_CPU, MKP_LOGOUT_S_BIU_STAT);
+WritePL (base + MKP_LOGOUT_S_SYS, (uint32) -1);
 logout_code = (((t_uint64) MIKASA_MCHK_K_REV) << 32) |
     ((code != 0) ? code : (t_uint64) MIKASA_MCHK_K_ECC_C);
 if (code == MIKASA_MCHK_K_UNKNOWN)
     logout_code = (((t_uint64) MIKASA_MCHK_K_REV) << 32) |
         (t_uint64) MIKASA_MCHK_K_CACKSOFT;
-WritePQ (base + LAS_Q_MCHK_CODE, logout_code);
-WritePQ (base + LAS_Q_BIU_STAT, ev4_read_abox_ipr (10));
-WritePQ (base + LAS_Q_BIU_ADDR, ev4_read_abox_ipr (9));
-WritePQ (base + LAS_Q_DC_STAT, ev4_state.abox_ipr_raw[12]);
-WritePQ (base + LAS_Q_FILL_SYNDROME, ev4_read_abox_ipr (19));
-WritePQ (base + LAS_Q_FILL_ADDR, ev4_read_abox_ipr (13));
+WritePQ (base + MKP_LOGOUT_S_MCHK_CODE, logout_code);
+WritePQ (base + MKP_LOGOUT_S_BIU_STAT, ev4_read_abox_ipr (10));
+WritePQ (base + MKP_LOGOUT_S_BIU_ADDR, ev4_read_abox_ipr (9));
+WritePQ (base + MKP_LOGOUT_S_DC_STAT, ev4_state.abox_ipr_raw[12]);
+WritePQ (base + MKP_LOGOUT_S_FILL_SYNDROME, ev4_read_abox_ipr (19));
+WritePQ (base + MKP_LOGOUT_S_FILL_ADDR, ev4_read_abox_ipr (13));
 bc_tag = ev4_read_abox_ipr (20);
-WritePQ (base + LAS_Q_BC_TAG, bc_tag);
+WritePQ (base + MKP_LOGOUT_S_BC_TAG, bc_tag);
 return base;
 }
 
 static t_uint64 mikasa_pal_build_long_logout (t_uint64 code)
 {
-t_uint64 base = mikasa_pal_impure + LAF_Q_BASE;
+t_uint64 base = mikasa_pal_impure + MKP_LOGOUT_F_BASE;
 t_uint64 logout_code = code;
 uint32 i;
 
-if ((mikasa_pal_impure == 0) || !mikasa_pal_valid_phys (base, LAF_K_SIZE))
+if ((mikasa_pal_impure == 0) || !mikasa_pal_valid_phys (base, MKP_LOGOUT_F_SIZE))
     return 0;
-mikasa_zero_phys (base, LAF_K_SIZE);
-WritePL (base + LAF_L_FRAME, LAF_K_SIZE);
-WritePL (base + LAF_L_CPU, LAF_Q_EXC_ADDR);
-WritePL (base + LAF_L_SYS, LAF_Q_SYS_BASE);
+mikasa_zero_phys (base, MKP_LOGOUT_F_SIZE);
+WritePL (base + MKP_LOGOUT_F_FRAME, MKP_LOGOUT_F_SIZE);
+WritePL (base + MKP_LOGOUT_F_CPU, MKP_LOGOUT_F_EXC_ADDR);
+WritePL (base + MKP_LOGOUT_F_SYS, MKP_LOGOUT_F_SYS_BASE);
 if ((code & M32) == MIKASA_MCHK_K_ICPERR)
-    WritePL (base + LAF_L_FLAG, 1u << 31);
+    WritePL (base + MKP_LOGOUT_F_FLAG, 1u << 31);
 else
-    WritePL (base + LAF_L_FLAG, 0);
-WritePQ (base + LAF_Q_DC_STAT, code >> 32);
+    WritePL (base + MKP_LOGOUT_F_FLAG, 0);
+WritePQ (base + MKP_LOGOUT_F_DC_STAT, code >> 32);
 logout_code = (((t_uint64) MIKASA_MCHK_K_REV) << 32) | (code & M32);
 for (i = 0; i < PALTEMP_SIZE; i++)
-    WritePQ (base + LAF_Q_PT0 + ((t_uint64) i << 3),
+    WritePQ (base + MKP_LOGOUT_F_PT0 + ((t_uint64) i << 3),
         ev4_state.paltemp_raw[i]);
-WritePQ (base + LAF_Q_PT0, logout_code);
-WritePQ (base + LAF_Q_EXC_ADDR, ev4_state.exc_addr);
-WritePQ (base + LAF_Q_PAL_BASE, ev4_state.pal_base);
-WritePQ (base + LAF_Q_HIER, mikasa_pal_read_hier ());
-WritePQ (base + LAF_Q_HIRR, mikasa_pal_live_hirr ());
-WritePQ (base + LAF_Q_MM_CSR, ev4_read_abox_ipr (4));
+WritePQ (base + MKP_LOGOUT_F_PT0, logout_code);
+WritePQ (base + MKP_LOGOUT_F_EXC_ADDR, ev4_state.exc_addr);
+WritePQ (base + MKP_LOGOUT_F_PAL_BASE, ev4_state.pal_base);
+WritePQ (base + MKP_LOGOUT_F_HIER, mikasa_pal_read_hier ());
+WritePQ (base + MKP_LOGOUT_F_HIRR, mikasa_pal_live_hirr ());
+WritePQ (base + MKP_LOGOUT_F_MM_CSR, ev4_read_abox_ipr (4));
 if ((code >> 32) == 0)
-    WritePQ (base + LAF_Q_DC_STAT, ev4_state.abox_ipr_raw[12]);
-WritePQ (base + LAF_Q_DC_ADDR, ev4_read_abox_ipr (11));
-WritePQ (base + LAF_Q_ABOX_CTL, mikasa_pal_read_cns_quad (CNS_Q_ABOX_CTL,
+    WritePQ (base + MKP_LOGOUT_F_DC_STAT, ev4_state.abox_ipr_raw[12]);
+WritePQ (base + MKP_LOGOUT_F_DC_ADDR, ev4_read_abox_ipr (11));
+WritePQ (base + MKP_LOGOUT_F_ABOX_CTL, mikasa_pal_read_cns_quad (MKP_SAVE_ABOX_CTL,
     ev4_read_abox_ipr (14)));
-WritePQ (base + LAF_Q_BIU_STAT, ev4_read_abox_ipr (10));
-WritePQ (base + LAF_Q_BIU_ADDR, ev4_read_abox_ipr (9));
-WritePQ (base + LAF_Q_BIU_CTL, mikasa_pal_read_cns_quad (CNS_Q_BIU_CTL,
+WritePQ (base + MKP_LOGOUT_F_BIU_STAT, ev4_read_abox_ipr (10));
+WritePQ (base + MKP_LOGOUT_F_BIU_ADDR, ev4_read_abox_ipr (9));
+WritePQ (base + MKP_LOGOUT_F_BIU_CTL, mikasa_pal_read_cns_quad (MKP_SAVE_BIU_CTL,
     ev4_read_abox_ipr (18)));
-WritePQ (base + LAF_Q_FILL_SYNDROME, ev4_read_abox_ipr (19));
-WritePQ (base + LAF_Q_FILL_ADDR, ev4_read_abox_ipr (13));
-WritePQ (base + LAF_Q_VA, ev4_read_abox_ipr (5));
-WritePQ (base + LAF_Q_BC_TAG, ev4_read_abox_ipr (20));
+WritePQ (base + MKP_LOGOUT_F_FILL_SYNDROME, ev4_read_abox_ipr (19));
+WritePQ (base + MKP_LOGOUT_F_FILL_ADDR, ev4_read_abox_ipr (13));
+WritePQ (base + MKP_LOGOUT_F_VA, ev4_read_abox_ipr (5));
+WritePQ (base + MKP_LOGOUT_F_BC_TAG, ev4_read_abox_ipr (20));
 return base;
 }
 
@@ -42506,7 +42506,7 @@ uint32 in_progress;
 
 ev5_crd = 0;
 ev4_state.hirr_crr = 0;
-pce = (ev4_read_abox_ipr (10) & BIU_STAT_M_FILL_ECC) != 0;
+pce = (ev4_read_abox_ipr (10) & MKP_BIUSTAT_FILL_ECC) != 0;
 disable = pce ? MIKASA_MCES_DPC : MIKASA_MCES_DSC;
 in_progress = MCES_SCRD | MCES_PCRD;
 mikasa_pal_save_impure_state ();
@@ -42638,7 +42638,7 @@ static t_bool mikasa_pal_cns_quad_pa (uint32 offset, t_uint64 *pa)
 {
 if (mikasa_pal_impure == 0)
     return FALSE;
-*pa = mikasa_pal_impure + CNS_Q_BASE + offset;
+*pa = mikasa_pal_impure + MKP_SAVE_BASE + offset;
 return mikasa_pal_valid_phys (*pa, sizeof (t_uint64));
 }
 
@@ -42930,7 +42930,7 @@ uint32 j;
 t_uint64 victim_pa;
 
 victim_pa = ((R[16] << VA_N_OFF) & MIKASA_CFLUSH_INDEX_MASK) ^
-    (((t_uint64) 1u) << BC_V_SIZE);
+    (((t_uint64) 1u) << MKP_BCACHE_SIZE_BIT);
 if (!mikasa_pal_valid_phys (victim_pa, MIKASA_PAGE_SIZE)) {
     if (getenv ("MIKASA_TRACE_PAL_STOP") != NULL)
         sim_printf ("MIKASA PAL STOP_NSPAL cflush pc=%llX call=%llX "
@@ -42959,7 +42959,7 @@ for (i = 0; i < (MIKASA_PAGE_SIZE / (32 * MIKASA_CFLUSH_LINES_PER_ITER)); i++) {
     for (j = 0; j < MIKASA_CFLUSH_LINES_PER_ITER; j++) {
         (void) ReadPQ (base + (t_uint64) (j << 5));
         }
-    if (mikasa_pal_live_hirr () & HIRR_M_HWR) {
+    if (mikasa_pal_live_hirr () & MKP_HIRR_HWR) {
         mikasa_pal_set_pc ((PC - 4) & M64);
         break;
         }
@@ -42980,12 +42980,12 @@ static void mikasa_pal_sync_abox_crd (void)
 {
 t_uint64 abox_ctl = ev4_read_abox_ipr (14);
 
-abox_ctl = abox_ctl & ~((t_uint64) ABOX_M_CRD_EN);
+abox_ctl = abox_ctl & ~((t_uint64) MKP_ABOXCTL_CRD_EN);
 if ((mikasa_pal_mces & MIKASA_MCES_DPC) == 0)
-    abox_ctl |= (t_uint64) ABOX_M_CRD_EN;
+    abox_ctl |= (t_uint64) MKP_ABOXCTL_CRD_EN;
 ev4_write_abox_ipr (14, abox_ctl);
 
-mikasa_pal_write_cns_quad (CNS_Q_ABOX_CTL, abox_ctl);
+mikasa_pal_write_cns_quad (MKP_SAVE_ABOX_CTL, abox_ctl);
 }
 
 static t_stat mikasa_pal_swpctx (void)
@@ -44437,7 +44437,7 @@ switch ((uint32) R[18]) {
         break;
 
     case MIKASA_CSERVE_RD_ABOX:
-        R[0] = mikasa_pal_read_cns_quad (CNS_Q_ABOX_CTL,
+        R[0] = mikasa_pal_read_cns_quad (MKP_SAVE_ABOX_CTL,
             ev4_read_abox_ipr (14));
         break;
 
@@ -44446,13 +44446,13 @@ switch ((uint32) R[18]) {
         break;
 
     case MIKASA_CSERVE_RD_BIU:
-        R[0] = mikasa_pal_read_cns_quad (CNS_Q_BIU_CTL,
+        R[0] = mikasa_pal_read_cns_quad (MKP_SAVE_BIU_CTL,
             ev4_read_abox_ipr (18));
         break;
 
     case MIKASA_CSERVE_WR_ABOX:
         ev4_write_abox_ipr (14, R[16]);
-        mikasa_pal_write_cns_quad (CNS_Q_ABOX_CTL, R[16]);
+        mikasa_pal_write_cns_quad (MKP_SAVE_ABOX_CTL, R[16]);
         R[0] = 1;
         break;
 
@@ -44463,8 +44463,8 @@ switch ((uint32) R[18]) {
         break;
 
     case MIKASA_CSERVE_WR_BIU:
-        ev4_write_abox_ipr (18, R[16] | BIU_M_OE);
-        mikasa_pal_write_cns_quad (CNS_Q_BIU_CTL, R[16] | BIU_M_OE);
+        ev4_write_abox_ipr (18, R[16] | MKP_BIUCTL_OE);
+        mikasa_pal_write_cns_quad (MKP_SAVE_BIU_CTL, R[16] | MKP_BIUCTL_OE);
         R[0] = 1;
         break;
 
@@ -44581,7 +44581,7 @@ switch ((uint32) R[16]) {
 
     case MIKASA_CSERVE_WR_BIU:
         /* Minimal BIU write path: control register (includes OE bit). */
-        ev4_write_abox_ipr (18, R[18] | BIU_M_OE);     /* BIU_CTL */
+        ev4_write_abox_ipr (18, R[18] | MKP_BIUCTL_OE);     /* BIU_CTL */
         R[0] = 0;
         break;
 
