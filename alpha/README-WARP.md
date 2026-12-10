@@ -1,16 +1,18 @@
 # Simh-Alpha_Warp
 
-This unofficial Open SIMH variant speeds up the AlphaServer 1000 4/266 (Mikasa) and DEC 3000 Model 300X simulators.
-
-## Performance
-
-With GCC 13.3 and the decoded instruction cache enabled on an AMD Ryzen 7 5700G, the Warp author measured about 4.8 times the original Mikasa DCL loop throughput and a 2.3-fold speedup for the DEC 3000 OSF/1 workload.
+Warp adds a fast interpreter and an optional x86-64 JIT to the AlphaServer 1000 4/266 (Mikasa) and DEC 3000 Model 300X simulators.
 
 ## Running the simulator
 
-1. Build the simulator with `make alpha`.
-2. Supply the firmware, ROMs and guest disk images for your machine. The example uses paths under `BIN/`. Adjust those paths in [alpha-example.ini](../alpha-example.ini) or create a separate configuration file.
-3. Run `BIN/alpha alpha-example.ini`, substituting your configuration filename if needed.
+1. Build with `make alpha`.
+2. Supply the firmware, ROMs and guest disk images. Adjust the paths in the [AlphaServer example](../AS1000.ini) or the [DEC 3000 example](../DEC3000.ini). The [combined example](../example.ini) describes both machines, optional graphics and JIT settings.
+3. Start the selected machine with `BIN/alpha AS1000.ini` or `BIN/alpha DEC3000.ini`.
+
+The examples enable the JIT with `set cpu jit` after model selection. The simulator defaults to the interpreter. Warp was developed with GCC on x86-64 Linux. Select `set cpu nojit` when running on a host without native JIT support. Use `show cpu jit` to check the current setting. The DEC 3000 guest clock follows host time by default. To reproduce instruction-based timing, run `ALPHA_M300X_FIXED=1 BIN/alpha DEC3000.ini`.
+
+## Performance
+
+On an AMD Ryzen 7 5700G with GCC 13.3 and OpenVMS V7.3, the Warp author reported roughly 11 times the original Mikasa throughput in the VUPSX DCL loop (about 8,100–8,750 iterations/s versus 718). On the DEC 3000, the author measured 2,865 iterations/s in VUPSX.COM and 23 VUPS in VUPS.COM.
 
 ## Credits
 
