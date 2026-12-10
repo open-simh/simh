@@ -60,13 +60,6 @@
 # can be overridden if GNU make is invoked with WARNINGS=ALLOWED
 # on the command line.
 #
-# uranus-2.0cache: WARNINGS=ALLOWED is the default here, because the Mikasa
-# platform code (alpha/alpha_mikasa.c) still has printf format warnings
-# in its debug output.  Invoke GNU make with WARNINGS=ERROR to make
-# warnings fatal again.
-#
-WARNINGS ?= ALLOWED
-#
 # The default build will run per simulator tests if they are
 # available.  If building without running tests is desired,
 # then GNU make should be invoked with TESTS=0 on the command
