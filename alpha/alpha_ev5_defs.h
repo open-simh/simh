@@ -87,6 +87,8 @@ typedef struct {
     uint32                      pte;                    /* swre/pte */
     } TLBENT;
 
+extern t_uint64 itlb_gen, dtlb_gen;
+
 /* trans_i_kind result classes, used by the ReadI translation cache */
 
 #define TRANS_I_NOCACHE         0
@@ -99,7 +101,7 @@ typedef struct {
     t_uint64                    vpage;                  /* va >> VA_N_OFF */
     t_uint64                    pbase;                  /* page base pa */
     t_uint64                    *mem;                   /* &M[pbase >> 3] or NULL */
-    uint32                      gen;                    /* itlb_gen at fill */
+    t_uint64                    gen;                    /* itlb_gen at fill */
     uint32                      cm;                     /* itlb_cm at fill */
     uint32                      eacc;                   /* cm_eacc at fill */
     uint32                      spage;                  /* itlb_spage at fill */
@@ -133,7 +135,7 @@ extern t_uint64 *ifc_fast_mem;
 #define DVC_SIZE                64                      /* power of 2 */
 
 typedef struct {
-    uint32                      gen;                    /* dtlb_gen; 0 = empty */
+    t_uint64                    gen;                    /* dtlb_gen; 0 = empty */
     uint32                      vpn;                    /* searched vpn */
     uint32                      asn;                    /* dtlb_asn */
     uint32                      pte;                    /* d_mini_tlb.pte */

@@ -55,7 +55,6 @@
 
 extern t_uint64 trans_i (t_uint64 va);
 extern t_uint64 trans_i_kind (t_uint64 va, uint32 *kind);
-extern uint32 itlb_gen;
 extern uint32 itlb_cm;
 extern uint32 itlb_spage;
 extern uint32 cm_eacc;
@@ -131,7 +130,7 @@ extern uint32 pal_mode, dmapen;
 extern uint32 cm_eacc, cm_racc, cm_wacc;
 extern uint32 dtlb_spage, dtlb_cm;
 extern TLBENT d_mini_tlb;
-extern uint32 dtlb_gen, dtlb_asn, dtlb_nlu;
+extern uint32 dtlb_asn, dtlb_nlu;
 extern DTLB_VCACHE dvc[DVC_SIZE];
 extern uint32 ir;
 

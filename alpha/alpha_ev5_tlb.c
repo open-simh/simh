@@ -83,7 +83,7 @@ extern t_bool mikasa_sysboot_translate_vms_sp32_va (t_uint64 va,
     t_uint64 *pa);
 
 uint32 mm_exc (uint32 macc);
-void tlb_inval (TLBENT *tlbp);
+static void tlb_inval (TLBENT *tlbp);
 t_stat itlb_reset (void);
 t_stat dtlb_reset (void);
 static t_bool tlb_precedes (const TLBENT *a, const TLBENT *b);
@@ -162,7 +162,7 @@ return dtlb_search (vpn);
    whenever itlb_cm, cm_eacc or itlb_spage change, so a translation cached
    by ReadI can be reused only while it is current. */
 
-uint32 itlb_gen = 1;
+t_uint64 itlb_gen = 1;
 
 /* Page of the sim_instr fetch fast path (see IFC_FAST_INVALIDATE in
    alpha_ev5_defs.h).  Defined here because every itlb_gen change must
@@ -378,7 +378,7 @@ return NULL;
    trans_d_fast (alpha_mmu.c) consults before calling trans_d.  A hit there
    repeats the side effects of the dtlb_search hit below. */
 
-uint32 dtlb_gen = 1;
+t_uint64 dtlb_gen = 1;
 DTLB_VCACHE dvc[DVC_SIZE];
 
 static TLBENT *dtlb_search (uint32 vpn)
@@ -635,14 +635,15 @@ return dtlb_cm;
 
 /* Invalidate TLB entry */
 
-void tlb_inval (TLBENT *tlbp)
+static void tlb_inval (TLBENT *tlbp)
 {
-if ((tlbp == &i_mini_tlb) ||
-    ((tlbp >= itlb) && (tlbp < (itlb + ITLB_SIZE))))
-    itlb_gen++, IFC_FAST_INVALIDATE ();                                         /* drop ReadI cache */
-else if ((tlbp == &d_mini_tlb) ||
-    ((tlbp >= dtlb) && (tlbp < (dtlb + DTLB_SIZE))))
-    dtlb_gen++;                                         /* drop search cache */
+/* Every table invalidation also clears its mini TLB before returning. */
+if (tlbp == &i_mini_tlb) {
+    itlb_gen++;
+    IFC_FAST_INVALIDATE ();
+    }
+else if (tlbp == &d_mini_tlb)
+    dtlb_gen++;
 tlbp->tag = INV_TAG;
 tlbp->pte = 0;
 tlbp->pfn = 0;

@@ -34,7 +34,6 @@ extern t_uint64 ev5_palshad[PALSHAD_SIZE], ev5_palsave[PALSHAD_SIZE];
 extern t_uint64 pcq[PCQ_SIZE];
 extern int32 pcq_p;
 extern uint32 pc_align, pal_mode, itlb_cm, dtlb_cm;
-extern uint32 itlb_gen;
 extern uint32 ir;
 extern uint32 fpen, pcc_h, lock_flag;
 extern uint32 ev5_ipl;

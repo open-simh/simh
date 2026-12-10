@@ -284,8 +284,6 @@ t_stat cpu_show_virt (FILE *of, UNIT *uptr, int32 val, CONST void *desc);
 t_stat cpu_fprint_one_inst (FILE *st, uint32 ir, t_uint64 pc, t_uint64 ra, t_uint64 rb);
 t_stat mikasa_boot_rom (int32 unitno);
 extern uint32 itlb_cm;
-extern uint32 itlb_gen;
-extern uint32 dtlb_gen;
 extern uint32 itlb_spage;
 extern uint32 cm_eacc;
 extern TLBENT i_mini_tlb;
@@ -1225,6 +1223,10 @@ static int alpha_fast_loop3 (void)
 {
 uint32 ra, rb, rc, fnc;
 t_uint64 rbv, res;
+/* Unlisted opcodes use the slow path. More specific initializers replace
+   the fallback entry without a per-instruction NULL handler check. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Woverride-init"
     static const void *const fast_op[64] = {
         [0 ... 63] = &&fast3_exit_slow,
         [OP_LDA] = &&fast3_lda,      [OP_LDAH] = &&fast3_ldah,
@@ -1239,6 +1241,7 @@ t_uint64 rbv, res;
         [OP_BLBS] = &&fast3_blbs,    [OP_BNE] = &&fast3_bne,
         [OP_BGE] = &&fast3_bge,      [OP_BGT] = &&fast3_bgt
         };
+#pragma GCC diagnostic pop
     t_uint64 fpc = PC;
     int32 fint = sim_interval;
     t_uint64 fpcc = alpha_pcc_fx.q;
@@ -1589,6 +1592,10 @@ while (reason == 0) {
     X(g,v,6A) X(g,v,72) X(g,v,77) X(g,v,7A)
 #define FAST_TAB(g,v,f) [0x##f] = &&fast_##g##_##v##_##f,
 
+/* Unlisted opcodes use the slow path. More specific initializers replace
+   the fallback entry without a per-instruction NULL handler check. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Woverride-init"
         static const void *const fast_ialu_tab[2][128] = {
             { [0 ... 127] = &&fast_exit_slow, FAST_IALU_FNCS (FAST_TAB, ialu, r) },
             { [0 ... 127] = &&fast_exit_slow, FAST_IALU_FNCS (FAST_TAB, ialu, l) }
@@ -1601,6 +1608,7 @@ while (reason == 0) {
             { [0 ... 127] = &&fast_exit_slow, FAST_ISHFT_FNCS (FAST_TAB, ishft, r) },
             { [0 ... 127] = &&fast_exit_slow, FAST_ISHFT_FNCS (FAST_TAB, ishft, l) }
             };
+#pragma GCC diagnostic pop
         t_uint64 fpc = PC;
         int32 fint = sim_interval;
         t_uint64 fpcc = alpha_pcc_fx.q;

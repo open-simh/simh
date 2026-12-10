@@ -1397,7 +1397,6 @@ extern uint32 itlb_spage;
 extern uint32 dtlb_spage;
 extern TLBENT d_mini_tlb;
 extern TLBENT dtlb[DTLB_SIZE];
-extern uint32 dtlb_gen;
 extern uint32 pcc_h;
 extern uint32 pcc_enb;
 extern uint32 ev5_crd;
