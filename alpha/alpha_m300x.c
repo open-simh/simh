@@ -826,12 +826,18 @@ uint32 lance;
 
 if (m300x_sfb_access (pa, length, value, FALSE))
     return TRUE;
-if ((length == L_LONG || (length == L_QUAD && sparse_address (pa))) &&
-    m300x_lance_read (dense, &lance)) {
-    *value = lance;
-    if (length == L_QUAD)
-        *value |= *value << 32;
-    return TRUE;
+if ((length == L_LONG || length == L_QUAD) && m300x_lance_read (dense, &lance)) {
+    uint32 high = lance;
+    /* A dense LDQ reads two adjacent longwords. Sparse LDQ presents one
+       TURBOchannel longword in both halves (Programmer's Manual, A.5). */
+    if (length == L_LONG) {
+        *value = lance;
+        return TRUE;
+        }
+    if (sparse_address (pa) || m300x_lance_read (dense + 4, &high)) {
+        *value = lance | ((t_uint64)high << 32);
+        return TRUE;
+        }
     }
 
 if ((length == L_LONG || (length == L_QUAD && sparse_address (pa))) &&

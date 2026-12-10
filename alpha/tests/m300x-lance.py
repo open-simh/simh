@@ -31,11 +31,11 @@ def main():
         commands.extend((f"dep r1 {sparse:X}", f"dep r2 {(enables << 32) | value:X}",
                          "dep pc 1010", "step 1"))
 
-    def read(address, expected):
-        if expected & (1 << 31):
+    def read(address, expected, quad=False):
+        if not quad and expected & (1 << 31):
             expected |= 0xFFFFFFFF00000000  # HW_LDL sign-extends.
         commands.extend((
-            f"dep r1 {address:X}", "dep pc 1004", "step 1",
+            f"dep r1 {address:X}", "dep pc 1014" if quad else "dep pc 1004", "step 1",
             f"if CPU R3!={expected:X} echo Unexpected value at {address:X}",
             f"if CPU R3!={expected:X} exit 1",
         ))
@@ -52,6 +52,8 @@ def main():
     for index, expected in ((0, 8), (2, 0x2b), (5, 0x33), (6, 0x98), (7, 0x55),
                             (8, 0x55), (15, 8), (18, 0x2b), (31, 0xaa)):
         read(esar + index * 4, expected)
+    read(esar + 8, 0x000000110000002b, quad=True)
+    read(0x1B0100010, 0x0000002b0000002b, quad=True)
     write(ssr, 0x10100)
     write(slot, 3)
     sparse_write(ldp, 0x13572468, 0)
@@ -77,6 +79,7 @@ def main():
     # Sentinel in an unused 16-byte gap in the receive buffer.
     write(base + 0x608 * 2 + 16, 0x13572468)
     put_csr(1, 0x100)
+    read(rdp, 0x0000000100000100, quad=True)
     put_csr(0, 0x41)
     read(rdp, 0x1c1)
     read(tc_ir, 0x10)
