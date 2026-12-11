@@ -750,19 +750,23 @@ if (pa >= TC_SLOT0 && pa < TC_SLOT4 && !(ir & TC_TIMEOUT)) {
 
 /* Sandpiper sparse STQ mask bits disable byte lanes (manual A.6).
    Pelican's existing lane selection is also used by its OSF drivers. */
-static uint32 m300x_write_lanes (t_uint64 value, uint32 length)
+static uint32 sparse_lanes (uint32 enable)
 {
-uint32 enable = (uint32)(value >> 32) & 15, lanes = 0, i;
-if (length != L_QUAD)
-    return M32;
-if (alpha_cpu_is_m400 ())
-    enable ^= 15;
-else if (!enable)
-    return M32;
+uint32 lanes = 0, i;
 for (i = 0; i < 4; i++)
     if (enable & (1u << i))
         lanes |= 0xffu << (8 * i);
 return lanes;
+}
+
+static uint32 m300x_write_lanes (t_uint64 value, uint32 length)
+{
+uint32 enable = (uint32)(value >> 32) & 15;
+if (length != L_QUAD)
+    return M32;
+if (alpha_cpu_is_m400 ())
+    return sparse_lanes (enable ^ 15);
+return enable ? sparse_lanes (enable) : M32;
 }
 
 /* Am79C30A microprocessor interface on D<15:8> (manual 7.8.1).
@@ -997,8 +1001,13 @@ if (length == L_QUAD && sparse_address (pa)) {
         value = (data & lanes) | (saved & ~lanes);
         length = L_LONG;
         }
-    else if (m300x_tcds_access_q (dense, &data, lanes, TRUE))   /* uranus-2.0cache: OpenVMS */
-        return TRUE;
+    else {
+        /* TCDS sparse register stores use a set bit per selected byte.
+           A zero mask is the full-longword form (EK-D3SYS-PM, appendix A). */
+        uint32 enable = (uint32)(value >> 32) & 15;
+        if (m300x_tcds_access_q (dense, &data, enable ? sparse_lanes (enable) : M32, TRUE))
+            return TRUE;
+        }
     }
 if (ioctl_buffer_access (pa, length, &value, TRUE))
     return TRUE;
