@@ -25,6 +25,8 @@ def main():
         "set cpu dec3000-m300x", "set cpu 32m", "attach -r tcds3 disk.img",
         # Physical HW_ST R2,0(R1), followed by physical HW_LD R3,0(R1).
         "dep -q 1000 6C6180007C418000",
+        # A self-branch lets the ESP complete a bus sequence asynchronously.
+        "dep -l 1008 C3FFFFFF",
     ]
 
     def write(address, value):
@@ -37,18 +39,25 @@ def main():
             f"if CPU R3!={expected:X} exit 1",
         ))
 
+    def wait_for_esp():
+        commands.extend(("dep pc 1008", "step 20001"))
+
+    def command(value):
+        write(ESP + 12, value)
+        wait_for_esp()
+
     def select(cdb):
         for byte in (0x80, *cdb):
             write(ESP + 8, byte)
-        write(ESP + 12, 0x42)
+        command(0x42)
         read(ESP + 20, 0x18)
 
     def complete(status=0):
-        write(ESP + 12, 0x11)
+        command(0x11)
         read(ESP + 20, 8)
         read(ESP + 8, status)
         read(ESP + 8, 0)
-        write(ESP + 12, 0x12)
+        command(0x12)
         read(ESP + 20, 0x20)
 
     def read_data(address, count):
@@ -56,7 +65,7 @@ def main():
         write(DIC, 0x80)
         write(ESP, count)
         write(ESP + 4, 0)
-        write(ESP + 12, 0x90)
+        command(0x90)
         read(ESP + 20, 0x10)
 
     # The dual TCDS exposes both ASIC register sets on the single-bus 300X.
@@ -81,6 +90,8 @@ def main():
     for byte in (0x80, 8, 0, 0, 0, 1, 0):
         write(ESP + 8, byte)
     write(ESP + 12, 0x42)
+    read(TC_IR, 0)
+    wait_for_esp()
     read(ESP + 16, 0x81)
     read(TC_IR, 8)
     read(ESP + 20, 0x18)
@@ -96,6 +107,7 @@ def main():
     write(ESP + 12, 0x90)
     read(TC_IR, 0)
     write(CIR, 0xFFFF0500)
+    wait_for_esp()
     read(ESP + 16, 0x93)
     read(0x3FFC, 0)
     read(0x4000, 0x06050403)
@@ -112,7 +124,7 @@ def main():
     write(DIC, 0)
     write(ESP, 7)
     write(ESP + 4, 0)
-    write(ESP + 12, 0xC2)
+    command(0xC2)
     read(ESP + 16, 0x93)
     read(ESP + 20, 0x18)
     complete()
@@ -153,20 +165,27 @@ def main():
     write(ESP + 12, 0x01)
     write(ESP + 12, 0x00)
     write(ESP + 16, 4)
-    write(ESP + 12, 0x41)
+    command(0x41)
     read(ESP + 20, 0x20)
     # Firmware uses the TCDS prefetch interrupt and reads the ESP snapshot
     # after acknowledging CIR. The prefetch already consumed ESP_INTR.
     write(CIR, 0xFFFB0500)
     write(IMER, 0x00100010)
     write(DIC, 0)
-    write(ESP + 12, 0x41)
+    command(0x41)
     read(CIR, 0x001005F0)
     read(TC_IR, 8)
     read(ESP + 20, 0)
     write(CIR, 0xFFEF0500)
     read(TC_IR, 0)
     read(DIC, 0x20009000)
+
+    # Resetting the controller cancels a completion already in flight.
+    write(ESP + 12, 0x41)
+    write(ESP + 12, 0x02)
+    wait_for_esp()
+    read(TC_IR, 0)
+    read(ESP + 20, 0)
     commands.append("exit 0")
 
     with tempfile.TemporaryDirectory() as work:

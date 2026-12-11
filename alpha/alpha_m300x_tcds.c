@@ -47,6 +47,7 @@
 #define TCDS_BLOCK_SIZE 512
 #define TCDS_DISK_LBN   2050860
 #define TCDS_HOST_ID    7
+#define ESP_RESPONSE_CYCLES 20000
 #define DBG_REG         1
 #define DBG_DMA         2
 
@@ -60,7 +61,7 @@ static struct {
     uint32 buffer[2][TCDS_BUF_LEN / 4];
     uint32 count, reload;
     uint8 fifo[ESP_FIFO_SIZE], fifo_len;
-    uint8 command, pending, status, interrupt, sequence, target;
+    uint8 command, pending, status, interrupt, pending_interrupt, sequence, target;
     uint8 config[3];
     t_bool dma_pending, fifo_flushed;
 } tcds;
@@ -91,6 +92,12 @@ static DEBTAB tcds_debug[] = {
     };
 
 static t_stat tcds_reset (DEVICE *dptr);
+static t_stat esp_interrupt_svc (UNIT *uptr);
+
+static UNIT esp_interrupt_unit = { UDATA (&esp_interrupt_svc, 0, 0) };
+static DEVICE esp_interrupt_dev = {
+    .name = "TCDS-IRQ", .units = &esp_interrupt_unit, .numunits = 1
+    };
 
 static t_stat tcds_attach (UNIT *uptr, CONST char *path)
 {
@@ -146,15 +153,31 @@ static void esp_publish_interrupt (void)
     tcds_signal (CIR_SCSI_INT | CIR_PREFETCH);
 }
 
-static void esp_interrupt (uint8 reason)
+static t_stat esp_interrupt_svc (UNIT *uptr)
 {
-    tcds.interrupt |= reason;
+    tcds.interrupt |= tcds.pending_interrupt;
+    tcds.pending_interrupt = 0;
     tcds.status |= ESP_INTERRUPT;
     esp_publish_interrupt ();
+    return SCPE_OK;
+}
+
+static void esp_interrupt (uint8 reason)
+{
+    /* A bus sequence completes after the initiating command write. */
+    tcds.pending_interrupt |= reason;
+    sim_activate (&esp_interrupt_unit, ESP_RESPONSE_CYCLES);
+}
+
+static void esp_cancel_interrupt (void)
+{
+    sim_cancel (&esp_interrupt_unit);
+    tcds.pending_interrupt = 0;
 }
 
 static void esp_reset (void)
 {
+    esp_cancel_interrupt ();
     tcds.reload = tcds.count = 0;
     tcds.fifo_len = tcds.command = tcds.status = tcds.interrupt = 0;
     tcds.sequence = 0;
@@ -168,6 +191,7 @@ static t_stat tcds_reset (DEVICE *dptr)
 {
     uint32 id;
 
+    sim_register_internal_device (&esp_interrupt_dev);
     scsi_bus.dptr = dptr;
     scsi_bus.enforce_disk_write_protect = TRUE;
     for (id = 0; id < dptr->numunits; ++id) {
@@ -406,6 +430,7 @@ static void esp_execute (uint8 command)
             esp_reset ();
             break;
         case 0x03:                                    /* reset SCSI bus */
+            esp_cancel_interrupt ();
             scsi_reset (&scsi_bus);
             if (!(tcds.config[0] & ESP_NO_RESET_IRQ))
                 esp_interrupt (ESP_BUS_RESET);
