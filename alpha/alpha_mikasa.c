@@ -112,13 +112,14 @@ return enabled != 0;
 #define MIKASA_IOVEC_BTADP_OFF            0x0030
 #define MIKASA_SWRPB_VA             (MIKASA_HWRPB_VA + MIKASA_SWRPB_OFF)
 #define MIKASA_IMPURE_PA            (MIKASA_HWRPB_PA + 0x7000)
-#define MIKASA_BOOT_PCBB_PA         (MIKASA_IMPURE_PA + 0x600)
+#define MIKASA_BOOT_PCBB_OFF        0x7600
 #define MIKASA_PAGE_SIZE            8192
 #define MIKASA_DKA_UNIT_STRIDE      100     /* SRM unit = 100 * target + LUN */
 #define MIKASA_DKA_BLOCK_SIZE       512
 #define MIKASA_BOOT_PAGELET_SHIFT   9
 #define MIKASA_BOOT_PAGELET_SIZE    (1u << MIKASA_BOOT_PAGELET_SHIFT)
 #define MIKASA_IO_BUFSIZE           4096
+#define MIKASA_IO_CHANNELS          32
 #define MIKASA_NCR_SCSI_MAXFR       (1u << 16)
 #define MIKASA_NCR_SCSI_BUFSIZE     256
 #define MIKASA_SCSI_SLOT            6
@@ -2485,7 +2486,8 @@ static char mikasa_boot_reset[] = "OFF";
 static char mikasa_enable_audit[] = "ON";
 static char mikasa_language[] = "36";
 static char mikasa_tty_dev[] = "0";
-static uint32 mikasa_io_channel[MIKASA_DKA_UNITS] = { 0 };
+/* Each open channel holds a DKA target number plus one. Zero is free. */
+static uint32 mikasa_io_channel[MIKASA_IO_CHANNELS];
 static t_bool mikasa_rom_loaded = FALSE;
 static t_uint64 mikasa_rom_pc = 0;
 static t_uint64 mikasa_rom_palbase = 0;
@@ -30362,10 +30364,7 @@ return unit;
 
 static void mikasa_clear_io_channels (void)
 {
-uint32 i;
-
-for (i = 0; i < MIKASA_DKA_UNITS; i++)
-    mikasa_io_channel[i] = 0;
+memset (mikasa_io_channel, 0, sizeof (mikasa_io_channel));
 return;
 }
 
@@ -35536,43 +35535,6 @@ for (pa = 0; pa + 0x60 < limit; pa = pa + 4) {
 return 0;
 }
 
-static void mikasa_trace_boot_string_hits (const char *needle)
-{
-t_uint64 pa;
-t_uint64 limit = (MEMSIZE < 0x02000000) ? MEMSIZE : 0x02000000;
-size_t len = strlen (needle);
-uint32 hits = 0;
-
-if (len == 0)
-    return;
-for (pa = 0; pa + len < limit; pa++) {
-    size_t i;
-
-    for (i = 0; i < len; i++) {
-        uint8 ch = (uint8) ReadPB (pa + i);
-        uint8 want = (uint8) needle[i];
-
-        if ((ch >= 'a') && (ch <= 'z'))
-            ch = ch - ('a' - 'A');
-        if ((want >= 'a') && (want <= 'z'))
-            want = want - ('a' - 'A');
-        if (ch != want)
-            break;
-        }
-    if (i == len) {
-        sim_debug (MIKASA_DBG_PAL, &mikasa_dev, "MIKASA boot string \"%s\" pa=%llX ctx=%08llX %08llX %08llX %08llX\n",
-            needle, (unsigned long long) pa,
-            ADDR_IS_MEM (pa - 8) ? ReadPL (pa - 8) : 0,
-            ADDR_IS_MEM (pa - 4) ? ReadPL (pa - 4) : 0,
-            ADDR_IS_MEM (pa + len) ? ReadPL (pa + len) : 0,
-            ADDR_IS_MEM (pa + len + 4) ? ReadPL (pa + len + 4) : 0);
-        hits++;
-        if (hits >= 16)
-            return;
-        }
-    }
-}
-
 static t_bool mikasa_boot_arg_low_image_to_pa (t_uint64 addr, t_uint64 *pa)
 {
 if ((pa == NULL) || !mikasa_srm_bootstrap_pal || (VA_GETSEXT (addr) != 0) ||
@@ -35874,9 +35836,6 @@ sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
     (unsigned long long) filecache_bytes,
     (unsigned long long) filecache_pa,
     filecache_source != NULL ? filecache_source : "none");
-mikasa_trace_boot_string_hits ("SYSBOOT.EXE");
-mikasa_trace_boot_string_hits ("ALPHAVMSSYS.PAR");
-mikasa_trace_boot_string_hits ("VMS.EXE");
 if (synthetic_rpb)
     mikasa_zero_phys (rpb_pa, 0x200);
 if (synthetic_arg)
@@ -37586,6 +37545,7 @@ static void mikasa_open_io (void)
 {
 char devstr[128];
 int32 unit;
+uint32 slot;
 
 mikasa_read_callback_string (R[17], R[18], devstr, sizeof (devstr));
 unit = mikasa_parse_io_unit (devstr);
@@ -37601,33 +37561,38 @@ if ((unit < 0) || (unit >= MIKASA_DKA_UNITS) ||
     return;
     }
 
-if (mikasa_io_channel[unit] == 0)
-    mikasa_io_channel[unit] = unit + 1;
-R[0] = mikasa_io_channel[unit];
+R[0] = HWRPB_CRB_OPEN_STS_ERROR;
+for (slot = 0; slot < MIKASA_IO_CHANNELS; slot++) {
+    if (mikasa_io_channel[slot] == 0) {
+        mikasa_io_channel[slot] = unit + 1;
+        R[0] = slot + 1;
+        break;
+        }
+    }
 mikasa_apb_dma_invalidate ();
 sim_debug (MIKASA_DBG_PAL, &mikasa_dev, "MIKASA APB OPEN status=%llX\n", (unsigned long long) R[0]);
 return;
 }
 
+static int32 mikasa_io_channel_unit (uint32 channel)
+{
+if ((channel == 0) || (channel > MIKASA_IO_CHANNELS) ||
+    (mikasa_io_channel[channel - 1] == 0))
+    return -1;
+return (int32) mikasa_io_channel[channel - 1] - 1;
+}
+
 static void mikasa_close_io (void)
 {
 uint32 channel = (uint32) R[17];
-uint32 unit;
 
-if ((channel == 0) || (channel > MIKASA_DKA_UNITS)) {
-    R[0] = HWRPB_CRB_IO_STS_FAIL;
-    mikasa_apb_dma_invalidate ();
-    return;
-    }
-unit = channel - 1;
-if (mikasa_io_channel[unit] != channel) {
-    R[0] = HWRPB_CRB_IO_STS_FAIL;
-    mikasa_apb_dma_invalidate ();
-    return;
-    }
-mikasa_io_channel[unit] = 0;
-R[0] = 0;
 mikasa_apb_dma_invalidate ();
+if (mikasa_io_channel_unit (channel) < 0) {
+    R[0] = HWRPB_CRB_IO_STS_FAIL;
+    return;
+    }
+mikasa_io_channel[channel - 1] = 0;
+R[0] = 0;
 return;
 }
 
@@ -37915,7 +37880,7 @@ t_uint64 start_pa = 0;
 uint32 pa_mode = 0;
 uint32 direct_pa_mode = 0;
 uint32 channel = (uint32) R[17];
-uint32 unit;
+int32 unit = mikasa_io_channel_unit (channel);
 
 mikasa_ioread_count++;
 if (mikasa_apb_trace_count < 256) {
@@ -37924,22 +37889,15 @@ if (mikasa_apb_trace_count < 256) {
         (unsigned long long) addr);
     mikasa_apb_trace_count++;
     }
-if ((channel == 0) || (channel > MIKASA_DKA_UNITS)) {
+if (unit < 0) {
     R[0] = HWRPB_CRB_IO_STS_FAIL;
     sim_debug (MIKASA_DBG_PAL, &mikasa_dev, "MIKASA APB READ status=%llX bad-channel\n",
         (unsigned long long) R[0]);
     return;
     }
-unit = channel - 1;
-if (mikasa_io_channel[unit] != channel) {
-    R[0] = HWRPB_CRB_IO_STS_FAIL;
-    sim_debug (MIKASA_DBG_PAL, &mikasa_dev, "MIKASA APB READ status=%llX stale-channel unit=%u cur=%u\n",
-        (unsigned long long) R[0], unit, mikasa_io_channel[unit]);
-    return;
-    }
 if ((dka_unit[unit].flags & UNIT_ATT) == 0) {
     R[0] = HWRPB_CRB_IO_STS_FAIL;
-    sim_debug (MIKASA_DBG_PAL, &mikasa_dev, "MIKASA APB READ status=%llX unattached unit=%u\n",
+    sim_debug (MIKASA_DBG_PAL, &mikasa_dev, "MIKASA APB READ status=%llX unattached unit=%d\n",
         (unsigned long long) R[0], unit);
     return;
     }
@@ -38143,7 +38101,7 @@ t_uint64 bytes_left;
 t_uint64 done = 0;
 t_uint64 status = 0;
 uint32 channel = (uint32) R[17];
-uint32 unit;
+int32 unit = mikasa_io_channel_unit (channel);
 
 mikasa_iowrite_count++;
 if (mikasa_apb_trace_count < 256) {
@@ -38152,12 +38110,7 @@ if (mikasa_apb_trace_count < 256) {
         (unsigned long long) addr);
     mikasa_apb_trace_count++;
     }
-if ((channel == 0) || (channel > MIKASA_DKA_UNITS)) {
-    R[0] = HWRPB_CRB_IO_STS_FAIL;
-    return;
-    }
-unit = channel - 1;
-if ((mikasa_io_channel[unit] != channel) ||
+if ((unit < 0) ||
     ((dka_unit[unit].flags & UNIT_ATT) == 0) ||
     (dka_unit[unit].flags & UNIT_RO)) {
     R[0] = HWRPB_CRB_IO_STS_FAIL;
@@ -44166,10 +44119,10 @@ if (!mikasa_normalize_hwrpb_memory (mikasa_hwrpb_pa, TRUE, TRUE))
  * PCBs.  SYSBOOT samples PAL state before its final CSERVE START; returning
  * console save-state addresses there makes the VMS PAL restart path restore
  * a bogus process and branch through an empty return slot.  Use a private
- * bootstrap PCB and leave PRBR clear so VMS can allocate its own process
- * state.
+ * bootstrap PCB in the reserved, possibly relocated HWRPB and leave PRBR
+ * clear so VMS can allocate its own process state.
  */
-mikasa_pal_pcbb = MIKASA_BOOT_PCBB_PA;
+mikasa_pal_pcbb = hwrpb_pa + MIKASA_BOOT_PCBB_OFF;
 mikasa_pal_prbr = 0;
 if (mikasa_pal_valid_phys (cpu_blk + MIKASA_CNS_SCBB, sizeof (t_uint64))) {
     val = ReadPQ (cpu_blk + MIKASA_CNS_SCBB);
@@ -46715,7 +46668,7 @@ pal_type = PAL_VMS;
 mikasa_hwrpb_pa = hwrpb_pa;
 mikasa_last_osflags = osflags;
 mikasa_last_boot_bytes = image_bytes;
-mikasa_pal_pcbb = MIKASA_BOOT_PCBB_PA;
+mikasa_pal_pcbb = hwrpb_pa + MIKASA_BOOT_PCBB_OFF;
 mikasa_pal_prbr = 0;
 mikasa_pal_ptbr = MIKASA_L1_PT_PA;
 mikasa_pal_scbb = 0;

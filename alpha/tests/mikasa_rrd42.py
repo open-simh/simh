@@ -106,6 +106,46 @@ set dka100 rz58
 attach -r dka100 "{medium}"
 {scsi(1, '12 00 00 00 24 00', 36)}
 if 6000&FFFF!=0 exit 1
+
+; Closing a second SRM open of DKA0 must leave the first channel usable.
+detach dka100
+set dka0 rrd42
+attach -r dka0 "{medium}"
+reset
+dep mikasa PALDAPB 1
+dep tlb IMINI[0] 10001
+dep tlb IMINI[2] 1
+dep tlb IMINI[3] FFFF
+dep cpu PALMODE 0
+dep -l 3000 BF
+dep 4000 30414B44
+dep R16 10
+dep R17 4000
+dep R18 4
+dep PC 20003000
+step 1
+if R0!=1 exit 1
+dep PC 20003000
+step 1
+if R0!=2 exit 1
+dep R16 11
+dep R17 2
+dep PC 20003000
+step 1
+if R0!=0 exit 1
+dep R16 13
+dep R18 200
+dep R19 6000
+dep R20 1
+dep 6000 0
+dep PC 20003000
+step 1
+if R0!=8000000000000000 exit 1
+dep R17 1
+dep PC 20003000
+step 1
+if R0!=200 exit 1
+if 6000!=EFCDAB8967452301 exit 1
 exit 0
 """
         script = root / 'test.ini'
