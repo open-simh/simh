@@ -281,6 +281,7 @@ return enabled != 0;
 #define MIKASA_HWRPB_MEM_CAP        0x00004000
 #define MIKASA_PMR_SIZE             0x38
 #define MIKASA_MEMDSC_SIZE          (MIKASA_CTB_OFF - MIKASA_MDDT_OFF)
+#define MIKASA_SRM_CONFIG_OFF       (MIKASA_SRM_MDDT_OFF + MIKASA_MEMDSC_SIZE)
 #define MIKASA_CONSOLE_HEAP_PAGES   0x00000300
 #define MIKASA_BOOT_IMAGE_PA        0x00200000
 #define MIKASA_BOOT_IMAGE_VA        0x20000000
@@ -1303,7 +1304,9 @@ return enabled != 0;
 
 #define HWRPB_ID                    0x0000004250525748ULL
 #define HWRPB_CONFIG_DATA_OFF       0x0D0
-#define MIKASA_EISA_HEADER_BYTES    (9 * (8 + 4)) /* system slot and slots 1-8 */
+#define MIKASA_EISA_SLOT_BYTES      12      /* 8-byte ID and 4-byte physical pointer */
+#define MIKASA_EISA_HEADER_BYTES    (9 * MIKASA_EISA_SLOT_BYTES)
+#define MIKASA_EISA_CONFIG_BYTES    0x800   /* configuration data in ARC NVRAM */
 #define HWRPB_CHECKSUM_OFF          0x120
 #define HWRPB_CRB_OFFSET_OFF        0x0C0
 #define HWRPB_ST_DEC_1000           17
@@ -24686,6 +24689,7 @@ static t_uint64 mikasa_relocate_hwrpb_pa (t_uint64 source_pa)
 t_uint64 dest_pa = MIKASA_HWRPB_PA;
 t_uint64 source_size;
 t_uint64 copy_size = MIKASA_HWRPB_SIZE;
+t_uint64 config_pa;
 t_uint64 i;
 
 /* Keep the expanded restart block and its bitmap beside the console
@@ -24714,6 +24718,7 @@ if (copy_size < (HWRPB_CHECKSUM_OFF + sizeof (t_uint64)))
 if (copy_size > MIKASA_HWRPB_SIZE)
     copy_size = MIKASA_HWRPB_SIZE;
 
+config_pa = ReadPQ (source_pa + HWRPB_CONFIG_DATA_OFF);
 mikasa_zero_phys (dest_pa, MIKASA_HWRPB_SIZE);
 for (i = 0; i < copy_size; i++)
     WritePB (dest_pa + i, ReadPB (source_pa + i));
@@ -24723,6 +24728,17 @@ WritePQ (dest_pa + 0x000, dest_pa);
    The DSR database immediately following the native table must survive. */
 if (copy_size <= MIKASA_SRM_MDDT_OFF)
     WritePQ (dest_pa + 0x0C8, MIKASA_SRM_MDDT_OFF);
+/* SRM leaves the EISA slot headers at a physical address outside the
+   restart block. OpenVMS also accesses the headers as an offset from its
+   virtual HWRPB mapping, so include them in the relocated block. */
+if (config_pa && (copy_size <= MIKASA_SRM_CONFIG_OFF) &&
+    mikasa_pal_valid_phys (config_pa, MIKASA_EISA_HEADER_BYTES)) {
+    for (i = 0; i < MIKASA_EISA_HEADER_BYTES; i++)
+        WritePB (dest_pa + MIKASA_SRM_CONFIG_OFF + i, ReadPB (config_pa + i));
+    WritePQ (dest_pa + HWRPB_CONFIG_DATA_OFF, MIKASA_SRM_CONFIG_OFF);
+    }
+else
+    WritePQ (dest_pa + HWRPB_CONFIG_DATA_OFF, 0);
 WritePQ (dest_pa + HWRPB_CHECKSUM_OFF,
     mikasa_sum_qwords (dest_pa, HWRPB_CHECKSUM_OFF));
 sim_debug (MIKASA_DBG_BOOT, &mikasa_dev,
@@ -25602,13 +25618,21 @@ t_uint64 filecache_bytes = 0;
 if ((resv == NULL) || (max_resv == 0))
     return 0;
 mikasa_reserve_srm_tables (resv, max_resv, &count);
-if (mikasa_reference_boot_active && mikasa_srm_bootstrap_pal &&
-    mikasa_pal_valid_phys (mikasa_hwrpb_pa + HWRPB_CONFIG_DATA_OFF, 8)) {
-    t_uint64 header = ReadPQ (mikasa_hwrpb_pa + HWRPB_CONFIG_DATA_OFF);
+if (mikasa_reference_boot_active &&
+    mikasa_pal_valid_phys (mikasa_hwrpb_pa + MIKASA_SRM_CONFIG_OFF,
+        MIKASA_EISA_HEADER_BYTES) &&
+    (ReadPQ (mikasa_hwrpb_pa + HWRPB_CONFIG_DATA_OFF) == MIKASA_SRM_CONFIG_OFF)) {
+    t_uint64 header = mikasa_hwrpb_pa + MIKASA_SRM_CONFIG_OFF;
+    uint32 off;
 
-    if (header && mikasa_pal_valid_phys (header, MIKASA_EISA_HEADER_BYTES))
-        mikasa_add_boot_reservation (resv, max_resv, &count, header,
-            MIKASA_EISA_HEADER_BYTES, HWRPB_PMR_USAGE_CONSOLE, "eisa-header");
+    /* Each copied header still points to its native slot data in RAM. */
+    for (off = 0; off < MIKASA_EISA_HEADER_BYTES; off += MIKASA_EISA_SLOT_BYTES) {
+        t_uint64 data_pa = ReadPL (header + off + 8);
+
+        if (data_pa && mikasa_pal_valid_phys (data_pa, MIKASA_EISA_CONFIG_BYTES))
+            mikasa_add_boot_reservation (resv, max_resv, &count, data_pa,
+                MIKASA_EISA_CONFIG_BYTES, HWRPB_PMR_USAGE_CONSOLE, "eisa-config");
+        }
     }
 mikasa_add_boot_reservation (resv, max_resv, &count, MIKASA_PT_SPACE_PA,
     MIKASA_PT_SPACE_SIZE, HWRPB_PMR_USAGE_CONSOLE, "boot-pt");
