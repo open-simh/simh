@@ -66,7 +66,7 @@ while (i < size) {
 return out;
 }
 
-static void mikasa_eisa_init_slot (uint8 *out)
+static void mikasa_eisa_init_slot (uint8 *out, t_bool cirrus)
 {
 static const uint8 board_id[] = { 0x10, 0xA3, 0x50, 0 }; /* EISA DEC5000 */
 static const uint8 slot[31] = {
@@ -96,6 +96,14 @@ for (i = 0; i < sizeof (functions) / sizeof (functions[0]); ++i) {
         record[192] = (uint8)f->dma;
         }
     if (strcmp (f->type, "VID") == 0) {
+        /* !DEC5000.CFG keeps the system board present when its onboard
+           graphics controller is disabled. Publish no VGA resources. */
+        if (!cirrus) {
+            record[8] = 1;          /* second choice: Disabled */
+            record[34] = 0x81;      /* disabled function with type string */
+            out = pack_record (out, record, sizeof (record));
+            continue;
+            }
         record[34] |= 0x02;
         memcpy (&record[115], video_memory, sizeof (video_memory));
         }
@@ -117,11 +125,9 @@ void mikasa_eisa_factory (uint8 *image, t_bool cirrus)
 static const char identifiers[] = "DEC-1000\0EISA\0DEC5000";
 
 memset (image, 0, MIKASA_EISA_NVRAM_BYTES);
-if (!cirrus)
-    return;
 memcpy (image, packets, sizeof (packets));
 memcpy (image + ARC_IDENTIFIERS, identifiers, sizeof (identifiers));
-mikasa_eisa_init_slot (image + ARC_EISA_DATA);
+mikasa_eisa_init_slot (image + ARC_EISA_DATA, cirrus);
 store_checksum (image, ARC_CONFIG_SUM);
 store_checksum (image + ARC_EISA_DATA, ARC_EISA_SUM - ARC_EISA_DATA);
 }

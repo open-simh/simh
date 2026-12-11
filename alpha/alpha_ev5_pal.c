@@ -359,6 +359,10 @@ if (flag && (ev5_isr & ISR_HALT)) {
     goto done;
     }
 
+/* Machine checks are synchronous even during a probe at IPL 31. */
+if (ev5_mchk && pal_type == PAL_VMS && mikasa_pal_uses_simh_ipl ())
+    return IPL_1F;
+
 for (i = IPL_HMAX; i >= IPL_HMIN; i--) {
     if (i <= lvl)
         goto done;

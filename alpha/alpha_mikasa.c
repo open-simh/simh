@@ -1406,6 +1406,7 @@ extern TLBENT dtlb[DTLB_SIZE];
 extern uint32 pcc_h;
 extern uint32 pcc_enb;
 extern uint32 ev5_crd;
+extern uint32 intr_summ;
 extern uint32 ev5_mchk;
 extern uint32 ev5_pwrfl;
 extern uint32 ev5_sli;
@@ -4099,7 +4100,7 @@ if (port == MIKASA_EISA_CRAM_PAGE_REG) {
     return mikasa_eisa_cram_page;
     }
 if (mikasa_eisa_slot_id_port (port)) {
-    if (mikasa_vga_model == VGA_GD5422 && port < MIKASA_EISA_SLOT_ID + 4)
+    if (port < MIKASA_EISA_SLOT_ID + 4)
         return (uint8)(0x0050A310u >> (8 * (port - MIKASA_EISA_SLOT_ID)));
     sim_debug (MIKASA_DBG_EISA, &mikasa_dev,
         "EISA slot id read %04X=FF\n", port);
@@ -8974,6 +8975,34 @@ sim_debug (MIKASA_DBG_PCI, &mikasa_dev,
 return;
 }
 
+/* A configuration cycle without a target sets EPIC's no-device bit.
+   Test the target, not the data: a valid register can also read as all ones. */
+static t_bool mikasa_pci_conf_present (uint32 cfg)
+{
+if ((cfg >> 16) != 0 || ((cfg >> 8) & 7) != 0)
+    return FALSE;
+switch ((cfg >> 11) & 0x1F) {
+    case MIKASA_PCI_SLOT_VGA:
+        return mikasa_vga_model == VGA_PCI;
+    case MIKASA_PCI_SLOT_PCEB:
+    case MIKASA_PCI_SLOT_SCSI:
+    case MIKASA_PCI_SLOT_TULIP:
+        return TRUE;
+    }
+return FALSE;
+}
+
+static void mikasa_pci_conf_abort (t_uint64 pa)
+{
+mikasa_epic_latch_pci_error (MIKASA_EPIC_DCSR_NDEV, pa);
+/* Complete the sparse access before delivering the machine check. */
+if (sim_is_running && !pal_mode && pal_type == PAL_VMS &&
+    mikasa_pal_route_os_events () && mikasa_pal_scbb) {
+    ev5_mchk = 1;
+    intr_summ = IPL_1F;
+    }
+}
+
 static t_uint64 mikasa_pci_conf_read (t_uint64 pa, uint32 lnt)
 {
 uint32 off = (uint32) (pa - MIKASA_APECS_PCI_CONF);
@@ -8981,6 +9010,8 @@ uint32 mode = (off >> 3) & 3;
 uint32 cfg = off >> 5;
 uint32 val;
 
+if (!mikasa_pci_conf_present (cfg))
+    mikasa_pci_conf_abort (pa);
 val = mikasa_pci_conf_read_l (cfg & ~3u);
 return mikasa_sparse_pack (off, val >> (8 * (cfg & 3)), lnt, mode);
 }
@@ -8996,6 +9027,8 @@ uint32 data;
 uint32 mask;
 uint32 shift;
 
+if (!mikasa_pci_conf_present (cfg))
+    mikasa_pci_conf_abort (pa);
 if (mode == 3) {
     data = (uint32) val;
     mask = M32;
@@ -39201,6 +39234,20 @@ if (!mikasa_pal_route_os_events ()) {
     }
 if (lvl & IPL_HALT)
     return STOP_HALT;
+if (ev5_mchk && pal_type == PAL_VMS) {
+    t_stat r;
+
+    ev5_mchk = 0;
+    if (mikasa_pal_mces & MCES_INP)
+        return STOP_HALT;
+    mikasa_pal_mces |= MCES_INP;
+    mikasa_pal_set_paltemp_raw (25, mikasa_pal_mces);
+    r = mikasa_pal_interrupt_post (MIKASA_INT_K_MCHK,
+        MIKASA_SCB_Q_SYSMCHK, 0, IPL_1F);
+    if (r == SCPE_OK)
+        R[4] = M64;                     /* No logout frame available */
+    return r;
+    }
 if (ev5_crd && ev4_state.hier_cre &&
     (ev4_read_abox_ipr (14) & MKP_ABOXCTL_CRD_EN)) {
     return mikasa_pal_crd_logout ();

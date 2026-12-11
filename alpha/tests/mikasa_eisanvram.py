@@ -42,6 +42,31 @@ def main():
         assert len(before) == 8192 and b"DEC5000\0" in before[0x280:0x400]
         for start, end in ((0, 0xBF8), (0xBFC, 0xFFC), (0x1000, 0x17FC)):
             assert sum(before[start:end]) == int.from_bytes(before[end:end+4], "little")
+        # Slot zero is the system board, even with its VGA function disabled.
+        for mode in ("DISABLED", "ENABLED", "CIRRUS5422"):
+            filename = mode + ".bin"
+            run(sim, root, ["set mikasa VGA=" + mode, "set mikasa eisanvram=" + filename,
+                            *check(0xC80, 0x10), *check(0xC81, 0xA3),
+                            *check(0xC82, 0x50), *check(0xC83, 0), *check(0x1C80, 0xFF)])
+            data = (root / filename).read_bytes()
+            packed = iter(data[0x1000:0x17FC])
+            slot = bytearray()
+            for byte in packed:
+                if byte:
+                    slot.append(byte)
+                else:
+                    count = next(packed)
+                    if not count:
+                        break
+                    slot.extend(bytes(count))
+            assert len(slot) == 31 + 8 * 320
+            video = slot[-320:]
+            assert video[35:39] == b"VID\0"
+            if mode == "CIRRUS5422":
+                assert data == before and video[34] == 0x13
+            else:
+                assert video[8] == 1 and video[34] == 0x81
+                assert not any(video[115:])
         # The last byte on page 31 and the same offset on page 0 are distinct.
         exercise = [*write(0xC00, 31), *write(0x8FF, 0x5C), *write(0xC00, 0),
                     *write(0x8FF, 0xA6), *write(0xC00, 31), "reset mikasa",
