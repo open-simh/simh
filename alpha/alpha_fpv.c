@@ -362,7 +362,7 @@ r->frac = FPR_GETFRAC (op);                             /* get fraction */
 if (r->exp == 0) {                                      /* exp = 0? */
     if (op != 0) arith_trap (TRAP_INV, ir);             /* rsvd op? */
     r->frac = r->sign = 0;
-    return TRUE;
+    return op != 0;                                    /* true zero is valid */
     }
 r->frac = (r->frac | FPR_HB) << FPR_GUARD;              /* ins hidden bit, guard */
 return FALSE;
@@ -376,7 +376,7 @@ r->frac = FDR_GETFRAC (op);                             /* get fraction */
 if (r->exp == 0) {                                      /* exp = 0? */
     if (op != 0) arith_trap (TRAP_INV, ir);             /* rsvd op? */
     r->frac = r->sign = 0;
-    return TRUE;
+    return op != 0;                                    /* true zero is valid */
     }
 r->exp = r->exp + G_BIAS - D_BIAS;                      /* change to G bias */
 r->frac = (r->frac | FDR_HB) << FDR_GUARD;              /* ins hidden bit, guard */
@@ -415,6 +415,7 @@ t_uint64 vax_rpack (UFP *r, uint32 ir, uint32 dp)
 {
 uint32 rndm = I_GETFRND (ir);
 static const t_uint64 roundbit[2] = { UF_FRND, UF_GRND };
+static const t_uint64 fracmask[2] = { FPR_FRAC & (~0ULL << F_V_FRAC), FPR_FRAC };
 static const int32 expmax[2] = { G_BIAS - F_BIAS + F_M_EXP, G_M_EXP };
 static const int32 expmin[2] = { G_BIAS - F_BIAS, 0 };
 
@@ -436,7 +437,7 @@ if (r->exp <= expmin[dp]) {                             /* underflow? */
     }
 return (((t_uint64) r->sign) << FPR_V_SIGN) |
     (((t_uint64) r->exp) << FPR_V_EXP) |
-    ((r->frac >> FPR_GUARD) & FPR_FRAC);
+    ((r->frac >> FPR_GUARD) & fracmask[dp]);
 }
 
 t_uint64 vax_rpack_d (UFP *r, uint32 ir)
