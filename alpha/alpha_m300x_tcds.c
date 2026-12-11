@@ -669,7 +669,10 @@ t_bool m300x_tcds_access_q (t_uint64 pa, uint32 *value, uint32 lanes, t_bool wri
         return FALSE;
     offset = (uint32)(pa - TCDS_BASE);
     if (offset >= TCDS_ESP && offset < TCDS_ESP + 64)
-        return (lanes & 0xFF) ? m300x_tcds_access (pa, value, TRUE) : TRUE;
+        /* The Model 400 TCDS ignores byte enables on ESP register writes
+           (EK-D3SYS-PM section 8.3). The register consumes data bits 7:0. */
+        return (alpha_cpu_is_m400 () || (lanes & 0xFF)) ?
+            m300x_tcds_access (pa, value, TRUE) : TRUE;
     if (lanes == 0xFFFFFFFFu)
         return m300x_tcds_access (pa, value, TRUE);
     if (!m300x_tcds_access (pa, &cur, FALSE))
