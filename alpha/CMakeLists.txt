@@ -28,6 +28,7 @@ add_simulator(alpha
         alpha_fpi.c
         alpha_fpv.c
         alpha_io.c
+        alpha_m400.c
         alpha_m300x.c
         alpha_m300x_tcds.c
         alpha_m300x_lance.c

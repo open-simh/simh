@@ -1,0 +1,153 @@
+/* DEC 3000 Model 400 (Sandpiper) TURBOchannel and memory configuration.
+   DEC 3000 AXP System Programmer's Manual, chapters 3 through 5. */
+#include "alpha_defs.h"
+#include "alpha_ev4_ipr.h"
+#include "alpha_ev5_defs.h"
+#include "alpha_m400.h"
+
+extern UNIT cpu_unit;
+extern uint32 int_req[IPL_HLVL], intr_summ;
+
+static t_uint64 m400_dense (t_uint64 pa)
+{
+return (pa & 0x10000000) ? (pa & ~0x1fffffffULL) | ((pa & 0xfffffff) >> 1) : pa;
+}
+
+static uint32 m400_mcr[4], m400_ioslot, m400_tcconfig, m400_imr;
+static uint32 m400_sgmap[32768];
+static uint32 m400_error, m400_fadr;
+static t_bool m400_fault_locked;
+
+void m400_option_timeout (t_uint64 pa)
+{
+/* Physical connectors 0-2 occupy TURBOchannel slots 3-5. */
+if (pa < 0x160000000ULL || pa >= 0x1c0000000ULL)
+    return;
+if (m400_error)
+    m400_error |= 1u << 19;
+m400_error |= 1u << 27;
+if (!m400_fault_locked) {
+    m400_fadr = (uint32)(m400_dense (pa) >> 2) & 0x7ffffff;
+    m400_fault_locked = TRUE;
+    }
+int_req[4] |= 0x80000000u;
+intr_summ = ev4_m300x_intr_summary ();
+}
+
+t_bool m400_tc_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool write, uint32 requests)
+{
+t_uint64 dense = m400_dense (pa);
+uint32 data = write ? (uint32)*value : 0;
+uint32 result;
+
+if ((dense & 3) || (length != L_LONG && !(length == L_QUAD && (pa & 0x10000000))))
+    return FALSE;
+if (dense >= 0x1c2200000ULL && dense < 0x1c2280000ULL) {
+    unsigned bank = (dense >> 16) & 7;
+    if (bank >= 4)
+        return FALSE;
+    /* ADDR takes both the bank index and write data from address lines. */
+    if (write)
+        m400_mcr[bank] = dense & 0xffe0;
+    result = m400_mcr[bank];
+    }
+else if (dense == 0x1c2000000ULL || dense == 0x1c2000020ULL) {
+    if (write)
+        m400_ioslot = data;
+    result = m400_ioslot;
+    }
+else if (dense == 0x1c2000008ULL) {
+    if (write)
+        m400_tcconfig = data & 0x11f;
+    result = m400_tcconfig;
+    }
+else if (dense == 0x1c2000010ULL || dense == 0x1c2000018ULL) {
+    if (write)
+        m400_fault_locked = FALSE;
+    result = dense == 0x1c2000010ULL ? m400_fadr : 0;
+    }
+else if ((dense == 0x1c2400000ULL || dense == 0x1c2600000ULL) && !write) {
+    result = (pa & 0x10000000) ?
+        requests :
+        m400_imr;
+    result |= m400_error;
+    if (dense == 0x1c2600000ULL) {
+        m400_error = 0;
+        int_req[4] &= ~0x80000000u;
+        intr_summ = ev4_m300x_intr_summary ();
+        }
+    }
+else if (pa >= 0x1c2800000ULL && pa < 0x1c2820000ULL && write) {
+    m400_imr = data & 63;
+    return TRUE;
+    }
+else if (dense >= 0x1c2800000ULL && dense < 0x1c2820000ULL) {
+    uint32 *entry = &m400_sgmap[(dense - 0x1c2800000ULL) >> 2];
+    if (write) {
+        /* Odd parity covers V and the PPN. F injects bad parity. */
+        uint32 parity = (data & 0x9ffff0) >> 4;
+        parity ^= parity >> 16;
+        parity ^= parity >> 8;
+        parity ^= parity >> 4;
+        parity = (0x9669u >> (parity & 15)) & 1;
+        *entry = (data & 0xdffff0) | ((parity ^ ((data >> 22) & 1)) << 21);
+        }
+    result = *entry;
+    }
+else
+    return FALSE;
+if (!write)
+    *value = length == L_QUAD ? ((t_uint64)result << 32) | result : result;
+return TRUE;
+}
+
+/* EK-D3SYS-PM, table 7. The Model 400 connects TCDS and IOCTL to
+   slots 6 and 7. Decode their dense and sparse apertures before
+   passing the offset to the shared peripheral implementations. */
+t_bool m400_peripheral_address (t_uint64 *pa)
+{
+t_uint64 offset = *pa & 0x1fffffff;
+if (*pa < 0x1c0000000ULL || *pa >= 0x200000000ULL ||
+    (offset >= 0x02000000 && offset < 0x10000000) || offset >= 0x14000000)
+    return FALSE;
+*pa -= 0x40000000;
+return TRUE;
+}
+
+void m400_reset (void)
+{
+m400_error = m400_fadr = m400_ioslot = m400_imr = 0;
+m400_fault_locked = FALSE;
+m400_tcconfig = 0x16;
+memset (m400_mcr, 0, sizeof (m400_mcr));
+}
+
+void m400_configure_memory (void)
+{
+uint32 i;
+/* SROM maps the installed 32 MB banks before entering SYSROM.
+   Map unpopulated banks above installed memory (manual 4.1.4). */
+for (i = 0; i < 4; ++i)
+    m400_mcr[i] = i < (MEMSIZE >> 25) ? (i << 11) | 0x60 : 0xe000;
+}
+
+/* TC slot 6 supplies a virtual DMA byte address when IOSLOT.S is set. */
+t_bool m400_scsi_page (t_uint64 bus, t_uint64 *pa, uint32 *span)
+{
+uint32 shift = (m400_tcconfig & 0x100) ? 9 : 13;
+uint32 mask = (1u << shift) - 1;
+*span = mask + 1 - (bus & mask);
+if (m400_ioslot & (1u << 18)) {
+    uint32 entry = m400_sgmap[(bus >> shift) & 0x7fff];
+    if (!(entry & (1u << 23)) || (entry & (1u << 22))) {
+        m400_error |= (entry & (1u << 23)) ? (1u << 31) : (1u << 30);
+        int_req[4] |= 0x80000000u;
+        intr_summ = ev4_m300x_intr_summary ();
+        return FALSE;
+        }
+    *pa = ((t_uint64)((entry >> 4) & 0x1ffff) << shift) | (bus & mask);
+    }
+else
+    *pa = bus;
+return *pa < MEMSIZE;
+}

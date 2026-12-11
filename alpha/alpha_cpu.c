@@ -143,10 +143,19 @@ enum {
     ALPHA_CPU_MIKASA_4_266,
     ALPHA_CPU_MIKASA_4_200,
     ALPHA_CPU_MIKASA_4_233,
-    ALPHA_CPU_M300X
+    ALPHA_CPU_M300X,
+    ALPHA_CPU_M400
     };
 
 static const ALPHA_CPU_PROFILE cpu_profiles[] = {
+    [ALPHA_CPU_M400] = {
+        .name = "DEC 3000 Model 400",
+        .architecture = "EV4/21064 profile",
+        .platform = ALPHA_PLATFORM_M300X,
+        .implementation = IMPLV_EV4,
+        .frequency_hz = 133333333,
+        .dc_stat_chip_id = 7
+        },
     [ALPHA_CPU_M300X] = {
         .name = "DEC 3000 Model 300X",
         .architecture = "EV4/21064 profile",
@@ -560,6 +569,8 @@ MTAB cpu_mod[] = {
       "{=ENABLE|DISABLE}", "Enable (or with =DISABLE disable) the x86-64 JIT" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOJIT", &cpu_set_jit, NULL,
       NULL, "Disable the JIT (only the decoded instruction cache)" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_M400, NULL, "DEC3000-M400",
+      &cpu_set_model, NULL, NULL, "Select experimental DEC 3000 Model 400" },
     { MTAB_XTD|MTAB_VDV, ALPHA_CPU_M300X, NULL, "DEC3000-M300X",
       &cpu_set_model, NULL, NULL, "Select experimental DEC 3000 Model 300X" },
     { MTAB_XTD|MTAB_VDV, ALPHA_CPU_500AU, NULL, "500AU",
@@ -5450,12 +5461,19 @@ if (cpu_module < sizeof (cpu_profiles) / sizeof (cpu_profiles[0]) &&
 return &cpu_profiles[cpu_default_module (cpu_model)];
 }
 
+t_bool alpha_cpu_is_m400 (void)
+{
+return cpu_model == ALPHA_PLATFORM_M300X && cpu_module == ALPHA_CPU_M400;
+}
+
 t_stat cpu_set_model (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
 const ALPHA_CPU_PROFILE *profile;
 
 if ((val < 0) || ((size_t) val >= sizeof (cpu_profiles) / sizeof (cpu_profiles[0])))
     return SCPE_ARG;
+if (val == ALPHA_CPU_M400 && MEMSIZE > (128u << 20))
+    return sim_messagef (SCPE_ARG, "Model 400 supports at most 128 MB\n");
 if (val == ALPHA_CPU_M300X && MEMSIZE > (256u << 20))
     return sim_messagef (SCPE_ARG, "M300X supports at most 256 MB; reduce CPU memory first\n");
 cpu_module = (uint32) val;
@@ -5517,6 +5535,8 @@ t_uint64 mc = 0;
 uint32 i, clim;
 t_uint64 *nM = NULL;
 
+if (alpha_cpu_is_m400 () && (uint32) val > (128u << 20))
+    return sim_messagef (SCPE_ARG, "Model 400 supports at most 128 MB\n");
 if (cpu_model == ALPHA_PLATFORM_M300X && (uint32) val > (256u << 20))
     return sim_messagef (SCPE_ARG, "M300X supports at most 256 MB\n");
 for (i = val; i < MEMSIZE; i = i + 8) mc = mc | M[i >> 3];

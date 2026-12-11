@@ -19,20 +19,31 @@ TC_IR = 0x1E0000000
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sim", type=Path, default=Path("BIN/alpha"))
+    parser.add_argument("--m400", action="store_true", help="exercise the Model 400 with SCSI scatter/gather")
     args = parser.parse_args()
     commands = [
         "set on", "on error exit 1", "on step ignore",
-        "set cpu dec3000-m300x", "set cpu 32m", "attach -r tcds3 disk.img",
+        "set cpu dec3000-m400" if args.m400 else "set cpu dec3000-m300x", "set cpu 32m", "attach -r tcds3 disk.img",
         # Physical HW_ST R2,0(R1), followed by physical HW_LD R3,0(R1).
         "dep -q 1000 6C6180007C418000",
         # A self-branch lets the ESP complete a bus sequence asynchronously.
         "dep -l 1008 C3FFFFFF",
     ]
 
+    def bus_address(address):
+        if args.m400 and 0x180000000 <= address < 0x180100000:
+            return address + 0x40000000
+        return address
+
     def write(address, value):
+        address = bus_address(address)
         commands.extend((f"dep r1 {address:X}", f"dep r2 {value:X}", "dep pc 1000", "step 1"))
 
     def read(address, expected):
+        if args.m400 and address == TC_IR:
+            address = 0x1D4800000
+            expected <<= 3
+        address = bus_address(address)
         commands.extend((
             f"dep r1 {address:X}", "dep pc 1004", "step 1",
             f"if CPU R3!={expected:X} echo Unexpected value at {address:X}",
@@ -100,6 +111,11 @@ def main():
 
     # Issue Transfer Information before enabling DMA, as OS drivers may do.
     # This unaligned DMA crosses an 8-KB boundary in the same ESP command.
+    if args.m400:
+        # Map adjacent DMA pages to nonadjacent physical pages.
+        write(0x1D5000008, 0x800010)
+        write(0x1D5000010, 0x800050)
+        write(0x1C2000000, 1 << 18)
     write(SDA, 0x3FFC >> 2)
     write(DIC, 0x81)
     write(ESP, 0)
@@ -110,8 +126,8 @@ def main():
     wait_for_esp()
     read(ESP + 16, 0x93)
     read(0x3FFC, 0)
-    read(0x4000, 0x06050403)
-    read(0x41F8, 0xFFFFFFFFFEFDFCFB)
+    read(0xA000 if args.m400 else 0x4000, 0x06050403)
+    read(0xA1F8 if args.m400 else 0x41F8, 0xFFFFFFFFFEFDFCFB)
     read(DUD0, 0x0201000E)
     read(DUD1, 0x010000FF)
     read(SDA, 0x41FC >> 2)

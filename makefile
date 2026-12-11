@@ -2224,7 +2224,7 @@ ALPHA = ${ALPHAD}/alpha_500au_syslist.c ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_ci
     ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev4_ipr.c ${ALPHAD}/alpha_ev4_pal.c ${ALPHAD}/alpha_ev5_pal.c \
     ${ALPHAD}/alpha_ev5_tlb.c ${ALPHAD}/alpha_fpi.c \
     ${ALPHAD}/alpha_fpv.c ${ALPHAD}/alpha_io.c \
-    ${ALPHAD}/alpha_m300x.c ${ALPHAD}/alpha_m300x_tcds.c ${ALPHAD}/alpha_m300x_lance.c ${ALPHAD}/alpha_mikasa.c ${ALPHAD}/alpha_mikasa_eisa.c ${ALPHAD}/alpha_mikasa_eth.c ${ALPHAD}/alpha_mikasa_keyboard.c \
+    ${ALPHAD}/alpha_m300x.c ${ALPHAD}/alpha_m400.c ${ALPHAD}/alpha_m300x_tcds.c ${ALPHAD}/alpha_m300x_lance.c ${ALPHAD}/alpha_mikasa.c ${ALPHAD}/alpha_mikasa_eisa.c ${ALPHAD}/alpha_mikasa_eth.c ${ALPHAD}/alpha_mikasa_keyboard.c \
     ${ALPHAD}/alpha_mikasa_mouse.c ${ALPHAD}/alpha_wss.c ${ALPHAD}/alpha_mmu.c ${ALPHAD}/alpha_m300x_sfb.c ${ALPHAD}/alpha_sys.c \
     ${VAXD}/vax_lk.c ${VAXD}/vax_vs.c
 ALPHA_OPT = -I ${ALPHAD} -DUSE_ADDR64 -DUSE_INT64 -DUSE_SIM_VIDEO ${NETWORK_OPT} ${VIDEO_CCDEFS} ${VIDEO_LDFLAGS}

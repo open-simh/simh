@@ -8,6 +8,7 @@
 #include "../VAX/vax_vs.h"
 #include <time.h>
 #include "alpha_m300x_tcds.h"
+#include "alpha_m400.h"
 #include "alpha_m300x_lance.h"
 
 #define TC_IR       0x1E0000000ULL
@@ -76,7 +77,7 @@ static uint8 nvr[50];
 
 extern uint32 int_req[IPL_HLVL];
 extern uint32 intr_summ;
-static UNIT m300x_unit[10];
+static UNIT m300x_unit[11];
 static uint8 rtc[14] = { [RTC_CSRA] = 0x26, [RTC_CSRB] = RTC_24H, [RTC_CSRD] = 0x80 };
 static double rtc_second, rtc_periodic;
 
@@ -307,7 +308,7 @@ extern t_stat m300x_display_service (UNIT *uptr);
 extern t_stat m300x_set_display (UNIT *, int32, CONST char *, void *);
 extern t_stat m300x_sfb_vblank (UNIT *uptr);
 extern t_bool m300x_sfb_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool write);
-#define SIR_SERIAL  (1u << 15)
+#define SIR_SERIAL  (alpha_cpu_is_m400 () ? (1u << 3) : (1u << 15))
 
 /* Each integrated SCC has a printer/communications channel B followed by A.
    The controller drives byte lane 1 of each TURBOchannel longword. */
@@ -318,7 +319,7 @@ typedef struct {
 } M300X_SCC_CHANNEL;
 
 static M300X_SCC_CHANNEL scc[2][2];
-static uint32 scc_tx_ptr, scc_rx_ptr, scc_dma_status;
+static uint32 scc_tx_ptr[2], scc_rx_ptr[2], scc_dma_status;
 
 static uint8 m300x_rom_byte (uint32 descriptor, uint32 offset);
 
@@ -415,15 +416,24 @@ else {
     }
 }
 
-static void scc_tx_schedule (void)
+static uint32 scc_console_port (void)
 {
-M300X_SCC_CHANNEL *channel = &scc[0][0];
+return alpha_cpu_is_m400 () ? 1 : 0;
+}
+
+/* IOCTL assigns RX/TX enables at SSR<31:30> for the communication
+   port and SSR<29:28> for the printer. SIR allocates four bits per port. */
+static void scc_tx_schedule_port (uint32 port)
+{
+M300X_SCC_CHANNEL *channel = &scc[port][0];
+UNIT *unit = &m300x_unit[port ? 10 : 1];
+uint32 enables = SSR_SCC_RUN | (SSR_SCC_TX_DMA >> (2 * port));
 uint32 rate, divider, multiplier;
 
-if (cpu_model != ALPHA_PLATFORM_M300X || (scc_dma_status & (SIR_SCC_TX_ERROR | SIR_SCC_TX_END)) ||
-    (ssr & (SSR_SCC_RUN | SSR_SCC_TX_DMA)) != (SSR_SCC_RUN | SSR_SCC_TX_DMA) ||
+if (cpu_model != ALPHA_PLATFORM_M300X || (scc_dma_status & ((SIR_SCC_TX_ERROR | SIR_SCC_TX_END) >> (4 * port))) ||
+    (ssr & enables) != enables ||
     !(channel->wr[5] & 8)) {
-    sim_cancel (&m300x_unit[1]);
+    sim_cancel (unit);
     return;
     }
 rate = 9600;
@@ -436,8 +446,15 @@ if ((channel->wr[11] & 0x18) == 0x10 && (channel->wr[14] & 1)) {
     }
 /* The console usually sends 8N1 frames. Keep DMA interrupt timing tied to
    the serial rate rather than completing during the SSR write. */
-sim_activate (&m300x_unit[1], (int32)(10.0 * alpha_cpu_get_profile ()->frequency_hz /
+sim_activate (unit, (int32)(10.0 * alpha_cpu_get_profile ()->frequency_hz /
     (rate ? rate : 1)));
+}
+
+static void scc_tx_schedule (void)
+{
+scc_tx_schedule_port (0);
+if (alpha_cpu_is_m400 ())
+    scc_tx_schedule_port (1);
 }
 
 static t_uint64 scc_dma_address (uint32 pointer)
@@ -453,31 +470,34 @@ return ((uint32)(pa << 3) & ~31u) | ((uint32)(pa >> 29) & 31u);
 
 static t_stat m300x_scc_tx_svc (UNIT *uptr)
 {
-t_uint64 pa = scc_dma_address (scc_tx_ptr);
+uint32 port = uptr == &m300x_unit[10];
+t_uint64 pa = scc_dma_address (scc_tx_ptr[port]);
 
 if (cpu_model != ALPHA_PLATFORM_M300X) {
     m300x_ioctl_irq ();
     return SCPE_OK;
     }
 if (!ADDR_IS_MEM (pa + 3))
-    scc_dma_status |= SIR_SCC_TX_ERROR;
+    scc_dma_status |= SIR_SCC_TX_ERROR >> (4 * port);
 else {
-    sim_putchar ((int32) ReadPB (pa + 1));
+    if (port == scc_console_port ())
+        sim_putchar ((int32) ReadPB (pa + 1));
     pa += 4;
-    scc_tx_ptr = scc_dma_pointer (pa);
+    scc_tx_ptr[port] = scc_dma_pointer (pa);
     if (!(pa & 0xFFF))
-        scc_dma_status |= SIR_SCC_TX_END;
+        scc_dma_status |= SIR_SCC_TX_END >> (4 * port);
     }
 m300x_ioctl_irq ();
-scc_tx_schedule ();
+scc_tx_schedule_port (port);
 return SCPE_OK;
 }
 
 static t_bool scc_rx_dma_enabled (void)
 {
-return cpu_model == ALPHA_PLATFORM_M300X &&
-    (ssr & (SSR_SCC_RUN | SSR_SCC_RX_DMA)) == (SSR_SCC_RUN | SSR_SCC_RX_DMA) &&
-    (scc[0][0].wr[3] & 1);
+uint32 port = scc_console_port ();
+uint32 enables = SSR_SCC_RUN | (SSR_SCC_RX_DMA >> (2 * port));
+return cpu_model == ALPHA_PLATFORM_M300X && (ssr & enables) == enables &&
+    (scc[port][0].wr[3] & 1);
 }
 
 /* uranus-2.0cache: OpenVMS takes console input from receive interrupts with
@@ -486,14 +506,15 @@ return cpu_model == ALPHA_PLATFORM_M300X &&
    mode 11b, so for it nothing changes. */
 static t_bool scc_rx_pio_enabled (void)
 {
+uint32 port = scc_console_port ();
 return cpu_model == ALPHA_PLATFORM_M300X && (ssr & SSR_SCC_RUN) &&
-    !(ssr & SSR_SCC_RX_DMA) && (scc[0][0].wr[3] & 1) &&
-    (scc[0][0].wr[1] & 0x18) == 0x10 && (scc[0][1].wr[9] & 8);
+    !(ssr & (SSR_SCC_RX_DMA >> (2 * port))) && (scc[port][0].wr[3] & 1) &&
+    (scc[port][0].wr[1] & 0x18) == 0x10 && (scc[port][1].wr[9] & 8);
 }
 
 static void scc_rx_schedule (void)
 {
-if ((scc_rx_dma_enabled () && !(scc_dma_status & SIR_SCC_RX_OVERRUN)) || scc_rx_pio_enabled ())
+if ((scc_rx_dma_enabled () && !(scc_dma_status & (SIR_SCC_RX_OVERRUN >> (4 * scc_console_port ())))) || scc_rx_pio_enabled ())
     sim_activate (&m300x_unit[2], alpha_cpu_get_profile ()->frequency_hz / 1000);
 else
     sim_cancel (&m300x_unit[2]);
@@ -501,7 +522,8 @@ else
 
 static t_stat m300x_scc_rx_svc (UNIT *uptr)
 {
-M300X_SCC_CHANNEL *channel = &scc[0][0];
+uint32 port = scc_console_port ();
+M300X_SCC_CHANNEL *channel = &scc[port][0];
 t_uint64 pa;
 t_stat key;
 
@@ -520,17 +542,17 @@ if (!scc_rx_dma_enabled ()) {
     }
 key = channel->rx_full ? (t_stat)(SCPE_KFLAG | channel->rx) : sim_poll_kbd ();
 if (key >= SCPE_KFLAG) {
-    pa = scc_dma_address (scc_rx_ptr);
+    pa = scc_dma_address (scc_rx_ptr[port]);
     if (ADDR_IS_MEM (pa + 3)) {
         WritePL (pa, (uint32)(key & 0xFF) << 8);
         channel->rx_full = FALSE;
         pa += 4;
-        scc_rx_ptr = scc_dma_pointer (pa);
+        scc_rx_ptr[port] = scc_dma_pointer (pa);
         if (!(pa & 0x7FF))
-            scc_dma_status |= SIR_SCC_RX_HALF;
+            scc_dma_status |= SIR_SCC_RX_HALF >> (4 * port);
         }
     if (!ADDR_IS_MEM (pa + 3) || !(pa & 0xFFF))
-        scc_dma_status |= SIR_SCC_RX_OVERRUN | SIR_SCC_RX_HALF;
+        scc_dma_status |= (SIR_SCC_RX_OVERRUN | SIR_SCC_RX_HALF) >> (4 * port);
     m300x_ioctl_irq ();
     }
 scc_rx_schedule ();
@@ -601,8 +623,8 @@ if (!(ssr & SSR_SCC_RUN)) {
 chip = (pa & ~15ULL) == SCC1;
 channel = (pa >> 3) & 1;
 ch = &scc[chip][channel];
-/* The Model 300 SRM serial console uses SCC0 channel B. */
-console = chip == 0 && channel == 0;
+/* Sandpiper uses the printer port (SCC1-B) as its alternate console. */
+console = chip == scc_console_port () && channel == 0;
 reg = (pa & 4) ? 8 : ch->select;
 if (!(pa & 4))
     ch->select = 0;
@@ -652,10 +674,10 @@ if (write) {
         if (reg == 2)                   /* WR2 is shared; RR2 reads it from channel B */
             scc[chip][0].wr[2] = byte;
         }
-    if (console && (reg == 4 || reg == 5 || reg == 9 ||
+    if ((!chip || alpha_cpu_is_m400 ()) && (!channel || reg == 9) && (reg == 4 || reg == 5 || reg == 9 ||
         (reg >= 11 && reg <= 14)))
         scc_tx_schedule ();
-    if (chip == 0 && ((console && reg == 3) || reg == 9 ||
+    if (chip == scc_console_port () && ((console && reg == 3) || reg == 9 ||
         (console && reg == 1 && scc_rx_pio_enabled ())))
         scc_rx_schedule ();
     }
@@ -726,12 +748,16 @@ if (pa >= TC_SLOT0 && pa < TC_SLOT4 && !(ir & TC_TIMEOUT)) {
     }
 }
 
-/* Sparse STQ enables individual lanes in bits 35:32. A zero nibble
-   denotes a full longword (System Programmer's Manual, table 78). */
+/* Sandpiper sparse STQ mask bits disable byte lanes (manual A.6).
+   Pelican's existing lane selection is also used by its OSF drivers. */
 static uint32 m300x_write_lanes (t_uint64 value, uint32 length)
 {
 uint32 enable = (uint32)(value >> 32) & 15, lanes = 0, i;
-if (length != L_QUAD || !enable)
+if (length != L_QUAD)
+    return M32;
+if (alpha_cpu_is_m400 ())
+    enable ^= 15;
+else if (!enable)
     return M32;
 for (i = 0; i < 4; i++)
     if (enable & (1u << i))
@@ -833,9 +859,10 @@ if (!(length == L_LONG || (length == L_QUAD && sparse_address (pa))) ||
     return FALSE;
 index = (uint32)((dense - IO_REG_BASE) >> 4);
 switch (index) {
-    case 3: reg = &scc_tx_ptr; break;
-    case 4: reg = &scc_rx_ptr; break;
-    case 5: case 6:                     /* Printer DMA */
+    case 3: reg = &scc_tx_ptr[0]; break;
+    case 4: reg = &scc_rx_ptr[0]; break;
+    case 5: reg = &scc_tx_ptr[1]; break;
+    case 6: reg = &scc_rx_ptr[1]; break;
     case 8: case 9: case 10: case 11:   /* ISDN DMA */
     case 12: case 13: case 14: case 15: /* IOCTL data buffers */
         reg = &ioctl_aux[index];
@@ -862,7 +889,7 @@ else {
 return TRUE;
 }
 
-t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
+static t_bool m300x_read_bus (t_uint64 pa, t_uint64 *value, uint32 length)
 {
 t_uint64 dense = dense_address (pa);
 uint32 lance;
@@ -935,7 +962,7 @@ m300x_option_timeout (pa);
 return FALSE;
 }
 
-t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length)
+static t_bool m300x_write_bus (t_uint64 pa, t_uint64 value, uint32 length)
 {
 t_uint64 dense = dense_address (pa);
 
@@ -954,6 +981,10 @@ if (length == L_LONG || (length == L_QUAD && sparse_address (pa))) {
         return TRUE;
     }
 
+if (alpha_cpu_is_m400 () && sparse_address (pa) && length == L_QUAD &&
+    dense >= RTC_BASE && dense < NVR_BASE + sizeof (nvr) * 4 &&
+    !(m300x_write_lanes (value, length) & 0xff))
+    return TRUE;
 if (rtc_access (pa, length, &value, TRUE))
     return TRUE;
 if (length == L_QUAD && sparse_address (pa)) {
@@ -1019,6 +1050,45 @@ m300x_option_timeout (pa);
 return FALSE;
 }
 
+static uint32 m400_requests (void)
+{
+return (m300x_tcds_irq () ? 0x40 : 0) | ((m300x_io_status () & imr) ? 0x80 : 0);
+}
+
+t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
+{
+if (alpha_cpu_is_m400 () && length == L_QUAD && !sparse_address (pa)) {
+    t_uint64 low = 0, high = 0;
+    t_bool lo_ok = m300x_read_io (pa, &low, L_LONG);
+    t_bool hi_ok = m300x_read_io (pa + 4, &high, L_LONG);
+    *value = (uint32)low | (high << 32);
+    return lo_ok || hi_ok;
+    }
+if (alpha_cpu_is_m400 () && m400_tc_access (pa, length, value, FALSE, m400_requests ()))
+    return TRUE;
+if (alpha_cpu_is_m400 () && !m400_peripheral_address (&pa)) {
+    m400_option_timeout (pa);
+    return FALSE;
+    }
+return m300x_read_bus (pa, value, length);
+}
+
+t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length)
+{
+if (alpha_cpu_is_m400 () && length == L_QUAD && !sparse_address (pa)) {
+    t_bool lo_ok = m300x_write_io (pa, (uint32)value, L_LONG);
+    t_bool hi_ok = m300x_write_io (pa + 4, value >> 32, L_LONG);
+    return lo_ok || hi_ok;
+    }
+if (alpha_cpu_is_m400 () && m400_tc_access (pa, length, &value, TRUE, 0))
+    return TRUE;
+if (alpha_cpu_is_m400 () && !m400_peripheral_address (&pa)) {
+    m400_option_timeout (pa);
+    return FALSE;
+    }
+return m300x_write_bus (pa, value, length);
+}
+
 void m300x_lance_dma_error (void)
 {
 ssr &= ~(1u << 16);
@@ -1029,13 +1099,17 @@ static t_stat m300x_reset (DEVICE *dptr)
 uint32 i;
 sim_set_uname (&m300x_unit[3], "M300X-NVR");
 ir = tcsr = led = imr = ssr = 0;
+m400_reset ();
 memset (&isdn, 0, sizeof (isdn));
 m300x_lance_reset ();
 int_req[TC_ERROR_PIN] &= ~TC_ERROR_SRC;
 memset (scc, 0, sizeof (scc));
 for (i = 6; i < 10; i++)
     sim_cancel (&m300x_unit[i]);
-scc_tx_ptr = scc_rx_ptr = scc_dma_status = 0;
+memset (scc_tx_ptr, 0, sizeof (scc_tx_ptr));
+memset (scc_rx_ptr, 0, sizeof (scc_rx_ptr));
+scc_dma_status = 0;
+sim_cancel (&m300x_unit[10]);
 lk_dev.reset (&lk_dev);
 vs_dev.reset (&vs_dev);
 m300x_sfb_reset (&m300x_unit[4], &m300x_unit[5]);
@@ -1080,7 +1154,8 @@ static UNIT m300x_unit[] = {
     { UDATA (&m300x_scc_txint_svc, 0, 0) },     /* uranus-2.0cache: TxIP timers, SCC0 B/A, SCC1 B/A */
     { UDATA (&m300x_scc_txint_svc, 0, 0) },
     { UDATA (&m300x_scc_txint_svc, 0, 0) },
-    { UDATA (&m300x_scc_txint_svc, 0, 0) }
+    { UDATA (&m300x_scc_txint_svc, 0, 0) },
+    { UDATA (&m300x_scc_tx_svc, 0, 0) }  /* SCC1-B printer DMA */
     };
 
 static uint8 m300x_rom_byte (uint32 descriptor, uint32 offset)
@@ -1181,11 +1256,17 @@ if (status == SCPE_OK) {
 return status;
 }
 
+static t_bool flash_is_m400;
+
 static t_stat m300x_read_update (FILE *file)
 {
 uint8 header[64];
 t_offset pos, end = sim_fsize_ex (file);
 size_t i;
+
+flash_is_m400 = alpha_cpu_is_m400 ();
+flash[0].module = flash_is_m400 ? "SAND_SYS" : "PELI_SYS";
+flash[1].module = flash_is_m400 ? "SAND_IO " : "PELI_IO ";
 
 /* Each object in the BTP update starts on a 512-byte block. The length at
    offset 44 includes the metadata word at offset 60, but not the header. */
@@ -1233,7 +1314,7 @@ if (uptr == &m300x_unit[3]) {
 status = m300x_read_update (uptr->fileref);
 if (status != SCPE_OK) {
     m300x_detach (uptr);
-    return sim_messagef (status, "M300X: cannot load DEC 3000 Model 300 V7.0 firmware update %s\n", path);
+    return sim_messagef (status, "M300X: cannot load DEC 3000 Model %s V7.0 firmware update %s\n", alpha_cpu_is_m400 () ? "400" : "300", path);
     }
 return SCPE_OK;
 }
@@ -1245,17 +1326,20 @@ extern t_uint64 ev5_paltemp[PALTEMP_SIZE];
 extern uint32 pc_align;
 uint32 i, offset;
 
-if (!(m300x_unit[0].flags & UNIT_ATT))
-    return sim_messagef (SCPE_UNATT, "M300X: attach the m300_v7_0.btp firmware update before BOOT CPU\n");
+if (!(m300x_unit[0].flags & UNIT_ATT) || flash_is_m400 != alpha_cpu_is_m400 ())
+    return sim_messagef (SCPE_UNATT, "M300X: attach %s before BOOT CPU\n",
+        alpha_cpu_is_m400 () ? "m400_v7_0.btp" : "m300_v7_0.btp");
 for (i = 0; i < 2; i++) {
     uint32 base = i == 0 ? M300X_SYS_LOAD : M300X_IO_LOAD;
     for (offset = 64; offset < flash[i].size; offset += 4)
         WritePL (base + offset - 64, m300x_le32 (flash[i].bytes + offset));
     }
+if (alpha_cpu_is_m400 ())
+    m400_configure_memory ();
 R[20] = MEMSIZE >> 20;
 /* Pelican's SROM leaves the CPU MHz in PALTEMP18<15:0> and the
-   platform subtype in <31:24>. Subtype 2 identifies the Model 300X. */
-ev5_paltemp[18] = (2u << 24) | (alpha_cpu_get_profile ()->frequency_hz / 1000000u);
+   platform subtype in <31:24>. Sandpiper uses 1 and the 300X uses 2. */
+ev5_paltemp[18] = ((alpha_cpu_is_m400 () ? 1u : 2u) << 24) | (alpha_cpu_get_profile ()->frequency_hz / 1000000u);
 pc_align = 0;
 PC = M300X_SYS_LOAD;
 return SCPE_OK;
@@ -1278,7 +1362,7 @@ static MTAB m300x_mod[] = {
     };
 
 DEVICE m300x_dev = {
-    .name = "M300X", .units = m300x_unit, .numunits = 10, .modifiers = m300x_mod,
+    .name = "M300X", .units = m300x_unit, .numunits = 11, .modifiers = m300x_mod,
     .registers = m300x_reg, .aradix = 16,
     .awidth = 34, .aincr = 1, .dradix = 16, .dwidth = 32,
     .reset = m300x_reset, .attach = m300x_attach, .detach = m300x_detach

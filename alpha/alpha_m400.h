@@ -1,0 +1,9 @@
+#ifndef ALPHA_M400_H
+#define ALPHA_M400_H
+void m400_reset (void);
+void m400_configure_memory (void);
+void m400_option_timeout (t_uint64 pa);
+t_bool m400_tc_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool write, uint32 requests);
+t_bool m400_peripheral_address (t_uint64 *pa);
+t_bool m400_scsi_page (t_uint64 bus, t_uint64 *pa, uint32 *span);
+#endif

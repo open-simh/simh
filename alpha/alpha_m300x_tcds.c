@@ -4,6 +4,7 @@
 
 #include "alpha_defs.h"
 #include "alpha_m300x_tcds.h"
+#include "alpha_m400.h"
 #include "sim_scsi.h"
 
 #define TCDS_BASE       0x180000000ULL
@@ -230,16 +231,29 @@ static void esp_count (uint32 count)
 static t_bool tcds_dma_address (t_bool to_memory, t_uint64 *pa, uint32 *limit)
 {
     *pa = ((t_uint64)tcds.sda << 2) | (tcds.dic & DIC_ADDRESS);
-    if (((tcds.dic & DIC_WRITE) != 0) != to_memory || *pa >= MEMSIZE) {
-        tcds_signal (CIR_DMA_ERROR);
-        return FALSE;
-    }
-    /* One ESP command spans physically contiguous DMA bursts, including
-       bursts on opposite sides of a VM page boundary (manual 9.6.5). */
+    if (((tcds.dic & DIC_WRITE) != 0) != to_memory)
+        goto error;
     *limit = tcds.count;
-    if (*limit > MEMSIZE - *pa)
-        *limit = (uint32)(MEMSIZE - *pa);
+    if (alpha_cpu_is_m400 ()) {
+        uint32 done = 0;
+        while (done < *limit) {
+            uint32 span;
+            t_uint64 phys;
+            if (!m400_scsi_page (*pa + done, &phys, &span))
+                goto error;
+            done += span;
+        }
+    }
+    else {
+        if (*pa >= MEMSIZE)
+            goto error;
+        if (*limit > MEMSIZE - *pa)
+            *limit = (uint32)(MEMSIZE - *pa);
+    }
     return TRUE;
+error:
+    tcds_signal (CIR_DMA_ERROR);
+    return FALSE;
 }
 
 static void tcds_dma_store (t_uint64 pa, uint32 count)
@@ -253,12 +267,20 @@ static void tcds_dma_store (t_uint64 pa, uint32 count)
         tcds.dud0 |= (1u << lane) | ((uint32)dma_buffer[i++] << (lane * 8));
         ++pa;
     }
+    t_uint64 phys = pa;
+    uint32 left = alpha_cpu_is_m400 () ? 0 : count - i;
     while (count - i >= 4) {
+        if (left == 0) {
+            if (!m400_scsi_page (pa, &phys, &left))
+                return;
+        }
         uint32 word = (uint32)dma_buffer[i] |
             ((uint32)dma_buffer[i + 1] << 8) |
             ((uint32)dma_buffer[i + 2] << 16) |
             ((uint32)dma_buffer[i + 3] << 24);
-        WritePL (pa, word);
+        WritePL (phys, word);
+        phys += 4;
+        left -= 4;
         i += 4;
         pa += 4;
     }
@@ -288,8 +310,16 @@ static uint32 esp_dma_transfer (t_bool select, t_bool complete)
         tcds_dma_store (pa, count);
     }
     else {
-        for (i = 0; i < limit; ++i)
-            dma_buffer[i] = (uint8)ReadPB (pa + i);
+        for (i = 0; i < limit;) {
+            t_uint64 phys = pa + i;
+            uint32 span = limit - i;
+            if (alpha_cpu_is_m400 () && !m400_scsi_page (pa + i, &phys, &span))
+                return 0;
+            if (span > limit - i)
+                span = limit - i;
+            while (span--)
+                dma_buffer[i++] = (uint8)ReadPB (phys++);
+        }
         if (!select && scsi_bus.phase == SCSI_MSGO)
             scsi_release_atn (&scsi_bus);
         count = scsi_write (&scsi_bus, dma_buffer, limit);
