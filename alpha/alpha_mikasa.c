@@ -2158,7 +2158,6 @@ static t_bool mikasa_repair_sysboot_param_open_result (t_uint64 obj);
 static t_bool mikasa_repair_sysboot_known_image_open_result (t_uint64 obj);
 static t_bool mikasa_repair_sysboot_ods_file_open_result (t_uint64 obj);
 static t_bool mikasa_synthesize_sysboot_disk_read (void);
-static void mikasa_update_sysboot_pfnmap_args (t_uint64 rpb, t_uint64 arg);
 static uint32 mikasa_sysboot_boot_flags_from_osflags (uint32 osflags);
 static t_bool mikasa_prepare_sysboot_vmb_args (void);
 static t_bool mikasa_va_in_range (t_uint64 va, t_uint64 base, t_uint64 size);
@@ -2512,7 +2511,6 @@ static t_uint64 mikasa_apb_zero_load_pa = 0;
 static t_uint64 mikasa_apb_zero_load_size = 0;
 static uint8 mikasa_sysboot_low_image_page_copied
     [MIKASA_SYSBOOT_LOW_IMAGE_MAX_PAGES] = { 0 };
-static t_bool mikasa_sysboot_args_synced = FALSE;
 static t_bool mikasa_sysboot_secboot_seen = FALSE;
 static t_bool mikasa_sysboot_runtime_message_seen = FALSE;
 static t_bool mikasa_sysboot_base_image_load_message_seen = FALSE;
@@ -7386,6 +7384,9 @@ if (dka_scsi_type (uptr)->devtype == SCSI_CDROM) {
                 return 0;
             buf[0] = page_code;
             buf[1] = 6;
+            /* Legacy DKDRIVER expects error recovery flags even for CD-ROM. */
+            if (!changeable)
+                buf[2] = 0x26;                     /* TB, PER, DTE */
             return 8;
         case 0x0D:                                  /* CD-ROM device parameters */
             if (max < 8)
@@ -26043,6 +26044,10 @@ if (pa == NULL)
 if ((va < MIKASA_BOOT_LEGACY_STACK_BASE_VA) ||
     (va >= MIKASA_BOOT_LEGACY_STACK_TOP_VA))
     return FALSE;
+/* APB can map its own buffers over the old stack window. Use the
+   current page table before falling back to the relocated stack alias. */
+if (mikasa_boot_pt_walk (va, pa))
+    return TRUE;
 *pa = MIKASA_BOOT_SAFE_STACK_PA +
     (MIKASA_BOOT_SAFE_STACK_SIZE - MIKASA_BOOT_STACK_COPY_SIZE) +
     (va - MIKASA_BOOT_LEGACY_STACK_BASE_VA);
@@ -26474,10 +26479,12 @@ return ADDR_IS_MEM (*pa);
 
 static t_bool mikasa_vms_zero_extended_system_va (t_uint64 va)
 {
+/* A legacy bootstrap can zero-extend a 32-bit system pointer. Preserve
+   process P2 addresses and values that already require more than 32 bits. */
 return (pal_type == PAL_VMS) &&
     (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
-    (VA_GETSEXT (va) == 0) &&
-    (((uint32) va) >= MIKASA_VMS_SYSVA_BASE);
+    (mikasa_pal_current_mode () == MODE_K) &&
+    (va >= MIKASA_VMS_SYSVA_BASE) && (va <= M32);
 }
 
 static t_uint64 mikasa_vms_canonical_system_va (t_uint64 va)
@@ -28565,12 +28572,6 @@ if ((mikasa_apb_zero_load_pa != 0) && (mikasa_apb_zero_load_size != 0) &&
     t_uint64 walk_pa;
     t_uint64 zload_pa = mikasa_apb_zero_load_pa + va;
 
-    if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_LOADED) &&
-        !mikasa_sysboot_args_synced) {
-        mikasa_sysboot_args_synced = TRUE;
-        mikasa_update_sysboot_pfnmap_args (R[11], R[12]);
-        mikasa_update_sysboot_pfnmap_args (0, R[17]);
-        }
     if (mikasa_boot_state != MIKASA_BOOT_STATE_SYSBOOT_RUNNING) {
         *pa = zload_pa;
         if (low_image_trace < 64) {
@@ -35708,128 +35709,6 @@ return (dev == 0) || (dev == 0x40) || (dev == 0x20) || (dev == 0x22) ||
     (dev == 0x69) || (dev == 0x70);
 }
 
-static void mikasa_update_sysboot_pfnmap_args (t_uint64 rpb, t_uint64 arg)
-{
-t_uint64 mem_pages = mikasa_boot_pagelet_count ();
-t_uint64 bitmap_bytes = mikasa_boot_pfnmap_bytes ();
-t_uint64 rpb_pa;
-t_uint64 arg_pa;
-t_uint64 first_free_pagelet = mikasa_apb_first_free_pagelet ();
-t_uint64 low_pagelet = first_free_pagelet != 0 ? first_free_pagelet - 1 : 0;
-t_uint64 filecache_pa = 0;
-t_uint64 filecache_bytes = 0;
-const char *filecache_source = NULL;
-t_bool arg_updated = FALSE;
-
-if (mem_pages == 0)
-    return;
-if ((rpb != 0) && ((rpb & 3) == 0) &&
-    mikasa_boot_arg_to_pa (rpb, &rpb_pa) && ADDR_IS_MEM (rpb_pa + 0x4F)) {
-    WritePL (rpb_pa + 0x44, (uint32) bitmap_bytes);
-    WritePL (rpb_pa + 0x48, (uint32) MIKASA_SYSBOOT_PFNMAP_VA);
-    WritePL (rpb_pa + 0x4C, (uint32) mem_pages);
-    if (ADDR_IS_MEM (rpb_pa + 0xFF))
-        mikasa_write_rpb_memory_descriptors (rpb_pa, mem_pages);
-    sim_debug (MIKASA_DBG_IO, &mikasa_dev,
-        "MIKASA SYSBOOT RPB PFN map updated rpb=%llX pa=%llX map=%llX:%llX pages=%llX\n",
-        (unsigned long long) rpb, (unsigned long long) rpb_pa,
-        ReadPL (rpb_pa + 0x44), ReadPL (rpb_pa + 0x48),
-        (unsigned long long) mem_pages);
-    if (mikasa_trace_layout_stderr_enabled ())
-        fprintf (stderr,
-            "MIKASA LAYOUT rpb-pfnmap rpb=%llX pa=%llX bytes=%08llX "
-            "map=%08llX pages=%08llX low_pagelet=%llX first_free=%llX\n",
-            (unsigned long long) rpb, (unsigned long long) rpb_pa,
-            ReadPL (rpb_pa + 0x44), ReadPL (rpb_pa + 0x48),
-            ReadPL (rpb_pa + 0x4C), (unsigned long long) low_pagelet,
-            (unsigned long long) first_free_pagelet);
-    }
-if (mikasa_boot_arg_to_pa (arg, &arg_pa) && ADDR_IS_MEM (arg_pa + 0x5F) &&
-    (ReadPL (arg_pa) >= 5) && (ReadPL (arg_pa) <= 0x40)) {
-    WritePL (arg_pa + 0x0C, (uint32) low_pagelet);
-    WritePL (arg_pa + 0x10, (uint32) mem_pages);
-    WritePL (arg_pa + 0x14, (uint32) bitmap_bytes);
-    WritePL (arg_pa + 0x18, (uint32) MIKASA_SYSBOOT_PFNMAP_VA);
-    WritePL (arg_pa + 0x5C, (uint32) (mem_pages - 1));
-    filecache_pa = mikasa_boot_handoff_filecache (&filecache_bytes,
-        &filecache_source);
-    if ((filecache_pa != 0) && (filecache_bytes != 0) &&
-        ADDR_IS_MEM (filecache_pa + filecache_bytes - 1)) {
-        WritePL (arg_pa + 0x04, (uint32) filecache_bytes);
-        WritePL (arg_pa + 0x08,
-            mikasa_sysboot_filecache_handoff_va (filecache_pa));
-        }
-    arg_updated = TRUE;
-    sim_debug (MIKASA_DBG_IO, &mikasa_dev,
-        "MIKASA SYSBOOT ARG PFN map updated arg=%llX pa=%llX count=%llu map=%llX:%llX max=%llX filecache=%llX:%llX source=%s\n",
-        (unsigned long long) arg, (unsigned long long) arg_pa,
-        ReadPL (arg_pa), ReadPL (arg_pa + 0x14),
-        ReadPL (arg_pa + 0x18), ReadPL (arg_pa + 0x5C),
-        ReadPL (arg_pa + 0x04), ReadPL (arg_pa + 0x08),
-        filecache_source != NULL ? filecache_source : "none");
-    if (mikasa_trace_layout_stderr_enabled ())
-        fprintf (stderr,
-            "MIKASA LAYOUT arg-pfnmap arg=%llX pa=%llX count=%08llX "
-            "low=%08llX high=%08llX bytes=%08llX map=%08llX max=%08llX "
-            "filecache=%08llX:%08llX source=%s first_free=%llX\n",
-            (unsigned long long) arg, (unsigned long long) arg_pa,
-            ReadPL (arg_pa), ReadPL (arg_pa + 0x0C),
-            ReadPL (arg_pa + 0x10), ReadPL (arg_pa + 0x14),
-            ReadPL (arg_pa + 0x18), ReadPL (arg_pa + 0x5C),
-            ReadPL (arg_pa + 0x04), ReadPL (arg_pa + 0x08),
-            filecache_source != NULL ? filecache_source : "none",
-            (unsigned long long) first_free_pagelet);
-    }
-if (!arg_updated) {
-    t_uint64 scan_limit = MEMSIZE < 0x01000000 ? MEMSIZE : 0x01000000;
-
-    for (arg_pa = 0; (arg_pa + 0x5F) < scan_limit; arg_pa += 4) {
-        uint32 count = ReadPL (arg_pa);
-        uint32 old_bytes = ReadPL (arg_pa + 0x14);
-        uint32 old_map = ReadPL (arg_pa + 0x18);
-        uint32 high_pfn = ReadPL (arg_pa + 0x10);
-
-        if ((mikasa_boot_secondary_base_pa != 0) &&
-            (arg_pa >= mikasa_boot_secondary_base_pa) &&
-            (arg_pa < (mikasa_boot_secondary_base_pa +
-            mikasa_boot_reserved_size)))
-            continue;
-        if ((count < 5) || (count > 0x40) ||
-            (old_bytes != (uint32) bitmap_bytes) ||
-            ((old_map != (uint32) MIKASA_APB_PFNMAP_PA) &&
-            (old_map != (uint32) MIKASA_APB_PFNMAP_VA) &&
-            (old_map != (uint32) MIKASA_SYSBOOT_PFNMAP_VA) &&
-            (old_map != 0x00246000u) &&
-            (old_map != 0x00284000u)) ||
-            ((old_map != (uint32) MIKASA_SYSBOOT_PFNMAP_VA) &&
-            !ADDR_IS_MEM (((t_uint64) old_map) + bitmap_bytes - 1)) ||
-            ((high_pfn != 0) && (high_pfn >= mem_pages)))
-            continue;
-        WritePL (arg_pa + 0x0C, (uint32) low_pagelet);
-        WritePL (arg_pa + 0x10, (uint32) mem_pages);
-        WritePL (arg_pa + 0x14, (uint32) bitmap_bytes);
-        WritePL (arg_pa + 0x18, (uint32) MIKASA_SYSBOOT_PFNMAP_VA);
-        WritePL (arg_pa + 0x5C, (uint32) (mem_pages - 1));
-        filecache_pa = mikasa_boot_handoff_filecache (&filecache_bytes,
-            &filecache_source);
-        if ((filecache_pa != 0) && (filecache_bytes != 0) &&
-            ADDR_IS_MEM (filecache_pa + filecache_bytes - 1)) {
-            WritePL (arg_pa + 0x04, (uint32) filecache_bytes);
-            WritePL (arg_pa + 0x08,
-                mikasa_sysboot_filecache_handoff_va (filecache_pa));
-            }
-        sim_debug (MIKASA_DBG_IO, &mikasa_dev,
-            "MIKASA SYSBOOT ARG PFN map scanned pa=%llX count=%u old=%X:%X new=%llX:%llX filecache=%llX:%llX source=%s\n",
-            (unsigned long long) arg_pa, count, old_bytes, old_map,
-            ReadPL (arg_pa + 0x14), ReadPL (arg_pa + 0x18),
-            ReadPL (arg_pa + 0x04), ReadPL (arg_pa + 0x08),
-            filecache_source != NULL ? filecache_source : "none");
-        break;
-        }
-    }
-return;
-}
-
 static uint32 mikasa_sysboot_boot_flags_from_osflags (uint32 osflags)
 {
 return osflags;
@@ -38220,14 +38099,11 @@ if (direct_pa_mode && (addr == 0) && (done >= MIKASA_PAGE_SIZE)) {
     if (!mikasa_init_apb_pfnmap ())
         sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
             "APB PFN map initialization skipped\n");
-    else {
-        mikasa_sysboot_args_synced = FALSE;
-        mikasa_sysboot_handoff_args_valid = FALSE;
-        mikasa_sysboot_handoff_rpb_va = 0;
-        mikasa_sysboot_handoff_arg_va = 0;
-        mikasa_update_sysboot_pfnmap_args (R[11], R[12]);
-        mikasa_update_sysboot_pfnmap_args (0, R[17]);
-        }
+    /* APB still owns its stack during READ. The SYSBOOT handoff supplies
+       the RPB and argument addresses once they are ready to update. */
+    mikasa_sysboot_handoff_args_valid = FALSE;
+    mikasa_sysboot_handoff_rpb_va = 0;
+    mikasa_sysboot_handoff_arg_va = 0;
     if (!mikasa_init_sysboot_allocmap ())
         sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
             "SYSBOOT allocmap initialization skipped\n");
@@ -46721,7 +46597,6 @@ mikasa_apb_zero_load_pa = 0;
 mikasa_apb_zero_load_size = 0;
 memset (mikasa_sysboot_low_image_page_copied, 0,
     sizeof (mikasa_sysboot_low_image_page_copied));
-mikasa_sysboot_args_synced = FALSE;
 mikasa_sysboot_secboot_seen = FALSE;
 mikasa_sysboot_runtime_message_seen = FALSE;
 mikasa_sysboot_xdelta_proceed_seen = FALSE;
@@ -46923,7 +46798,6 @@ mikasa_boot_secondary_base_pa = 0;
 mikasa_boot_secondary_free_pa = 0;
 mikasa_apb_zero_load_pa = 0;
 mikasa_apb_zero_load_size = 0;
-mikasa_sysboot_args_synced = FALSE;
 mikasa_sysboot_secboot_seen = FALSE;
 mikasa_sysboot_runtime_message_seen = FALSE;
 mikasa_sysboot_xdelta_proceed_seen = FALSE;
