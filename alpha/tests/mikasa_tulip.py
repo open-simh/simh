@@ -165,8 +165,8 @@ def run():
                 cmd('step 2')
                 assert examine('r7') & 0x10045 == 0
                 assert examine('mikasa irqsmm') & 0x1 == 0
-                # Deliver a level-triggered interrupt through the VMS SCB.
-                # Hold IPL 20 while stopping TX, then lower IPL to release INTA.
+                # Stop TX at IPL 20. Both CSR7 enables are required to assert
+                # INTA, even when the stop event is visible in CSR5.
                 cmd('dep mikasa paldapb 1')
                 cmd('dep -l 11F0 A')  # SWPPAL with a VMS PCB
                 cmd('dep r16 0')
@@ -182,14 +182,20 @@ def run():
                 deposit(0x1800, struct.pack('<I', 0xc3ffffff))
                 cmd('dep r30 8000')
                 cmd('dep r16 14')
-                cmd('dep r10 8002')  # abnormal interrupt and TX stopped
+                cmd('dep r10 2')     # TX stopped only
+                cmd('dep r11 8002')  # abnormal summary and TX stopped
                 irq_program = (0x0f, mem(0x2c, 31, 2, 0x30),
-                               mem(0x2c, 10, 2, 0x38), 0x0f, 0xc3ffffff)
-                deposit(0x1200, struct.pack('<5I', *irq_program))
+                               mem(0x2c, 10, 2, 0x38), mem(0x28, 7, 2, 0x28),
+                               mem(0x2c, 11, 2, 0x38), 0x0f, 0xc3ffffff)
+                deposit(0x1200, struct.pack('<7I', *irq_program))
                 cmd('dep pc 1200')
-                cmd('step 3')
-                assert examine('pc') == 0x120c
+                cmd('step 4')
+                assert examine('pc') == 0x1210
+                assert examine('r7') & 0x8002 == 0x8002
+                assert examine('mikasa irqsmm') & 1 == 0
+                cmd('step 1')
                 assert examine('mikasa irqsmm') & 1
+                # Lower IPL to deliver the level-triggered VMS SCB interrupt.
                 cmd('dep r16 7')
                 cmd('step 6')
                 assert examine('pc') == 0x1800

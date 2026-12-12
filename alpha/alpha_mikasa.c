@@ -930,15 +930,13 @@ return enabled != 0;
 #define MIKASA_TULIP_STS_TXINTR     0x00000001u
 #define MIKASA_TULIP_STS_TXNOBUF    0x00000004u
 #define MIKASA_TULIP_STS_W1C        0x0001FFFFu
-#define MIKASA_TULIP_STS_IRQS       (MIKASA_TULIP_STS_NORMAL | \
-                                      MIKASA_TULIP_STS_ABNORMAL | \
-                                      MIKASA_TULIP_STS_RXNOBUF | \
-                                      MIKASA_TULIP_STS_RXINTR | \
+#define MIKASA_TULIP_NORMAL_CAUSES  (MIKASA_TULIP_STS_RXINTR | \
+                                     MIKASA_TULIP_STS_TXINTR | \
+                                     MIKASA_TULIP_STS_TXNOBUF)
+#define MIKASA_TULIP_ABNORMAL_CAUSES (MIKASA_TULIP_STS_RXNOBUF | \
                                       MIKASA_TULIP_STS_RXSTOPPED | \
                                       MIKASA_TULIP_STS_TXSTOPPED | \
-                                      MIKASA_TULIP_STS_DMAERR | \
-                                      MIKASA_TULIP_STS_TXINTR | \
-                                      MIKASA_TULIP_STS_TXNOBUF)
+                                      MIKASA_TULIP_STS_DMAERR)
 #define MIKASA_TULIP_CMD_TXRUN      0x00002000u
 #define MIKASA_TULIP_CMD_LOOPMASK   0x00000C00u
 #define MIKASA_TULIP_CMD_LOOPBACK   0x00000400u
@@ -4588,8 +4586,11 @@ static void mikasa_tulip_update_irq (void)
 {
 uint32 status = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_STATUS);
 uint32 intr = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_INTR);
+uint32 pending = status & intr;
 
-if ((status & intr & MIKASA_TULIP_STS_IRQS) != 0)
+/* CSR7 requires both the event enable and its summary enable. */
+if (((intr & MIKASA_TULIP_STS_NORMAL) && (pending & MIKASA_TULIP_NORMAL_CAUSES)) ||
+    ((intr & MIKASA_TULIP_STS_ABNORMAL) && (pending & MIKASA_TULIP_ABNORMAL_CAUSES)))
     mikasa_irq_summary |= MIKASA_TULIP_INTBIT;
 else
     mikasa_irq_summary &= ~MIKASA_TULIP_INTBIT;
