@@ -1,5 +1,6 @@
 /* DEC 3000/300X CXTurbo control registers. System Programmer's Manual, ch. 6. */
 #include "alpha_defs.h"
+#include "alpha_m400.h"
 #include "../VAX/vax_lk.h"
 #include "../VAX/vax_vs.h"
 
@@ -8,12 +9,16 @@
 #define SFB_VRAM_SIZE 0x200000u
 #define SFB_TC_HZ 25000000u
 #define SFB_PIXEL_HZ 130808000u
+#define HX_ROM_CAPACITY 0x20000u
+#define HX_ROM_HEADER 0xf8u
 
 static uint32 sfb_regs[32];
 static uint32 vram[SFB_VRAM_SIZE / 4];
 static t_uint64 copy_residue;
 static uint32 copy_low;
 static t_bool copy_source;
+static uint8 *hx_rom;
+static uint32 hx_output[2];
 
 static double count_start;
 
@@ -28,6 +33,7 @@ static VID_DISPLAY *screen;
 static UNIT *display_unit;
 static t_bool dirty;
 static uint8 cmap[256][3], pixel_mask;
+static uint8 dac_command2, dac_test;
 static uint16 dac_address;
 static unsigned dac_component;
 
@@ -40,6 +46,52 @@ static uint8 dac_byte (uint8 *reg, uint8 value, t_bool write)
         dirty = TRUE;
         }
     return *reg;
+}
+
+static void sfb_cursor_position (int *x, int *y)
+{
+    uint32 h = sfb_regs[0x64 / 4], v = sfb_regs[0x68 / 4];
+
+    *x = cursor_regs[1] | ((cursor_regs[2] & 15) << 8);
+    *y = cursor_regs[3] | ((cursor_regs[4] & 15) << 8);
+    if (*x & 2048) *x -= 4096;
+    if (*y & 2048) *y -= 4096;
+    *x -= 4 * (int)(((h >> 14) & 127) + ((h >> 21) & 127)) - 24;
+    *y -= (int)(((v >> 11) & 31) + ((v >> 16) & 63) + ((v >> 22) & 63)) - 1;
+}
+
+/* Bt459 test-register comparator. Sample the palette at the cursor's
+   left edge and use the nominal voltages for a terminated monitor. The
+   data book's video output tables give the pedestal and sync currents. */
+static uint8 sfb_dac_test_read (void)
+{
+    uint32 width = (sfb_regs[0x64 / 4] & 511) * 4;
+    uint32 height = sfb_regs[0x68 / 4] & 2047;
+    int x, y, red = 0, green = 0, blue = 0;
+    t_bool setup = (dac_command2 & 0x40) != 0;
+    t_bool greater;
+
+    sfb_cursor_position (&x, &y);
+    if (sfb_regs[0x70 / 4] && (unsigned)x < width && (unsigned)y < height) {
+        uint32 pos = (sfb_regs[0x6c / 4] * 4096 + y * width + x) & (SFB_VRAM_SIZE - 1);
+        uint8 index = (vram[pos / 4] >> (8 * (pos & 3))) & pixel_mask;
+        int span = setup ? 660 : 698;
+        int pedestal = setup ? 54 : 0;
+
+        red = pedestal + cmap[index][0] * span / 255;
+        green = pedestal + cmap[index][1] * span / 255;
+        blue = pedestal + cmap[index][2] * span / 255;
+        }
+    if (dac_command2 & 0x80)
+        green += setup ? 286 : 302;
+    switch (dac_test & 0xf0) {
+        case 0xa0: greater = red > blue; break;
+        case 0x90: greater = red > 145; break;
+        case 0x60: greater = green > blue; break;
+        case 0x50: greater = green > 145; break;
+        default: greater = FALSE; break;
+        }
+    return dac_test | (greater ? 8 : 0);
 }
 
 /* Bt459 address and color ports (manual 6.5). Color data advances
@@ -67,8 +119,18 @@ static uint8 sfb_dac (uint32 port, uint8 value, t_bool write)
                 value = dac_byte (&cursor_regs[dac_address - 0x300], value, write);
             else if (dac_address >= 0x400 && dac_address <= 0x7ff)
                 value = dac_byte (&cursor_ram[dac_address - 0x400], value, write);
+            else if (dac_address == 0x203) {
+                if (write)
+                    dac_command2 = value;
+                value = dac_command2;
+                }
             else if (dac_address == 0x204)
                 value = dac_byte (&pixel_mask, value, write);
+            else if (dac_address == 0x20b) {
+                if (write)
+                    dac_test = value & ~8u;
+                value = sfb_dac_test_read ();
+                }
             else
                 value = dac_address == 0x200 ? 0x4a : 0;
             dac_address++;
@@ -92,17 +154,12 @@ static uint8 sfb_dac (uint32 port, uint8 value, t_bool write)
    coordinates include the blanking intervals and the HX pipeline delay. */
 static void draw_cursor (uint32 *pixels)
 {
-    uint32 h = sfb_regs[0x64 / 4], v = sfb_regs[0x68 / 4], rgb[3];
-    int x0 = cursor_regs[1] | ((cursor_regs[2] & 15) << 8);
-    int y0 = cursor_regs[3] | ((cursor_regs[4] & 15) << 8);
+    uint32 rgb[3];
     unsigned planes = cursor_regs[0] >> 6;
-    int x, y;
+    int x, y, x0, y0;
     if (!planes)
         return;
-    if (x0 & 2048) x0 -= 4096;
-    if (y0 & 2048) y0 -= 4096;
-    x0 -= 4 * (int)(((h >> 14) & 127) + ((h >> 21) & 127)) - 24;
-    y0 -= (int)(((v >> 11) & 31) + ((v >> 16) & 63) + ((v >> 22) & 63)) - 1;
+    sfb_cursor_position (&x0, &y0);
     for (x = 0; x < 3; x++)
         rgb[x] = vid_map_rgb_window (screen, cursor_colors[x][0],
                                      cursor_colors[x][1], cursor_colors[x][2]);
@@ -162,9 +219,10 @@ t_stat m300x_set_display (UNIT *uptr, int32 enable, CONST char *cptr, void *desc
     if (cptr && *cptr)
         return SCPE_ARG;
     if (enable && !screen) {
-        if (cpu_model != ALPHA_PLATFORM_M300X)
-            return sim_messagef (SCPE_ARG, "Select DEC3000-M300X first\n");
-        status = vid_open_window (&screen, &m300x_dev, "CXTurbo", SFB_WIDTH,
+        if (cpu_model != ALPHA_PLATFORM_M300X && !(alpha_cpu_is_m400 () && hx_rom))
+            return sim_messagef (SCPE_ARG, "Select DEC3000-M300X or load a Model 400 HX ROM first\n");
+        status = vid_open_window (&screen, &m300x_dev,
+                                  alpha_cpu_is_m400 () ? "PMAGB-BA HX" : "CXTurbo", SFB_WIDTH,
                                   SFB_HEIGHT, SIM_VID_INPUTCAPTURED);
         if (status != SCPE_OK)
             return status;
@@ -176,6 +234,52 @@ t_stat m300x_set_display (UNIT *uptr, int32 enable, CONST char *cptr, void *desc
         vid_close_window (screen);
         screen = NULL;
         }
+    return SCPE_OK;
+}
+
+t_stat m400_set_hxrom (UNIT *uptr, int32 enable, CONST char *cptr, void *desc)
+{
+    static const uint8 signature[] = { 1, 4, 16, 1, 0x55, 0, 0xaa, 0xff };
+    FILE *file;
+    uint8 *image;
+    size_t size;
+    int extra;
+
+    if (!enable) {
+        if (alpha_cpu_is_m400 ())
+            m300x_set_display (uptr, 0, NULL, NULL);
+        free (hx_rom);
+        hx_rom = NULL;
+        if (alpha_cpu_is_m400 ()) {
+            if (scan_unit)
+                sim_cancel (scan_unit);
+            m400_hx_irq (FALSE);
+            }
+        return SCPE_OK;
+        }
+    if (!alpha_cpu_is_m400 () || !cptr || !*cptr)
+        return SCPE_ARG;
+    file = sim_fopen (cptr, "rb");
+    if (!file)
+        return SCPE_OPENERR;
+    image = (uint8 *)malloc (HX_ROM_CAPACITY);
+    if (!image) {
+        fclose (file);
+        return SCPE_MEM;
+        }
+    memset (image, 0xff, HX_ROM_CAPACITY);
+    size = fread (image, 1, HX_ROM_CAPACITY, file);
+    extra = fgetc (file);
+    if (ferror (file) || extra != EOF || size < HX_ROM_HEADER + 36 ||
+        memcmp (image + HX_ROM_HEADER, signature, sizeof (signature)) ||
+        memcmp (image + HX_ROM_HEADER + 24, "PMAGB-BA", 8)) {
+        fclose (file);
+        free (image);
+        return sim_messagef (SCPE_FMT, "Expected a packed PMAGB-BA option ROM\n");
+        }
+    fclose (file);
+    free (hx_rom);
+    hx_rom = image;
     return SCPE_OK;
 }
 
@@ -209,13 +313,14 @@ t_stat m300x_sfb_vblank (UNIT *uptr)
 void m300x_sfb_reset (UNIT *uptr, UNIT *display)
 {
     display_unit = display;
-    if (screen && cpu_model != ALPHA_PLATFORM_M300X)
+    if (screen && cpu_model != ALPHA_PLATFORM_M300X && !(alpha_cpu_is_m400 () && hx_rom))
         m300x_set_display (display, 0, NULL, NULL);
     memset (cursor_regs, 0, sizeof (cursor_regs));
     memset (cursor_ram, 0, sizeof (cursor_ram));
     memset (cursor_colors, 0, sizeof (cursor_colors));
     memset (cmap, 0, sizeof (cmap));
     pixel_mask = 0xff;
+    dac_command2 = dac_test = 0;
     dac_address = dac_component = 0;
     dirty = TRUE;
     if (screen)
@@ -228,6 +333,7 @@ void m300x_sfb_reset (UNIT *uptr, UNIT *display)
     memset (sfb_regs, 0, sizeof (sfb_regs));
     sfb_regs[0x2c / 4] = M32;           /* PixelMask */
     count_start = sim_gtime ();
+    memset (hx_output, 0, sizeof (hx_output));
 }
 
 static void sfb_line (uint32 address, uint32 pattern);
@@ -271,13 +377,15 @@ static t_bool sfb_register (uint32 offset, uint32 *data, t_bool write)
                 *data = 0;
             return TRUE;
         case 0x4c: case 0x54:
-            if (write && (sfb_regs[0x30 / 4] & 3) == 2) {
+            if (write && (sfb_regs[0x30 / 4] & 3) == 2)
                 sfb_line (sfb_regs[0x3c / 4], *data);
-                return TRUE;
-                }
-            return FALSE;
+            if (!write)
+                *data = 0;
+            return TRUE;
         case 0x5c:
-            return FALSE;                         /* drawing commands / reserved */
+            if (!write)
+                *data = 0;
+            return TRUE;
         case 0x60: mask = 0x3ff; break;           /* VRAM refresh interval */
         case 0x64: case 0x68: mask = 0xfffffff; break;
         case 0x6c: mask = 0x1ff; break;           /* scanout base row */
@@ -514,5 +622,51 @@ t_bool m300x_sfb_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool wri
             hi ^= sfb_readback_xor (offset + 4);
         *value = lo | ((t_uint64)hi << 32);
         }
+    return handled;
+}
+
+/* Model 400 physical connector 0 uses TC slot 3. Sparse cycles expose one
+   longword and encode disabled byte lanes in the high longword. */
+t_bool m400_hx_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool write)
+{
+    t_uint64 offset, word = write ? (uint32)*value : 0;
+    t_bool sparse, handled;
+
+    if (!hx_rom || pa < M400_HX_SLOT || pa >= M400_HX_SLOT + 0x14000000u)
+        return FALSE;
+    offset = pa - M400_HX_SLOT;
+    sparse = (offset & 0x10000000u) != 0;
+    if (length != L_LONG && !(sparse && length == L_QUAD))
+        return FALSE;
+    if (sparse) {
+        if (offset & 7)
+            return FALSE;
+        offset = (offset - 0x10000000u) >> 1;
+        }
+    if (offset >= 0x2000000u || (offset & 3))
+        return FALSE;
+    if (offset < 4 * HX_ROM_CAPACITY) {
+        word = hx_rom[offset >> 2];
+        handled = TRUE;
+        }
+    else if (offset >= 0x140000 && offset < 0x1c0000) {
+        /* HX has two output ports between the ASIC and the RAMDAC. */
+        uint32 *output = &hx_output[(offset - 0x140000) >> 18];
+        if (write)
+            *output = (uint32)word;
+        else
+            word = *output;
+        handled = TRUE;
+        }
+    else {
+        if (write && length == L_QUAD) {
+            uint32 disabled = (uint32)(*value >> 32) & 15;
+            if (disabled == 15 || (offset >= 0x1c0000 && offset < 0x200000 && (disabled & 1)))
+                return TRUE;
+            }
+        handled = m300x_sfb_access (SFB_SLOT + offset, L_LONG, &word, write);
+        }
+    if (handled && !write)
+        *value = length == L_QUAD ? word | (word << 32) : word;
     return handled;
 }

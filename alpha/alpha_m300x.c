@@ -437,6 +437,10 @@ if (cpu_model == ALPHA_PLATFORM_M300X && (m300x_io_status () & imr))
 
 void m300x_sfb_irq (t_bool active)
 {
+if (alpha_cpu_is_m400 ()) {
+    m400_hx_irq (active);
+    return;
+    }
 /* CXTurbo drives bit 2 of the Model 300 TC interrupt register. */
 if (active && cpu_model == ALPHA_PLATFORM_M300X) {
     ir |= 4;
@@ -1435,7 +1439,7 @@ return SCPE_OK;
 
 static uint32 m400_requests (void)
 {
-return (m300x_tcds_irq () ? 0x40 : 0) | ((m300x_io_status () & imr) ? 0x80 : 0) |
+return m400_hx_request () | (m300x_tcds_irq () ? 0x40 : 0) | ((m300x_io_status () & imr) ? 0x80 : 0) |
     (sim_is_active (&m300x_unit[M400_TC_RESET_UNIT]) ? M400_TC_RESET_ACTIVE : 0);
 }
 
@@ -1449,6 +1453,8 @@ if (alpha_cpu_is_m400 () && length == L_QUAD && !sparse_address (pa)) {
     return lo_ok || hi_ok;
     }
 if (alpha_cpu_is_m400 () && m400_tc_access (pa, length, value, FALSE, m400_requests ()))
+    return TRUE;
+if (alpha_cpu_is_m400 () && m400_hx_access (pa, length, value, FALSE))
     return TRUE;
 if (alpha_cpu_is_m400 () && !m400_peripheral_address (&pa)) {
     m400_option_timeout (pa);
@@ -1480,6 +1486,10 @@ if (alpha_cpu_is_m400 () && length == L_QUAD && !sparse_address (pa)) {
     }
 if (alpha_cpu_is_m400 () && m400_tc_access (pa, length, &value, TRUE, 0))
     return TRUE;
+if (alpha_cpu_is_m400 () && m400_hx_access (pa, length, &value, TRUE)) {
+    lock_flag = 0;
+    return TRUE;
+    }
 if (alpha_cpu_is_m400 () && !m400_peripheral_address (&pa)) {
     m400_option_timeout (pa);
     return FALSE;
@@ -1774,8 +1784,11 @@ static REG m300x_reg[] = {
     };
 
 static MTAB m300x_mod[] = {
-    { MTAB_XTD | MTAB_VDV, 1, NULL, "DISPLAY", m300x_set_display, NULL, NULL, "open CXTurbo window" },
-    { MTAB_XTD | MTAB_VDV, 0, NULL, "NODISPLAY", m300x_set_display, NULL, NULL, "close CXTurbo window" },
+    { MTAB_XTD | MTAB_VDV, 1, NULL, "DISPLAY", m300x_set_display, NULL, NULL, "open the workstation display window" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NODISPLAY", m300x_set_display, NULL, NULL, "close the workstation display window" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 1, NULL, "HXROM", m400_set_hxrom, NULL, NULL,
+      "load the packed PMAGB-BA option ROM for a Model 400" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOHXROM", m400_set_hxrom, NULL, NULL, "remove the Model 400 graphics option" },
     { 0 }
     };
 
