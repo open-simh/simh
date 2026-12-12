@@ -140,6 +140,7 @@ typedef struct {
     } ALPHA_CPU_PROFILE;
 
 #define MIKASA_CLOCK_TMR 0
+#define M300X_CLOCK_TMR 0
 void mikasa_idle (t_bool respect_ipl);
 extern t_bool mikasa_reference_boot_active;
 void mikasa_refresh_trace_flags (void);

@@ -112,7 +112,6 @@ static double rtc_second, rtc_periodic;
    scheduled with the calibrated SIMH timer (sim_rtcn_calb) and the cycle
    counter step is set so that PCC advances at the CPU frequency in real
    time. */
-#define M300X_CLOCK_TMR 0
 t_uint64 m300x_pcc_step = 0;
 static t_bool m300x_rt = FALSE;
 static time_t rt_last_sec;
@@ -1537,6 +1536,22 @@ m300x_reset_io ();
 sim_cancel (&m300x_unit[M400_TC_RESET_UNIT]);
 sim_cancel (&m300x_unit[0]);
 m300x_rt = (getenv ("ALPHA_M300X_FIXED") == NULL);   /* guest time follows host time, as on the Mikasa */
+/* The calibrated RTC and recurring input polls can service their normal
+   deadlines after the host CPU sleeps. Fixed instruction timing stays
+   independent of the host. */
+if (m300x_rt) {
+    m300x_unit[0].flags |= UNIT_IDLE;
+    m300x_unit[2].flags |= UNIT_IDLE;
+    m300x_unit[4].flags |= UNIT_IDLE;
+    m300x_unit[5].flags |= UNIT_IDLE;
+    }
+else {
+    m300x_unit[0].flags &= ~UNIT_IDLE;
+    m300x_unit[2].flags &= ~UNIT_IDLE;
+    m300x_unit[4].flags &= ~UNIT_IDLE;
+    m300x_unit[5].flags &= ~UNIT_IDLE;
+    }
+
 m300x_pcc_step = 0;
 alpha_pcc_update_add ();
 m300x_ioctl_irq ();

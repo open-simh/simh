@@ -559,7 +559,7 @@ REG cpu_reg[] = {
 
 MTAB cpu_mod[] = {
     { MTAB_XTD|MTAB_VDV, 0, "IDLE", "IDLE", &sim_set_idle, &sim_show_idle,
-      NULL, "Enable Mikasa wait-for-interrupt and OpenVMS idle detection" },
+      NULL, "Enable wait-for-interrupt and OpenVMS scheduler idle detection" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOIDLE", &sim_clr_idle, NULL,
       NULL, "Disable idle detection" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR|MTAB_NMO|MTAB_SHP, 0, "CACHE", "CACHE",
@@ -619,32 +619,97 @@ DEVICE cpu_dev = {
     NULL, &cpu_set_size, NULL
     };
 
-/* Sleeping advances the free-running counter at the same rate as execution. */
-static void mikasa_advance_pcc (uint32 intervals)
+static void alpha_idle (uint32 timer, t_bool respect_ipl)
 {
-if (mikasa_pcc_step) {
-    t_uint64 cycles = mikasa_pcc_step * intervals + mikasa_pcc_fraction;
-    PCC_L += (uint32)(cycles >> 32);
-    mikasa_pcc_fraction = (uint32)cycles;
+if (sim_idle_enab && !sim_step && !pal_eval_intr (respect_ipl)) {
+    int32 skipped = sim_idle_until_event (timer);
+    /* Preserve the free-running counter, including its fractional part. */
+    if (skipped > 0)
+        alpha_pcc_fx.q += alpha_pcc_add * (uint32)skipped;
     }
-else
-    PCC_L += intervals * (mikasa_scc_scale ? mikasa_scc_scale : 1);
 }
 
 void mikasa_idle (t_bool respect_ipl)
 {
-if (sim_idle_enab && !sim_step && !pal_eval_intr (respect_ipl)) {
-    int32 skipped = sim_idle_until_event (MIKASA_CLOCK_TMR);
-    if (pcc_enb && skipped > 0)
-        mikasa_advance_pcc ((uint32)skipped);
-    }
+alpha_idle (MIKASA_CLOCK_TMR, respect_ipl);
 }
 
-/* SCH$IDLE on V6.2 calls the idle hook before branching back. On V7.3
-   the taken BNE after the idle mask test goes straight back to polling. */
+extern t_uint64 m300x_pcc_step;
+
+static void alpha_vms_idle (void)
+{
+/* The fixed-clock mode schedules time in guest instructions. */
+if (cpu_model == ALPHA_PLATFORM_M300X && m300x_pcc_step == 0)
+    return;
+alpha_idle (cpu_model == ALPHA_PLATFORM_M300X ? M300X_CLOCK_TMR :
+    MIKASA_CLOCK_TMR, TRUE);
+}
+
+/* SCH$IDLE on these releases calls the idle hook before branching back.
+   The final V7.3 forms branch directly after testing the idle mask. */
 static const uint32 vms62_idle_prefix[] = {
     0xa2ee1750, 0x47ff0419, 0x46e50011, 0xe6200031,
     0xa74d0048, 0xa76d0050, 0x6b5a4000
+    };
+static const uint32 vms70_idle_prefix[] = {
+    0xa2ee1740, 0x47ff0419, 0x46e50011, 0xe6200031,
+    0xa74d0080, 0xa76d0088, 0x6b5a4000
+    };
+static const uint32 vms71_idle_prefix[] = {
+    0xa2ee1740, 0x233f0000, 0x46e50011, 0xe620009a,
+    0xa74d0080, 0xa76d0088, 0x6b5a4000, 0x47fe041e
+    };
+static const uint32 vms72_idle_prefix[] = {
+    0xa37c1710, 0x47650011, 0xe620000a, 0xa74d0070,
+    0xa76d0078, 0x6b5a4000
+    };
+
+static SIM_INLINE t_bool vms_idle_hook_branch (uint32 word)
+{
+return word == 0xc3ffff78 || word == 0xc3ffff76 ||
+    word == 0xc3ffff6b || word == 0xc3ffff41;
+}
+
+static SIM_INLINE t_bool vms_idle_mask_branch (uint32 word)
+{
+return word == 0xf63fff79 || word == 0xf63fff89 || word == 0xf63fff8a ||
+    word == 0xf63fff98 || word == 0xf63fff9e || word == 0xf63fffb4 ||
+    word == 0xf61fffef;
+}
+
+/* V8.3 returns to polling when the run queue points to itself.
+   V8.4 also requires the local CPU's idle bit and a clear wakeup flag. */
+#define VMS_IDLE_BEQ  0xe65ffe61u
+#define VMS_IDLE_BLBC 0xe35fff7bu
+#define VMS_IDLE_BLBS 0xf39fffe8u
+
+static const uint32 vms731_idle_prefix[] = {
+    0xf2200224, 0xa74dfeb0, 0xa31a16f8, 0x47050011
+    };
+static const uint32 vms732_idle_prefix[] = {
+    0xa70dfec8, 0xa2f816f8, 0x46e50011, 0x43f10011
+    };
+static const uint32 vms82_idle_prefix[] = {
+    0xa78dff48, 0xa37c5458, 0x47650011, 0x43f10011
+    };
+static const uint32 vms83_idle_prefix[] = {
+    0xa78dff40, 0xa25c2178, 0xf25ffe65, 0xa2dc2cc8, 0x201c2cc8, 0x42c00532
+    };
+static const uint32 vms84_idle_prefix[] = {
+    0xa78f5468, 0x47e03416, 0x4ac50738, 0x47980018, 0xe7000023,
+    0xa76d0080, 0xa35b0000, 0x2ffe0000
+    };
+
+/* Early OpenVMS AXP checks the idle bit in a byte or longword mask. */
+static const uint32 vms10_idle_prefix[] = {
+    0x48207798, 0x232e13d0, 0x43380017, 0x4420f016,
+    0x2f170000, 0x4b1700d8, 0x4b16069c
+    };
+static const uint32 vms151_idle_prefix[] = {
+    0x42fc0530, 0xea000054, 0xa36e16a8, 0x47610010
+    };
+static const uint32 vms61_idle_prefix[] = {
+    0xa38e2258, 0xf7800048, 0xa36e1750, 0x47650011
     };
 static const uint32 vms73_idle_prefix_8a[] = {
     0x40190059, 0xa3190000, 0xf7000203, 0xa22e2900,
@@ -656,14 +721,16 @@ static const uint32 vms73_idle_prefix_89[] = {
     0xa2ee1700, 0x46e50011
     };
 
-/* Inspect only the already fetched kernel page, regardless of load address. */
-static t_bool mikasa_vms_idle_branch (t_uint64 pc, const uint32 *prefix, size_t bytes)
+/* Inspect only the already fetched kernel page, regardless of load address.
+   DEC 3000 runs the guest PALcode and does not set the simulated PAL type. */
+static t_bool alpha_vms_idle_branch (t_uint64 pc, const uint32 *prefix, size_t bytes)
 {
 t_uint64 pa;
 size_t i;
 
-if (cpu_model != ALPHA_PLATFORM_MIKASA || pal_type != PAL_VMS || pal_mode ||
-    itlb_cm != MODE_K || R[5] != 1 || VA_GETOFF (pc) < bytes)
+if ((cpu_model != ALPHA_PLATFORM_MIKASA && cpu_model != ALPHA_PLATFORM_M300X) ||
+    (cpu_model == ALPHA_PLATFORM_MIKASA && pal_type != PAL_VMS) ||
+    pal_mode || itlb_cm != MODE_K || VA_GETOFF (pc) < bytes)
     return FALSE;
 pa = trans_i (pc);
 if (!ADDR_IS_MEM (pa))
@@ -672,6 +739,28 @@ for (i = 0; i < bytes / sizeof (prefix[0]); ++i)
     if (ReadPL (pa - bytes + i * 4) != prefix[i])
         return FALSE;
 return TRUE;
+}
+
+static t_bool vms_idle_hook_return (t_uint64 pc, uint32 word)
+{
+if (R[5] != 1)
+    return FALSE;
+switch (word) {
+    case 0xc3ffff78:
+        return R[26] == pc &&
+            alpha_vms_idle_branch (pc, vms62_idle_prefix, sizeof (vms62_idle_prefix));
+    case 0xc3ffff76:
+        return R[26] == pc && R[17] == 1 && (R[23] & 1) &&
+            alpha_vms_idle_branch (pc, vms70_idle_prefix, sizeof (vms70_idle_prefix));
+    case 0xc3ffff6b:
+        /* V7.1 and V7.1-2 execute BIS R31,R30,R30 after the return. */
+        return R[26] == pc - 4 && R[17] == 1 && (R[23] & 1) &&
+            alpha_vms_idle_branch (pc, vms71_idle_prefix, sizeof (vms71_idle_prefix));
+    case 0xc3ffff41:
+        return R[26] == pc && R[17] == 1 &&
+            alpha_vms_idle_branch (pc, vms72_idle_prefix, sizeof (vms72_idle_prefix));
+    }
+return FALSE;
 }
 
 /* Optional instruction diagnostics run only when requested at the console. */
@@ -1107,8 +1196,6 @@ return res;
    word if set, otherwise SCCSCALE (at least 1) cycles; other models add 1
    cycle.  Adding n << 32 to the word adds n to PCC_L modulo 2^32 and
    leaves the fraction unchanged. */
-
-extern t_uint64 m300x_pcc_step;
 
 void alpha_pcc_update_add (void)
 {
@@ -2093,15 +2180,18 @@ switch (op) {
         return jit_opr_ok (op, I_GETIFNC (w));
     case OP_LDA: case OP_LDAH: case OP_LDQ_U: case OP_LDL: case OP_LDQ:
         return TRUE;
-    case OP_BLBC: case OP_BEQ: case OP_BLT: case OP_BLE:
-    case OP_BLBS: case OP_BGE: case OP_BGT:
+    case OP_BLBC: return w != VMS_IDLE_BLBC;
+    case OP_BEQ:  return w != VMS_IDLE_BEQ;
+    case OP_BLT: case OP_BLE:
+    case OP_BLBS: return w != VMS_IDLE_BLBS;
+    case OP_BGE: case OP_BGT:
         return TRUE;
     case OP_BNE:                                        /* not the idle ones */
-        return (w != 0xf63fff8a) && (w != 0xf63fff89);
+        return !vms_idle_mask_branch (w);
     case OP_STL: case OP_STQ: case OP_STQ_U: case OP_JMP:
         return TRUE;
     case OP_BR: case OP_BSR:                            /* not the idle one */
-        return (w != 0xc3ffff78);
+        return !vms_idle_hook_branch (w);
     case OP_LDL_L: case OP_LDQ_L: case OP_STL_C: case OP_STQ_C:
         return TRUE;                                    /* as the main loop */
     case OP_MISC:                                       /* the barriers: NOPs */
@@ -3594,7 +3684,7 @@ fast3_jmp:                                           /* JMP, JSR, RET, JSR_CO */
     FAST_NEXT;
 
 fast3_br:                                            /* BR, BSR */
-    if (w == 0xc3ffff78)                            /* VMS idle branch */
+    if (vms_idle_hook_branch (w))                   /* VMS idle branch */
         goto fast3_exit_slow;
     FAST_COMMIT;
     FAST_PCQ;
@@ -3603,9 +3693,11 @@ fast3_br:                                            /* BR, BSR */
     FAST_NEXT;
 
 fast3_blbc:
+    if (w == VMS_IDLE_BLBC) goto fast3_exit_slow;
     FAST_COND_BR ((R[ra] & 1) == 0);
 
 fast3_beq:
+    if (w == VMS_IDLE_BEQ) goto fast3_exit_slow;
     FAST_COND_BR (R[ra] == 0);
 
 fast3_blt:
@@ -3615,10 +3707,11 @@ fast3_ble:
     FAST_COND_BR ((R[ra] == 0) || (R[ra] & Q_SIGN));
 
 fast3_blbs:
+    if (w == VMS_IDLE_BLBS) goto fast3_exit_slow;
     FAST_COND_BR ((R[ra] & 1) != 0);
 
 fast3_bne:
-    if ((w == 0xf63fff8a) || (w == 0xf63fff89))
+    if (vms_idle_mask_branch (w))
         goto fast3_exit_slow;                        /* VMS idle branches */
     FAST_COND_BR (R[ra] != 0);
 
@@ -4216,20 +4309,26 @@ while (reason == 0) {
         case OP_BR:
         case OP_BSR:
             fe->imm = (int32) (SEXT_BDSP (I_GETBDSP (w)) << 2);
-            if (w == 0xc3ffff78)                        /* VMS idle branch */
+            if (vms_idle_hook_branch (w))                /* VMS idle branch */
                 fh = &&fast_exit_slow;
             else fh = (I_GETRA (w) == 31)? &&fast_br: &&fast_bsr;
             break;
 
-        case OP_BLBC: fh = &&fast_blbc; goto fast_dec_br;
-        case OP_BEQ:  fh = &&fast_beq;  goto fast_dec_br;
+        case OP_BLBC:
+            fh = w == VMS_IDLE_BLBC ? &&fast_exit_slow : &&fast_blbc;
+            goto fast_dec_br;
+        case OP_BEQ:
+            fh = w == VMS_IDLE_BEQ ? &&fast_exit_slow : &&fast_beq;
+            goto fast_dec_br;
         case OP_BLT:  fh = &&fast_blt;  goto fast_dec_br;
         case OP_BLE:  fh = &&fast_ble;  goto fast_dec_br;
-        case OP_BLBS: fh = &&fast_blbs; goto fast_dec_br;
+        case OP_BLBS:
+            fh = w == VMS_IDLE_BLBS ? &&fast_exit_slow : &&fast_blbs;
+            goto fast_dec_br;
         case OP_BGE:  fh = &&fast_bge;  goto fast_dec_br;
         case OP_BGT:  fh = &&fast_bgt;  goto fast_dec_br;
         case OP_BNE:
-            if ((w == 0xf63fff8a) || (w == 0xf63fff89))
+            if (vms_idle_mask_branch (w))
                 fh = &&fast_exit_slow;                  /* VMS idle branches */
             else fh = &&fast_bne;
         fast_dec_br:
@@ -4667,9 +4766,8 @@ while (reason == 0) {
 
     case OP_BR:                                         /* BR, BSR */
     case OP_BSR:
-        if (ir == 0xc3ffff78 && sim_idle_enab && R[26] == inst_pc &&
-            mikasa_vms_idle_branch (inst_pc, vms62_idle_prefix, sizeof (vms62_idle_prefix)))
-            mikasa_idle (TRUE);  /* Only deliverable interrupts wake SCH$IDLE. */
+        if (sim_idle_enab && vms_idle_hook_branch (ir) && vms_idle_hook_return (inst_pc, ir))
+            alpha_vms_idle ();
         PCQ_ENTRY;
         if (ra != 31) R[ra] = PC & ~((t_uint64) 3);     /* save PC */
         dsp = I_GETBDSP (ir);
@@ -4732,6 +4830,10 @@ while (reason == 0) {
 
     case OP_BLBC:                                       /* BLBC */
         if ((R[ra] & 1) == 0) {                         /* R<0> == 0? */
+            if (sim_idle_enab && ir == VMS_IDLE_BLBC && R[5] == 0 && R[24] == 1 && (R[28] & 1) && R[26] == 0 &&
+                alpha_vms_idle_branch (inst_pc, vms84_idle_prefix,
+                                       sizeof (vms84_idle_prefix)))
+                alpha_vms_idle ();
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
@@ -4740,6 +4842,10 @@ while (reason == 0) {
 
     case OP_BEQ:                                        /* BEQ */
         if (R[ra] == 0) {                               /* R == 0? */
+            if (sim_idle_enab && ir == VMS_IDLE_BEQ && R[22] == R[0] &&
+                alpha_vms_idle_branch (inst_pc, vms83_idle_prefix,
+                                       sizeof (vms83_idle_prefix)))
+                alpha_vms_idle ();
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
@@ -4764,6 +4870,10 @@ while (reason == 0) {
 
     case OP_BLBS:                                       /* BLBS */
         if ((R[ra] & 1) != 0) {                         /* R<0> == 1? */
+            if (sim_idle_enab && ir == VMS_IDLE_BLBS && R[1] == 0 && R[5] == R[8] &&
+                alpha_vms_idle_branch (inst_pc, vms10_idle_prefix,
+                                       sizeof (vms10_idle_prefix)))
+                alpha_vms_idle ();
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
@@ -4772,13 +4882,29 @@ while (reason == 0) {
 
     case OP_BNE:                                        /* BNE */
         if (R[ra] != 0) {                               /* R != 0? */
-            if (sim_idle_enab &&
-                ((ir == 0xf63fff8a && mikasa_vms_idle_branch (inst_pc,
+            if (sim_idle_enab && R[5] == 1 &&
+                ((ir == 0xf63fff79 && R[17] == 1 && (R[27] & 1) &&
+                  alpha_vms_idle_branch (inst_pc, vms61_idle_prefix,
+                                         sizeof (vms61_idle_prefix))) ||
+                 (ir == 0xf63fff9e && R[17] == 1 && (R[24] & 1) &&
+                  alpha_vms_idle_branch (inst_pc, vms731_idle_prefix,
+                                         sizeof (vms731_idle_prefix))) ||
+                 (ir == 0xf63fff98 && R[17] == 1 && (R[23] & 1) &&
+                  alpha_vms_idle_branch (inst_pc, vms732_idle_prefix,
+                                         sizeof (vms732_idle_prefix))) ||
+                 (ir == 0xf63fffb4 && R[17] == 1 && (R[27] & 1) &&
+                  alpha_vms_idle_branch (inst_pc, vms82_idle_prefix,
+                                         sizeof (vms82_idle_prefix))) ||
+                 (ir == 0xf63fff8a && alpha_vms_idle_branch (inst_pc,
                     vms73_idle_prefix_8a, sizeof (vms73_idle_prefix_8a))) ||
                  (ir == 0xf63fff89 && R[17] == 1 && (R[23] & 1) &&
-                  mikasa_vms_idle_branch (inst_pc, vms73_idle_prefix_89,
+                  alpha_vms_idle_branch (inst_pc, vms73_idle_prefix_89,
                                           sizeof (vms73_idle_prefix_89)))))
-                mikasa_idle (TRUE);
+                alpha_vms_idle ();
+            if (sim_idle_enab && ir == 0xf61fffef && R[1] == 1 && R[16] == 1 &&
+                (R[27] & 1) && alpha_vms_idle_branch (inst_pc, vms151_idle_prefix,
+                                                      sizeof (vms151_idle_prefix)))
+                alpha_vms_idle ();
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
