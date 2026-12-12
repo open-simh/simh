@@ -43,11 +43,16 @@ static uint32 ir, tcsr, led, imr, ssr;
 #define SSR_ROM_BYTE_SHIFT 24
 #define SSR_SCC_RUN (1u << 11) /* Both SCCs share an active-low reset line. */
 #define SSR_ISDN_RUN (1u << 12)
+#define SSR_ISDN_RX_DMA (1u << 19)
+#define SSR_ISDN_TX_DMA (1u << 20)
 #define SSR_SCC_RX_DMA (1u << 30)
 #define SSR_SCC_TX_DMA (1u << 31)
 #define SSR_WRITABLE 0xFF19FFFFu
 #define IO_SIR      0x1A0040110ULL
 #define IO_IMR      0x1A0040120ULL
+#define SIR_ISDN_DMA_ERROR (1u << 20)
+#define SIR_ISDN_RX_RELOAD (1u << 21)
+#define SIR_ISDN_TX_RELOAD (1u << 22)
 #define SIR_SCC_RX_OVERRUN (1u << 28)
 #define SIR_SCC_RX_HALF    (1u << 29)
 #define SIR_SCC_TX_ERROR (1u << 30)
@@ -57,6 +62,23 @@ static uint32 ir, tcsr, led, imr, ssr;
 #define RTC_BASE    0x1A0200000ULL
 #define NVR_BASE    (RTC_BASE + 14 * 4)
 static uint8 nvr[50];
+static t_bool nvr_initialized;
+
+static void m300x_init_nvram (void)
+{
+/* Use the defaults produced by SRM V7.0 when it initializes a new
+   battery. The signature is at RTC bytes 0x1e-0x21. RTC byte 0x2f packs
+   the two SCSI initiator IDs. SRM starts at its console prompt. */
+if (alpha_cpu_is_m400 ()) {
+    static const uint8 defaults[sizeof (nvr)] = {
+        [0x00] = 0x77, [0x01] = 0x7f, [0x05] = 0x7f, [0x06] = 0x7f,
+        [0x10] = 0x55, [0x11] = 0xaa, [0x12] = 0x33, [0x13] = 0x0f,
+        [0x17] = 0x20, [0x20] = 0xb4, [0x21] = 0x3f
+        };
+    memcpy (nvr, defaults, sizeof (nvr));
+    }
+nvr_initialized = TRUE;
+}
 
 /* The RTC divider uses the same simulated cycles as the M300X RPCC. */
 #define RTC_CSRA    10
@@ -78,7 +100,10 @@ static uint8 nvr[50];
 extern uint32 int_req[IPL_HLVL];
 extern uint32 intr_summ;
 #define SCC_WORKSTATION_RX_UNIT 11
-static UNIT m300x_unit[SCC_WORKSTATION_RX_UNIT + 2];
+#define ISDN_FRAME_UNIT 13
+#define M400_TC_RESET_UNIT 14
+#define ISDN_DLC_UNIT 15
+static UNIT m300x_unit[ISDN_DLC_UNIT + 1];
 static uint8 rtc[14] = { [RTC_CSRA] = 0x26, [RTC_CSRB] = RTC_24H, [RTC_CSRD] = 0x80 };
 static double rtc_second, rtc_periodic;
 
@@ -321,6 +346,8 @@ typedef struct {
 
 static M300X_SCC_CHANNEL scc[2][2];
 static uint32 scc_tx_ptr[2], scc_rx_ptr[2], scc_dma_status;
+static uint32 ioctl_aux[0x1A];
+static uint32 isdn_dma_status;
 
 static uint8 m300x_rom_byte (uint32 descriptor, uint32 offset);
 
@@ -388,9 +415,13 @@ if (cpu_model == ALPHA_PLATFORM_M300X) {
 return SCPE_OK;
 }
 
+static t_bool isdn_irq (void);
+
 static uint32 m300x_io_status (void)
 {
-uint32 chip, status = scc_dma_status | m300x_lance_sir ();
+uint32 chip, status = scc_dma_status | isdn_dma_status | m300x_lance_sir ();
+if (isdn_irq ())
+    status |= 1u << 13;
 for (chip = 0; chip < 2; chip++)
     if ((scc[chip][1].wr[9] & 8) && scc_pending (chip))
         status |= 1u << (6 + chip);
@@ -469,6 +500,32 @@ static uint32 scc_dma_pointer (t_uint64 pa)
 return ((uint32)(pa << 3) & ~31u) | ((uint32)(pa >> 29) & 31u);
 }
 
+static t_bool scc_rx_dma_enabled (uint32 port)
+{
+uint32 enables = SSR_SCC_RUN | (SSR_SCC_RX_DMA >> (2 * port));
+return cpu_model == ALPHA_PLATFORM_M300X && (ssr & enables) == enables &&
+    (scc[port][0].wr[3] & 1);
+}
+
+static void scc_rx_dma_byte (uint32 port, uint8 value)
+{
+t_uint64 pa = scc_dma_address (scc_rx_ptr[port]);
+uint32 overrun = SIR_SCC_RX_OVERRUN >> (4 * port);
+uint32 half = SIR_SCC_RX_HALF >> (4 * port);
+
+if (scc_dma_status & overrun)
+    return;
+if (ADDR_IS_MEM (pa + 3)) {
+    WritePL (pa, (uint32)value << 8);
+    pa += 4;
+    scc_rx_ptr[port] = scc_dma_pointer (pa);
+    if (!(pa & 0x7ff))
+        scc_dma_status |= half;
+    }
+if (!ADDR_IS_MEM (pa + 3) || !(pa & 0xfff))
+    scc_dma_status |= overrun | half;
+}
+
 static t_stat m300x_scc_tx_svc (UNIT *uptr)
 {
 uint32 port = uptr == &m300x_unit[10];
@@ -481,8 +538,19 @@ if (cpu_model != ALPHA_PLATFORM_M300X) {
 if (!ADDR_IS_MEM (pa + 3))
     scc_dma_status |= SIR_SCC_TX_ERROR >> (4 * port);
 else {
-    if (port == scc_console_port ())
-        sim_putchar ((int32) ReadPB (pa + 1));
+    M300X_SCC_CHANNEL *channel = &scc[port][0];
+    uint8 byte = ReadPB (pa + 1);
+
+    if (channel->wr[14] & 0x10) {
+        if (scc_rx_dma_enabled (port))
+            scc_rx_dma_byte (port, byte);
+        else if ((channel->wr[3] & 1) && !channel->rx_full) {
+            channel->rx = byte;
+            channel->rx_full = TRUE;
+            }
+        }
+    else if (port == scc_console_port ())
+        sim_putchar (byte);
     pa += 4;
     scc_tx_ptr[port] = scc_dma_pointer (pa);
     if (!(pa & 0xFFF))
@@ -491,14 +559,6 @@ else {
 m300x_ioctl_irq ();
 scc_tx_schedule_port (port);
 return SCPE_OK;
-}
-
-static t_bool scc_rx_dma_enabled (void)
-{
-uint32 port = scc_console_port ();
-uint32 enables = SSR_SCC_RUN | (SSR_SCC_RX_DMA >> (2 * port));
-return cpu_model == ALPHA_PLATFORM_M300X && (ssr & enables) == enables &&
-    (scc[port][0].wr[3] & 1);
 }
 
 /* uranus-2.0cache: OpenVMS takes console input from receive interrupts with
@@ -515,7 +575,7 @@ return cpu_model == ALPHA_PLATFORM_M300X && (ssr & SSR_SCC_RUN) &&
 
 static void scc_rx_schedule (void)
 {
-if ((scc_rx_dma_enabled () && !(scc_dma_status & (SIR_SCC_RX_OVERRUN >> (4 * scc_console_port ())))) || scc_rx_pio_enabled ())
+if ((scc_rx_dma_enabled (scc_console_port ()) && !(scc_dma_status & (SIR_SCC_RX_OVERRUN >> (4 * scc_console_port ())))) || scc_rx_pio_enabled ())
     sim_activate (&m300x_unit[2], alpha_cpu_get_profile ()->frequency_hz / 1000);
 else
     sim_cancel (&m300x_unit[2]);
@@ -525,10 +585,9 @@ static t_stat m300x_scc_rx_svc (UNIT *uptr)
 {
 uint32 port = scc_console_port ();
 M300X_SCC_CHANNEL *channel = &scc[port][0];
-t_uint64 pa;
 t_stat key;
 
-if (!scc_rx_dma_enabled ()) {
+if (!scc_rx_dma_enabled (port)) {
     if (!scc_rx_pio_enabled ())
         return SCPE_OK;
     key = channel->rx_full ? SCPE_OK : sim_poll_kbd ();
@@ -543,17 +602,8 @@ if (!scc_rx_dma_enabled ()) {
     }
 key = channel->rx_full ? (t_stat)(SCPE_KFLAG | channel->rx) : sim_poll_kbd ();
 if (key >= SCPE_KFLAG) {
-    pa = scc_dma_address (scc_rx_ptr[port]);
-    if (ADDR_IS_MEM (pa + 3)) {
-        WritePL (pa, (uint32)(key & 0xFF) << 8);
-        channel->rx_full = FALSE;
-        pa += 4;
-        scc_rx_ptr[port] = scc_dma_pointer (pa);
-        if (!(pa & 0x7FF))
-            scc_dma_status |= SIR_SCC_RX_HALF >> (4 * port);
-        }
-    if (!ADDR_IS_MEM (pa + 3) || !(pa & 0xFFF))
-        scc_dma_status |= (SIR_SCC_RX_OVERRUN | SIR_SCC_RX_HALF) >> (4 * port);
+    scc_rx_dma_byte (port, (uint8)key);
+    channel->rx_full = FALSE;
     m300x_ioctl_irq ();
     }
 scc_rx_schedule ();
@@ -705,7 +755,7 @@ if (write) {
 else {
     byte = 0;
     if (console && (reg == 0 || reg == 8) && !ch->rx_full && (ch->wr[3] & 1) &&
-        !scc_rx_dma_enabled () && !scc_rx_pio_enabled ()) {
+        !scc_rx_dma_enabled (scc_console_port ()) && !scc_rx_pio_enabled ()) {
         int32 key = sim_poll_kbd ();
         if (key >= SCPE_KFLAG) {
             ch->rx = key & 0xFF;
@@ -795,8 +845,241 @@ return enable ? sparse_lanes (enable) : M32;
    The LIU starts deactivated, with no external S-interface attached. */
 #define ISDN_BASE 0x1A0240000ULL
 static struct {
-    uint8 command, index, init, mux[4], liu[3], map[46];
+    uint8 command, index, init, ir, mux[4], liu[3], map[46], mmr3, dlc[11][3];
+    uint8 d_tx[16], d_rx[32];
+    uint8 d_tx_count, d_rx_count, d_rx_pos, dsr1, dsr2, asr;
+    uint16 d_rx_length;
+    uint8 tx[2], rx[2];
+    t_bool dma_next[2];
 } isdn;
+
+static t_bool isdn_irq (void)
+{
+return isdn.ir && !(isdn.init & 4);
+}
+
+static uint8 isdn_mux_peer (uint8 port)
+{
+int32 connection;
+
+for (connection = 2; connection >= 0; connection--) {
+    uint8 ports = isdn.mux[connection];
+    if ((ports >> 4) == port)
+        return ports & 15;
+    if ((ports & 15) == port)
+        return ports >> 4;
+    }
+return 0;
+}
+
+static t_bool isdn_use_mpi (void)
+{
+return (ssr & SSR_ISDN_RUN) && (isdn.init & 3) &&
+    (isdn_mux_peer (4) || isdn_mux_peer (5));
+}
+
+static uint8 isdn_mpi_bits (uint32 channel, uint8 value)
+{
+if (!(isdn.mux[3] & (0x10 << channel)))
+    return value;
+value = ((value & 0x55) << 1) | ((value & 0xaa) >> 1);
+value = ((value & 0x33) << 2) | ((value & 0xcc) >> 2);
+return (value << 4) | (value >> 4);
+}
+
+static t_stat isdn_activate (UNIT *uptr, uint32 microseconds)
+{
+double rate = alpha_cpu_get_profile ()->frequency_hz;
+double cycles;
+
+/* Use the RTC's Q32 cycle calibration without adding a wall-clock timer
+   that would change the simulator's event queue during the firmware tests. */
+if (m300x_rt && m300x_pcc_step)
+    rate *= 4294967296.0 / m300x_pcc_step;
+cycles = rate * microseconds / 1000000.0;
+return sim_activate (uptr, cycles >= 2147483647.0 ? 0x7fffffff : (int32)cycles);
+}
+
+static t_bool isdn_use_dma (void)
+{
+return (ssr & SSR_ISDN_RUN) && (isdn.init & 3) &&
+    (ssr & (SSR_ISDN_RX_DMA | SSR_ISDN_TX_DMA)) &&
+    !(isdn_dma_status & SIR_ISDN_DMA_ERROR);
+}
+
+static void isdn_advance_dma (uint32 direction, t_uint64 pa)
+{
+uint32 index = 8 + 2 * direction;
+pa += 4;
+
+ioctl_aux[index] = scc_dma_pointer (pa);
+if (pa & 0xfff)
+    return;
+if (isdn.dma_next[direction]) {
+    ioctl_aux[index] = ioctl_aux[index + 1];
+    isdn.dma_next[direction] = FALSE;
+    isdn_dma_status |= direction ? SIR_ISDN_RX_RELOAD : SIR_ISDN_TX_RELOAD;
+    }
+else
+    isdn_dma_status |= SIR_ISDN_DMA_ERROR;
+}
+
+static void isdn_dma_frame (void)
+{
+uint32 slot, receive = 0;
+uint8 silence = (isdn.map[44] & 1) ? 0xd5 : 0xff;
+
+/* IOCTL exchanges three eight-bit ports with the codec in each frame. */
+if (ssr & SSR_ISDN_TX_DMA) {
+    t_uint64 pa = scc_dma_address (ioctl_aux[8]);
+
+    if (ADDR_IS_MEM (pa + 3)) {
+        ioctl_aux[0x14] = ReadPL (pa) & 0xffffff;
+        isdn_advance_dma (0, pa);
+        }
+    else
+        isdn_dma_status |= SIR_ISDN_DMA_ERROR;
+    }
+for (slot = 0; slot < 3; slot++) {
+    uint8 peer = isdn_mux_peer (6 + slot);
+    uint8 sample = silence;
+
+    if (peer >= 6 && peer <= 8)
+        sample = (uint8)(ioctl_aux[0x14] >> (8 * (peer - 6)));
+    else if (peer == 3 && ((isdn.map[44] & 0x80) || (isdn.mmr3 & 4)))
+        sample = (uint8)(ioctl_aux[0x14] >> (8 * slot));
+    receive |= (uint32)sample << (8 * slot);
+    }
+ioctl_aux[0x15] = receive;
+if (ssr & SSR_ISDN_RX_DMA) {
+    t_uint64 pa = scc_dma_address (ioctl_aux[10]);
+
+    if (ADDR_IS_MEM (pa + 3)) {
+        WritePL (pa, receive);
+        isdn_advance_dma (1, pa);
+        }
+    else
+        isdn_dma_status |= SIR_ISDN_DMA_ERROR;
+    }
+}
+
+static t_stat m300x_isdn_frame (UNIT *uptr)
+{
+uint32 channel;
+uint8 map_input = (isdn.map[44] & 1) ? 0xd5 : 0xff;
+
+if (isdn_use_dma ())
+    isdn_dma_frame ();
+if (!isdn_use_mpi ()) {
+    m300x_ioctl_irq ();
+    if (isdn_use_dma ())
+        return isdn_activate (uptr, 125);
+    return SCPE_OK;
+    }
+
+/* Model the codec's internal loopbacks at the sample boundary. The
+   analog loopback is ideal, with no external audio input or filtering. */
+for (channel = 0; channel < 2; channel++)
+    if (isdn_mux_peer (4 + channel) == 3)
+        map_input = isdn_mpi_bits (channel, isdn.tx[channel]);
+for (channel = 0; channel < 2; channel++) {
+    uint8 peer = isdn_mux_peer (4 + channel);
+    uint8 sample = (isdn.map[44] & 1) ? 0xd5 : 0xff;
+
+    if (peer == 4 || peer == 5)
+        sample = isdn_mpi_bits (peer - 4, isdn.tx[peer - 4]);
+    else if (peer == 3 && ((isdn.map[44] & 0x80) || (isdn.mmr3 & 4)))
+        sample = map_input;
+    isdn.rx[channel] = isdn_mpi_bits (channel, sample);
+    }
+if (isdn.mux[3] & 8)
+    isdn.ir |= 0x10;
+m300x_ioctl_irq ();
+return isdn_activate (uptr, 125);
+}
+
+static void isdn_schedule (void)
+{
+if (isdn_use_mpi () || isdn_use_dma ())
+    isdn_activate (&m300x_unit[ISDN_FRAME_UNIT], 125);
+else
+    sim_cancel (&m300x_unit[ISDN_FRAME_UNIT]);
+m300x_ioctl_irq ();
+}
+
+static void isdn_receive_status (void)
+{
+uint32 threshold = 1u << ((isdn.dlc[10][0] >> 2) & 3);
+
+isdn.dsr2 &= ~3;
+isdn.ir &= ~2;
+if (isdn.d_rx_count) {
+    isdn.dsr2 |= 2;
+    if (isdn.d_rx_count == 1)
+        isdn.dsr2 |= 1;
+    if (isdn.d_rx_count >= threshold && (isdn.dlc[5][0] & 2))
+        isdn.ir |= 2;
+    if ((isdn.dlc[9][0] & 8) || (isdn.d_rx_count == 1 && (isdn.dlc[9][0] & 4)))
+        isdn.ir |= 0x40;
+    }
+m300x_ioctl_irq ();
+}
+
+static t_stat m300x_isdn_packet (UNIT *uptr)
+{
+uint32 prefix = (isdn.dlc[5][0] & 4) ? 2 : 0;
+uint32 count = isdn.dlc[4][0] | ((uint32)isdn.dlc[4][1] << 8);
+uint32 channel;
+static const uint8 address_registers[4][2] = {{0, 1}, {0, 1}, {0, 1}, {7, 8}};
+
+if (!(ssr & SSR_ISDN_RUN) || (isdn.init & 3) != 2)
+    return SCPE_OK;
+isdn.dsr1 |= 0x40;
+isdn.dsr2 |= 0x18;
+if (isdn.dlc[9][0] & 0x30)
+    isdn.ir |= 0x40;
+if (isdn.dlc[9][0] & 2)
+    isdn.ir |= 4;
+isdn.asr = 0;
+if ((isdn.liu[2] & 3) && count <= isdn.d_tx_count && !isdn.d_rx_count) {
+    if (prefix)
+        memcpy (isdn.d_rx, isdn.dlc[2], prefix);
+    memcpy (isdn.d_rx + prefix, isdn.d_tx, count);
+    for (channel = 0; channel < 4; channel++) {
+        uint8 bit = 1u << channel;
+        uint8 mode = isdn.dlc[10][0] & 0x60;
+        uint8 mask = (isdn.dlc[10][0] & 0x80) ? 0xff : 0xfd;
+        uint8 index = channel == 3 ? 0 : channel;
+        t_bool first, second;
+
+        if (!(isdn.dlc[5][0] & (bit << 4)) || count + prefix < 2)
+            continue;
+        first = ((isdn.d_rx[0] ^ isdn.dlc[address_registers[channel][0]][index]) & mask) == 0;
+        second = isdn.d_rx[1] == isdn.dlc[address_registers[channel][1]][index];
+        if ((first || mode == 0x40) && (second || mode == 0x20))
+            isdn.asr |= bit;
+        }
+    if (isdn.asr || !(isdn.dlc[5][0] & 0xf0)) {
+        isdn.d_rx_pos = 0;
+        isdn.d_rx_count = count + prefix;
+        isdn.d_rx_length = isdn.d_rx_count;
+        isdn.dsr1 |= 3;
+        if ((isdn.dlc[5][0] & 8) || (isdn.dlc[9][0] & 1))
+            isdn.ir |= 4;
+        }
+    }
+isdn.d_tx_count = 0;
+isdn_receive_status ();
+return SCPE_OK;
+}
+
+static void isdn_reset (void)
+{
+sim_cancel (&m300x_unit[ISDN_FRAME_UNIT]);
+sim_cancel (&m300x_unit[ISDN_DLC_UNIT]);
+isdn_dma_status = 0;
+memset (&isdn, 0, sizeof (isdn));
+}
 
 static uint8 *isdn_indirect (uint8 *mask)
 {
@@ -829,6 +1112,19 @@ static uint8 *isdn_indirect (uint8 *mask)
             *mask = 0x7f;
         return &isdn.map[pos];
         }
+    if (reg == 0x6c) {
+        *mask = 0x7f;
+        return &isdn.mmr3;
+        }
+    /* The address, limit and count commands transfer low byte first. */
+    if (reg >= 0x81 && reg <= 0x85) {
+        uint8 bytes = reg <= 0x82 ? 3 : 2;
+        return isdn.index < bytes ? &isdn.dlc[reg - 0x81][isdn.index++] : NULL;
+        }
+    if (reg >= 0x86 && reg <= 0x87)
+        return &isdn.dlc[reg - 0x81][0];
+    if (reg >= 0x8c && reg <= 0x8f)
+        return &isdn.dlc[7 + reg - 0x8c][0];
     if (reg >= 0xa2 && reg <= 0xa4) {
         *mask = reg == 0xa2 ? 0x0f : 0x7f;
         return &isdn.liu[reg - 0xa2];
@@ -839,7 +1135,7 @@ static uint8 *isdn_indirect (uint8 *mask)
 static t_bool isdn_access (t_uint64 dense, uint32 length, t_uint64 *value, t_bool write)
 {
     uint8 byte, mask, *reg;
-    if (dense != ISDN_BASE && dense != ISDN_BASE + 4)
+    if (dense < ISDN_BASE || dense >= ISDN_BASE + 0x20 || (dense & 3))
         return FALSE;
     if (write && !(m300x_write_lanes (*value, length) & 0xff00))
         return TRUE;
@@ -850,15 +1146,61 @@ static t_bool isdn_access (t_uint64 dense, uint32 length, t_uint64 *value, t_boo
                 isdn.command = byte;
                 isdn.index = 0;
                 }
+            else {
+                byte = isdn.ir;
+                isdn.ir = 0;
+                m300x_ioctl_irq ();
+                }
             }
-        else {
+        else if (dense == ISDN_BASE + 4) {
             reg = isdn_indirect (&mask);
             if (reg) {
-                if (write)
+                if (write) {
                     *reg = byte & mask;
+                    if (isdn.command == 0x85 && isdn.index == 2 && (isdn.init & 3) == 2) {
+                        uint32 count = isdn.dlc[4][0] | ((uint32)isdn.dlc[4][1] << 8);
+                        uint32 frames = count + 4;
+
+                        /* The LIU supplies a 16 kbit/s D channel. Include the
+                           frame delimiters and checksum in the transfer time. */
+                        sim_cancel (&m300x_unit[ISDN_DLC_UNIT]);
+                        isdn_activate (&m300x_unit[ISDN_DLC_UNIT], frames * 500);
+                        }
+                    if (isdn.command == 0x21 || (isdn.command >= 0x41 && isdn.command <= 0x45))
+                        isdn_schedule ();
+                    }
                 else
                     byte = *reg;
                 }
+            else if (!write && isdn.command == 0x89 && isdn.index < 2)
+                byte = (uint8)(isdn.d_rx_length >> (8 * isdn.index++));
+            else if (!write && isdn.command == 0x91)
+                byte = isdn.asr;
+            }
+        else if (dense == ISDN_BASE + 0x10) {
+            if (write) {
+                if (isdn.d_tx_count < sizeof isdn.d_tx)
+                    isdn.d_tx[isdn.d_tx_count++] = byte;
+                }
+            else if (isdn.d_rx_count) {
+                byte = isdn.d_rx[isdn.d_rx_pos++];
+                isdn.d_rx_count--;
+                isdn_receive_status ();
+                }
+            }
+        else if (dense == ISDN_BASE + 8 || dense == ISDN_BASE + 0x1c) {
+            if (!write)
+                byte = dense == ISDN_BASE + 8 ? isdn.dsr1 : isdn.dsr2;
+            }
+        else if (dense == ISDN_BASE + 0x14 || dense == ISDN_BASE + 0x18) {
+            uint32 channel = (dense - ISDN_BASE - 0x14) >> 2;
+
+            if (write)
+                isdn.tx[channel] = byte;
+            else
+                byte = isdn.rx[channel];
+            isdn.ir &= ~0x10;
+            m300x_ioctl_irq ();
             }
         }
     if (!write) {
@@ -872,7 +1214,6 @@ static t_bool isdn_access (t_uint64 dense, uint32 length, t_uint64 *value, t_boo
 /* CPU-visible IOCTL DMA and staging registers (manual 7.3). The
    printer DMA pointers are present in the ASIC even on the Model 300,
    which does not use this port. */
-static uint32 ioctl_aux[0x1A];
 static t_bool ioctl_buffer_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool write)
 {
 t_uint64 dense = dense_address (pa);
@@ -905,6 +1246,8 @@ switch (index) {
 if (write) {
     mask &= m300x_write_lanes (*value, length);
     *reg = (*reg & ~mask) | ((uint32)*value & mask);
+    if ((index == 9 || index == 11) && mask)
+        isdn.dma_next[(index - 9) / 2] = TRUE;
     }
 else {
     *value = *reg;
@@ -1048,17 +1391,18 @@ if (length == L_LONG) {
                 sim_cancel (&m300x_unit[SCC_WORKSTATION_RX_UNIT + 1]);
                 }
             if ((ssr & SSR_ISDN_RUN) && !(data & SSR_ISDN_RUN))
-                memset (&isdn, 0, sizeof (isdn));
+                isdn_reset ();
             ssr = data & SSR_WRITABLE;
             m300x_lance_control (ssr);
-            m300x_ioctl_irq ();
+            isdn_schedule ();
             scc_tx_schedule ();
             scc_rx_schedule ();
             return TRUE;
         case IO_SIR:
             m300x_lance_ack (data);
             scc_dma_status &= data;
-            m300x_ioctl_irq ();
+            isdn_dma_status &= data;
+            isdn_schedule ();
             scc_tx_schedule ();
             scc_rx_schedule ();
             return TRUE;
@@ -1082,9 +1426,17 @@ m300x_option_timeout (pa);
 return FALSE;
 }
 
+static void m300x_reset_io (void);
+
+static t_stat m400_tc_reset_done (UNIT *uptr)
+{
+return SCPE_OK;
+}
+
 static uint32 m400_requests (void)
 {
-return (m300x_tcds_irq () ? 0x40 : 0) | ((m300x_io_status () & imr) ? 0x80 : 0);
+return (m300x_tcds_irq () ? 0x40 : 0) | ((m300x_io_status () & imr) ? 0x80 : 0) |
+    (sim_is_active (&m300x_unit[M400_TC_RESET_UNIT]) ? M400_TC_RESET_ACTIVE : 0);
 }
 
 t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
@@ -1107,6 +1459,20 @@ return m300x_read_bus (pa, value, length);
 
 t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length)
 {
+if (alpha_cpu_is_m400 () && dense_address (pa) == 0x1c2a00000ULL) {
+    UNIT *reset = &m300x_unit[M400_TC_RESET_UNIT];
+
+    /* TCRESET resets the slots and retains the TURBOchannel ASIC's setup,
+       interrupt state and scatter/gather mappings (manual 3.3.9). */
+    m300x_reset_io ();
+    m300x_tcds_reset_controller ();
+    sim_cancel (reset);
+    if (m300x_rt)
+        sim_activate_after (reset, 250000);
+    else
+        sim_activate (reset, alpha_cpu_get_profile ()->frequency_hz / 4);
+    return TRUE;
+    }
 if (alpha_cpu_is_m400 () && length == L_QUAD && !sparse_address (pa)) {
     t_bool lo_ok = m300x_write_io (pa, (uint32)value, L_LONG);
     t_bool hi_ok = m300x_write_io (pa + 4, value >> 32, L_LONG);
@@ -1126,15 +1492,13 @@ void m300x_lance_dma_error (void)
 ssr &= ~(1u << 16);
 }
 
-static t_stat m300x_reset (DEVICE *dptr)
+static void m300x_reset_io (void)
 {
 uint32 i;
-sim_set_uname (&m300x_unit[3], "M300X-NVR");
-ir = tcsr = led = imr = ssr = 0;
-m400_reset ();
-memset (&isdn, 0, sizeof (isdn));
+
+imr = ssr = 0;
+isdn_reset ();
 m300x_lance_reset ();
-int_req[TC_ERROR_PIN] &= ~TC_ERROR_SRC;
 memset (scc, 0, sizeof (scc));
 for (i = 6; i < 10; i++)
     sim_cancel (&m300x_unit[i]);
@@ -1148,9 +1512,20 @@ lk_dev.reset (&lk_dev);
 vs_dev.reset (&vs_dev);
 m300x_sfb_reset (&m300x_unit[4], &m300x_unit[5]);
 memset (ioctl_aux, 0, sizeof (ioctl_aux));
-sim_cancel (&m300x_unit[0]);
 sim_cancel (&m300x_unit[1]);
 sim_cancel (&m300x_unit[2]);
+m300x_ioctl_irq ();
+}
+
+static t_stat m300x_reset (DEVICE *dptr)
+{
+sim_set_uname (&m300x_unit[3], "M300X-NVR");
+ir = tcsr = led = 0;
+m400_reset ();
+int_req[TC_ERROR_PIN] &= ~TC_ERROR_SRC;
+m300x_reset_io ();
+sim_cancel (&m300x_unit[M400_TC_RESET_UNIT]);
+sim_cancel (&m300x_unit[0]);
 m300x_rt = (getenv ("ALPHA_M300X_FIXED") == NULL);   /* guest time follows host time, as on the Mikasa */
 m300x_pcc_step = 0;
 alpha_pcc_update_add ();
@@ -1191,7 +1566,10 @@ static UNIT m300x_unit[] = {
     { UDATA (&m300x_scc_txint_svc, 0, 0) },
     { UDATA (&m300x_scc_tx_svc, 0, 0) }, /* SCC1-B printer DMA */
     { UDATA (&m300x_scc_workstation_rx_svc, 0, 0) }, /* Mouse RX */
-    { UDATA (&m300x_scc_workstation_rx_svc, 0, 0) }  /* Keyboard RX */
+    { UDATA (&m300x_scc_workstation_rx_svc, 0, 0) }, /* Keyboard RX */
+    { UDATA (&m300x_isdn_frame, 0, 0) },
+    { UDATA (&m400_tc_reset_done, 0, 0) },
+    { UDATA (&m300x_isdn_packet, 0, 0) }
     };
 
 static uint8 m300x_rom_byte (uint32 descriptor, uint32 offset)
@@ -1226,6 +1604,7 @@ if (size != 0 && size != sizeof (image))
 if (size == 0) {
     memset (rtc, 0, sizeof (rtc));
     memset (nvr, 0, sizeof (nvr));
+    m300x_init_nvram ();
     rtc[RTC_CSRA] = 0x26;
     rtc[RTC_CSRB] = RTC_24H;
     rtc[RTC_CSRD] = 0x80;
@@ -1236,6 +1615,7 @@ else {
         return SCPE_IOERR;
     memcpy (rtc, image, sizeof (rtc));
     memcpy (nvr, image + sizeof (rtc), sizeof (nvr));
+    nvr_initialized = TRUE;
     for (i = 0; i < 8; ++i)
         saved |= (t_uint64)image[sizeof (rtc) + sizeof (nvr) + i] << (8 * i);
     rtc_initialized = TRUE;
@@ -1370,6 +1750,8 @@ for (i = 0; i < 2; i++) {
     for (offset = 64; offset < flash[i].size; offset += 4)
         WritePL (base + offset - 64, m300x_le32 (flash[i].bytes + offset));
     }
+if (!nvr_initialized)
+    m300x_init_nvram ();
 if (alpha_cpu_is_m400 ())
     m400_configure_memory ();
 R[20] = MEMSIZE >> 20;

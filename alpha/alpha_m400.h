@@ -1,5 +1,6 @@
 #ifndef ALPHA_M400_H
 #define ALPHA_M400_H
+#define M400_TC_RESET_ACTIVE (1u << 22)
 void m400_reset (void);
 void m400_configure_memory (void);
 void m400_option_timeout (t_uint64 pa);

@@ -52,13 +52,17 @@ if (dense >= 0x1c2200000ULL && dense < 0x1c2280000ULL) {
     result = m400_mcr[bank];
     }
 else if (dense == 0x1c2000000ULL || dense == 0x1c2000020ULL) {
-    if (write)
-        m400_ioslot = data;
+    if (write) {
+        /* The alternate address changes V and the byte mask without
+           disturbing the slot's DMA and parity configuration. */
+        uint32 mask = dense == 0x1c2000020ULL ? 0xf8000000u : 0x07ffffffu;
+        m400_ioslot = (m400_ioslot & ~mask) | (data & mask);
+        }
     result = m400_ioslot;
     }
 else if (dense == 0x1c2000008ULL) {
     if (write)
-        m400_tcconfig = data & 0x11f;
+        m400_tcconfig = data;
     result = m400_tcconfig;
     }
 else if (dense == 0x1c2000010ULL || dense == 0x1c2000018ULL) {
@@ -70,7 +74,7 @@ else if ((dense == 0x1c2400000ULL || dense == 0x1c2600000ULL) && !write) {
     result = (pa & 0x10000000) ?
         requests :
         m400_imr;
-    result |= m400_error;
+    result |= m400_error | (requests & M400_TC_RESET_ACTIVE);
     if (dense == 0x1c2600000ULL) {
         m400_error = 0;
         int_req[4] &= ~0x80000000u;

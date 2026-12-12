@@ -194,6 +194,20 @@ static void esp_reset (uint32 port)
     scsi_reset (&buses[port]);
 }
 
+void m300x_tcds_reset_controller (void)
+{
+    uint8 initiator_a = esp[0].config[0] & 7;
+    uint8 initiator_b = esp[1].config[0] & 7;
+
+    memset (esp, 0, sizeof (esp));
+    esp[0].config[0] = initiator_a;
+    esp[1].config[0] = initiator_b;
+    memset (&tcds, 0, sizeof (tcds));
+    esp_reset (0);
+    esp_reset (1);
+    tcds_update_irq ();
+}
+
 static t_stat tcds_reset (DEVICE *dptr)
 {
     uint32 id, port = 0;
@@ -208,11 +222,8 @@ static t_stat tcds_reset (DEVICE *dptr)
         scsi_reset_unit (unit);
     }
     buses[1].dptr = dptr;
-    memset (esp, 0, sizeof (esp));
-    memset (&tcds, 0, sizeof (tcds));
-    esp_reset (0);
-    esp_reset (1);
-    tcds_update_irq ();
+    esp[0].config[0] = esp[1].config[0] = alpha_cpu_is_m400 () ? TCDS_HOST_ID : 0;
+    m300x_tcds_reset_controller ();
     return SCPE_OK;
 }
 
