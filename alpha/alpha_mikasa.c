@@ -626,6 +626,8 @@ return enabled != 0;
 #define MIKASA_HWRPB_PCS_PROC_TYPE  0x0B0
 #define MIKASA_HWRPB_PCS_PROC_VAR   0x0B8
 #define MIKASA_HWRPB_PCS_PROC_REV   0x0C0
+#define MIKASA_HWRPB_PCS_MCHK_PA    0x0D8
+#define MIKASA_HWRPB_PCS_MCHK_SIZE  0x0E0
 #define MIKASA_HWRPB_PCS_HALT_PCBB  0x0E8
 #define MIKASA_HWRPB_PCS_HALT_REASON 0x118
 #define MIKASA_HWRPB_PCS_PAL_REVISIONS 0x1D0
@@ -2337,7 +2339,7 @@ static void mikasa_pal_set_hier_from_ipl (uint32 ipl);
 static void mikasa_pal_save_impure_state (void);
 static void mikasa_pal_reset_impure (t_uint64 impure);
 static t_uint64 mikasa_pal_build_short_logout (t_uint64 code);
-static t_uint64 mikasa_pal_build_long_logout (t_uint64 code);
+static t_uint64 mikasa_pal_build_long_logout (t_uint64 base, t_uint64 code);
 static t_stat mikasa_pal_mchk_logout (t_uint64 code);
 static t_stat mikasa_pal_mchk_pal (void);
 static t_stat mikasa_pal_mchk_callsys (void);
@@ -39223,6 +39225,30 @@ sim_debug (MIKASA_DBG_BOOT, &mikasa_dev,
     ev5_mchk, ev5_crd, ev5_pwrfl, ev5_sli);
 }
 
+/* VMS expects R4 to be an offset into the CPU slot's machine-check
+   area.  An absent frame (-1) prevents older handlers from recognizing
+   an expected master abort during PCI enumeration. */
+static t_uint64 mikasa_pal_vms_pci_logout (void)
+{
+t_uint64 offset, pcs, base;
+
+if (!mikasa_pal_valid_phys (mikasa_hwrpb_pa, 0x0A8) ||
+    ReadPQ (mikasa_hwrpb_pa + 8) != HWRPB_ID)
+    return M64;
+offset = ReadPQ (mikasa_hwrpb_pa + 0x0A0);
+if ((offset & 7) || (offset < HWRPB_CHECKSUM_OFF + 8) ||
+    (offset > MIKASA_HWRPB_SIZE - (MIKASA_HWRPB_PCS_MCHK_SIZE + 8)))
+    return M64;
+pcs = mikasa_hwrpb_pa + offset;
+if (!mikasa_pal_valid_phys (pcs, MIKASA_HWRPB_PCS_MCHK_SIZE + 8) ||
+    ReadPQ (pcs + MIKASA_HWRPB_PCS_MCHK_SIZE) < MKP_LOGOUT_F_SIZE)
+    return M64;
+base = ReadPQ (pcs + MIKASA_HWRPB_PCS_MCHK_PA);
+if ((base & 7) || !mikasa_pal_build_long_logout (base, MIKASA_MCHK_K_DCSR))
+    return M64;
+return 0;
+}
+
 t_stat mikasa_pal_proc_intr (uint32 lvl)
 {
 uint32 vec = 0;
@@ -39237,16 +39263,18 @@ if (lvl & IPL_HALT)
     return STOP_HALT;
 if (ev5_mchk && pal_type == PAL_VMS) {
     t_stat r;
+    t_uint64 logout;
 
     ev5_mchk = 0;
     if (mikasa_pal_mces & MCES_INP)
         return STOP_HALT;
     mikasa_pal_mces |= MCES_INP;
     mikasa_pal_set_paltemp_raw (25, mikasa_pal_mces);
+    logout = mikasa_pal_vms_pci_logout ();
     r = mikasa_pal_interrupt_post (MIKASA_INT_K_MCHK,
         MIKASA_SCB_Q_SYSMCHK, 0, IPL_1F);
     if (r == SCPE_OK)
-        R[4] = M64;                     /* No logout frame available */
+        R[4] = logout;
     return r;
     }
 if (ev5_crd && ev4_state.hier_cre &&
@@ -40450,10 +40478,17 @@ if (r != SCPE_NOFNC)
 if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     (abval == EXC_RSVI) && (pal_type == PAL_VMS) &&
     (ev4_state.paltemp_raw[MIKASA_PT_ENT_IF] != 0)) {
-    sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
-        "MIKASA PAL SYSBOOT RSVI pc=%llX ir=%08X route=ptEntIF\n",
-        (unsigned long long) PC, ir);
-    return mikasa_pal_inst_fault (MIKASA_OSF_IF_K_OPCDEC);
+    t_uint64 scb_pa = (mikasa_pal_scbb + MIKASA_SCB_RSVI) & ~((t_uint64) 0xF);
+
+    /* Once VMS installs its reserved-instruction vector, it owns opcode
+       faults even if the simulator still tracks the SYSBOOT mappings. */
+    if (!mikasa_pal_valid_phys (scb_pa, 16) ||
+        !mikasa_scb_vector_pc_valid (ReadPQ (scb_pa))) {
+        sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
+            "MIKASA PAL SYSBOOT RSVI pc=%llX ir=%08X route=ptEntIF\n",
+            (unsigned long long) PC, ir);
+        return mikasa_pal_inst_fault (MIKASA_OSF_IF_K_OPCDEC);
+        }
     }
 
 if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
@@ -42287,13 +42322,12 @@ WritePQ (base + MKP_LOGOUT_S_BC_TAG, bc_tag);
 return base;
 }
 
-static t_uint64 mikasa_pal_build_long_logout (t_uint64 code)
+static t_uint64 mikasa_pal_build_long_logout (t_uint64 base, t_uint64 code)
 {
-t_uint64 base = mikasa_pal_impure + MKP_LOGOUT_F_BASE;
 t_uint64 logout_code = code;
 uint32 i;
 
-if ((mikasa_pal_impure == 0) || !mikasa_pal_valid_phys (base, MKP_LOGOUT_F_SIZE))
+if (!base || !mikasa_pal_valid_phys (base, MKP_LOGOUT_F_SIZE))
     return 0;
 mikasa_zero_phys (base, MKP_LOGOUT_F_SIZE);
 WritePL (base + MKP_LOGOUT_F_FRAME, MKP_LOGOUT_F_SIZE);
@@ -42345,7 +42379,8 @@ if (mikasa_pal_mces & MCES_INP) {
 mikasa_pal_mces |= MCES_INP;
 mikasa_pal_set_paltemp_raw (25, mikasa_pal_mces);
 mikasa_pal_save_impure_state ();
-frame = mikasa_pal_build_long_logout (code);
+frame = mikasa_pal_impure ? mikasa_pal_build_long_logout (
+    mikasa_pal_impure + MKP_LOGOUT_F_BASE, code) : 0;
 if (frame == 0)
     return STOP_MME;
 sim_debug (MIKASA_DBG_BOOT, &mikasa_dev,
