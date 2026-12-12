@@ -77,7 +77,8 @@ static uint8 nvr[50];
 
 extern uint32 int_req[IPL_HLVL];
 extern uint32 intr_summ;
-static UNIT m300x_unit[11];
+#define SCC_WORKSTATION_RX_UNIT 11
+static UNIT m300x_unit[SCC_WORKSTATION_RX_UNIT + 2];
 static uint8 rtc[14] = { [RTC_CSRA] = 0x26, [RTC_CSRB] = RTC_24H, [RTC_CSRD] = 0x80 };
 static double rtc_second, rtc_periodic;
 
@@ -594,8 +595,23 @@ return value;
 static void scc_input (uint32 chip, uint32 channel)
 {
 M300X_SCC_CHANNEL *ch = &scc[chip][channel];
-if (channel && !ch->rx_full && (ch->wr[3] & 1) && !(ch->wr[14] & 0x10))
+UNIT *receiver = &m300x_unit[SCC_WORKSTATION_RX_UNIT + chip];
+
+if (channel && !ch->rx_full && (ch->wr[3] & 1) && !(ch->wr[14] & 0x10) &&
+    !sim_is_active (receiver)) {
     ch->rx_full = (chip ? lk_rd (&ch->rx) : vs_rd (&ch->rx)) == SCPE_OK;
+    if (ch->rx_full)
+        sim_activate (receiver, scc_char_time (ch));
+    }
+}
+
+static t_stat m300x_scc_workstation_rx_svc (UNIT *uptr)
+{
+if (cpu_model == ALPHA_PLATFORM_M300X && (ssr & SSR_SCC_RUN)) {
+    scc_input ((uint32)(uptr - &m300x_unit[SCC_WORKSTATION_RX_UNIT]), 1);
+    m300x_ioctl_irq ();
+    }
+return SCPE_OK;
 }
 
 void m300x_workstation_input (void)
@@ -649,6 +665,10 @@ if (write) {
             else if (channel) {
                 if (chip) lk_wr (byte);
                 else vs_wr (byte);
+                /* The peripheral can reply only after receiving the command
+                   and sending a character back across the serial line. */
+                sim_activate_abs (&m300x_unit[SCC_WORKSTATION_RX_UNIT + chip],
+                                  2 * scc_char_time (ch));
                 }
             else if (console)
                 sim_putchar (byte);
@@ -666,6 +686,7 @@ if (write) {
         if (byte & 0x80) {
             memset (&scc[chip][1], 0, sizeof (*ch));
             sim_cancel (&m300x_unit[7 + (chip << 1)]);
+            sim_cancel (&m300x_unit[SCC_WORKSTATION_RX_UNIT + chip]);
             }
         scc[chip][1].wr[9] = byte & 0x3F;
         }
@@ -1023,6 +1044,8 @@ if (length == L_LONG) {
                 memset (scc, 0, sizeof (scc));
                 for (k = 6; k < 10; k++)
                     sim_cancel (&m300x_unit[k]);
+                sim_cancel (&m300x_unit[SCC_WORKSTATION_RX_UNIT]);
+                sim_cancel (&m300x_unit[SCC_WORKSTATION_RX_UNIT + 1]);
                 }
             if ((ssr & SSR_ISDN_RUN) && !(data & SSR_ISDN_RUN))
                 memset (&isdn, 0, sizeof (isdn));
@@ -1115,6 +1138,8 @@ int_req[TC_ERROR_PIN] &= ~TC_ERROR_SRC;
 memset (scc, 0, sizeof (scc));
 for (i = 6; i < 10; i++)
     sim_cancel (&m300x_unit[i]);
+sim_cancel (&m300x_unit[SCC_WORKSTATION_RX_UNIT]);
+sim_cancel (&m300x_unit[SCC_WORKSTATION_RX_UNIT + 1]);
 memset (scc_tx_ptr, 0, sizeof (scc_tx_ptr));
 memset (scc_rx_ptr, 0, sizeof (scc_rx_ptr));
 scc_dma_status = 0;
@@ -1164,7 +1189,9 @@ static UNIT m300x_unit[] = {
     { UDATA (&m300x_scc_txint_svc, 0, 0) },
     { UDATA (&m300x_scc_txint_svc, 0, 0) },
     { UDATA (&m300x_scc_txint_svc, 0, 0) },
-    { UDATA (&m300x_scc_tx_svc, 0, 0) }  /* SCC1-B printer DMA */
+    { UDATA (&m300x_scc_tx_svc, 0, 0) }, /* SCC1-B printer DMA */
+    { UDATA (&m300x_scc_workstation_rx_svc, 0, 0) }, /* Mouse RX */
+    { UDATA (&m300x_scc_workstation_rx_svc, 0, 0) }  /* Keyboard RX */
     };
 
 static uint8 m300x_rom_byte (uint32 descriptor, uint32 offset)
@@ -1371,7 +1398,8 @@ static MTAB m300x_mod[] = {
     };
 
 DEVICE m300x_dev = {
-    .name = "M300X", .units = m300x_unit, .numunits = 11, .modifiers = m300x_mod,
+    .name = "M300X", .units = m300x_unit, .numunits = sizeof (m300x_unit) / sizeof (m300x_unit[0]),
+    .modifiers = m300x_mod,
     .registers = m300x_reg, .aradix = 16,
     .awidth = 34, .aincr = 1, .dradix = 16, .dwidth = 32,
     .reset = m300x_reset, .attach = m300x_attach, .detach = m300x_detach

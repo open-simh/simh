@@ -381,6 +381,7 @@ if (data & 1) {                                         /* peripheral command */
 
         case 0xFD:
             sim_debug (DBG_CMD, &lk_dev, "jump to power-up\n");
+            lk_reset (&lk_dev);
             LK_SEND_CHAR (0x01);
             LK_SEND_CHAR (0x00);
             LK_SEND_CHAR (0x00);
