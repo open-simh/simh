@@ -14,6 +14,19 @@ The examples enable the JIT with `set cpu jit` after model selection. The simula
 
 On an AMD Ryzen 7 5700G with GCC 13.3 and OpenVMS V7.3, the Warp author reported roughly 11 times the original Mikasa throughput in the VUPSX DCL loop (about 8,100–8,750 iterations/s versus 718). On the DEC 3000, the author measured 2,865 iterations/s in VUPSX.COM and 23 VUPS in VUPS.COM.
 
+## GCC profile-guided builds
+
+The Make build uses a profile in `pgo-profile/` when its GCC version matches.
+Use `make alpha PGO=0` for an unprofiled build. To regenerate the profile,
+run these steps from the repository root:
+
+1. Run `./build-alpha-pgo.sh gen` to build an instrumented `BIN/alpha`.
+2. Run a representative guest workload and exit SIMH normally to write the counters.
+3. Run `./build-alpha-pgo.sh` to rebuild using the generated profile.
+
+The generation step moves the previous profile to `pgo-profile.old/`. Keep
+profiles produced by local test runs in the working copy.
+
 ## Credits
 
 Robert M. Supnik and the Open SIMH contributors developed the SIMH Alpha simulator. MIAI-MUSIF contributed the Alpha simulator improvements.
