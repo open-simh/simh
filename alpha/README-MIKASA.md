@@ -1,14 +1,18 @@
 # AlphaServer 1000
 
 Build with `make alpha`, then run `BIN/alpha`. The simulator starts with the
-AlphaStation 500au selected. Select a Mikasa processor before booting the
-AlphaServer 1000 firmware.
+AlphaStation 500au selected. Select an AlphaServer 1000 model before booting
+its firmware.
 
 | SIMH command | Processor |
 | --- | --- |
 | `SET CPU ALPHASERVER1000-4/200` | 21064, 200 MHz |
 | `SET CPU ALPHASERVER1000-4/233` | 21064A, 233 MHz |
 | `SET CPU ALPHASERVER1000-4/266` | 21064A, 266 MHz |
+
+The `MIKASA-4/200`, `MIKASA-4/233`, and `MIKASA-4/266` selectors are
+aliases for the same models. `SET CPU MIKASA` selects the 4/266. Use
+`SET MIKASA` for platform settings such as firmware and NVRAM.
 
 ## Boot an installed system
 
