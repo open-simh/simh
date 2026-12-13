@@ -1,7 +1,5 @@
 /* On-board Cirrus Logic CL-GD5422 on the AlphaServer 1000 EISA bus.
-   Packed 256-colour mode, as used by the OpenVMS GQ display server.
-   Register names and addressing follow the CL-GD542X Technical Reference
-   Manual, chapters 4, 5 and 9 (SR6/SR7, GR9/GRA/GRB, CR1B/CR27). */
+   Packed 256-colour mode, as used by the OpenVMS GQ display server. */
 
 #include "alpha_cirrus.h"
 #include "sim_video.h"
