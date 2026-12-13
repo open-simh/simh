@@ -16,9 +16,10 @@ On an AMD Ryzen 7 5700G with GCC 13.3 and OpenVMS V7.3, the Warp author reported
 
 ## GCC profile-guided builds
 
-The Make build uses a profile in `pgo-profile/` when its GCC version matches.
-Use `make alpha PGO=0` for an unprofiled build. To regenerate the profile,
-run these steps from the repository root:
+From a clean checkout, `make alpha` builds without a profile. With GCC, it
+can use a compatible local profile in `pgo-profile/`. Use `make alpha PGO=0`
+to skip local profiles. To generate a profile, run these steps from the
+repository root:
 
 1. Run `./build-alpha-pgo.sh gen` to build an instrumented `BIN/alpha`.
 2. Run a representative guest workload and exit SIMH normally to write the counters.
