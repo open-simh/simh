@@ -1,9 +1,7 @@
 /* alpha_ev4_pal_defs.h - EV4/Mikasa PAL constants
 
-   Source-aligned constants derived from:
-   - mikasa/dc21064.h
-   - mikasa/osf.h
-   - mikasa/cserve.h
+   Register encodings, vector offsets, and firmware interface values.
+   DEC's dc21064.h, osf.h, and cserve.h were consulted as technical references.
 */
 
 #ifndef ALPHA_EV4_PAL_DEFS_H
