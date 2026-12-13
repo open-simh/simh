@@ -30,3 +30,7 @@ profiles produced by local test runs in the working copy.
 ## Credits
 
 Robert M. Supnik and the Open SIMH contributors developed the SIMH Alpha simulator. MIAI-MUSIF contributed the Alpha simulator improvements.
+
+[MIAI-MUSIF](https://miai.musif.eu/chi-siamo/) is the joint contribution name
+of the Museo Interattivo di Archeologia Informatica (MIAI) in Rende and the
+Museo dell’Informatica Funzionante (MusIF) in Palazzolo Acreide.
