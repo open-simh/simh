@@ -927,7 +927,7 @@ new_rtime = sim_os_msec ();                         /* wall time */
 if (!sim_signaled_int_char &&
     ((new_rtime - sim_last_poll_kbd_time) > 500)) {
     sim_debug (DBG_CAL, &sim_timer_dev, "sim_rtcn_calb(tmr=%d) gratuitous keyboard poll after %d msecs\n", tmr, (int)(new_rtime - sim_last_poll_kbd_time));
-    (void)sim_poll_kbd ();
+    sim_poll_kbd_interrupt ();
     }
 ++rtc->calibrations;                                /* count calibrations */
 sim_debug (DBG_TRC, &sim_timer_dev, "sim_rtcn_calb(ticksper=%d, tmr=%d)\n", ticksper, tmr);
