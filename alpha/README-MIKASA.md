@@ -36,12 +36,18 @@ set cpu idle
 dep mikasa sccscale 2048
 set mikasa rompayload=mksrmrom.payload.bin
 set mikasa nvram=system.rtc
+set mikasa eisanvram=system.eisa
 attach -e dka0 system.img
 boot cpu
 ```
 
-At the SRM prompt (`>>>`), enter `BOOT DKA0`. Keep the same NVRAM file
-between sessions. Additional targets are DKA100 through DKA600 in steps of 100. ID 7 is
+At the SRM prompt (`>>>`), save the default boot device with
+`SET BOOTDEF_DEV DKA0`. Enter `SHOW BOOTDEF_DEV` to check the setting, then
+enter `BOOT` to start from that device. Reuse the same EISA NVRAM file
+between sessions to retain the setting. The separate `system.rtc` file
+stores RTC and CMOS state.
+
+Additional targets are DKA100 through DKA600 in steps of 100. ID 7 is
 reserved for the controller. For example, `ATTACH -R DKA600 archive.img`
 attaches an existing image read-only at target 6.
 
