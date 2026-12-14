@@ -1633,7 +1633,7 @@ typedef struct {
 static JIT_EV6_FETCH jit_ev6_fetch[JIT_EV6_PAGES];
 
 enum { SL_OPR, SL_LDQ_U, SL_LDL, SL_LDQ, SL_LDL_L, SL_LDQ_L, SL_STL, SL_STQ,
-    SL_STQ_U, SL_STL_C, SL_STQ_C, SL_NLU, SL_XFAR, SL_XABS, SL_BWX, SL_N };
+    SL_STQ_U, SL_STL_C, SL_STQ_C, SL_NLU, SL_XFAR, SL_XABS, SL_BWX, SL_EV6_PAGE, SL_N };
 
 static uint8 *jit_code = NULL;                          /* the code buffer */
 static uint8 *jit_hot = NULL, *jit_cold = NULL;         /* next free byte */
@@ -1923,6 +1923,16 @@ if (!fast_dpa_mapped (ea, acc, dtlb_spage, pa))
     return FALSE;
 jit_legacy_row_fill (ea);
 return TRUE;
+}
+
+/* Refill a missing EV6 RAM row without executing a guest instruction. */
+static uint8 *jit_ev6_page (t_uint64 ea, uint32 store)
+{
+t_uint64 pa;
+
+if (!jit_dpa (ea, store ? cm_wacc : cm_racc, &pa))
+    return NULL;
+return (uint8 *) M + pa;
 }
 
 static uint32 jit_ldq_u (t_uint64 ea, uint32 ra)        /* fast_ldq_u */
@@ -2492,6 +2502,7 @@ static void jit_emit_shared (void)
 {
 uint32 i;
 
+jit_slot[SL_EV6_PAGE] = (void *) jit_ev6_page;
 jit_slot[SL_BWX] = (void *) jit_bwx;
 jit_slot[SL_OPR] = (void *) jit_opr;
 jit_slot[SL_LDQ_U] = (void *) jit_ldq_u;
@@ -2582,6 +2593,8 @@ if ((size_t) (jp - jit_code) > JIT_SHARED_SIZE) {
 static void jit_selftest (void);
 #endif
 
+static t_bool jit_avx2 = FALSE;
+
 static t_bool jit_init (void)
 {
 void *p;
@@ -2603,6 +2616,9 @@ if (jit_data == NULL) {
     munmap (p, JIT_CODE_SIZE);
     return FALSE;
     }
+#if (__GNUC__ >= 5) || (defined (__clang__) && __clang_major__ >= 6)
+jit_avx2 = __builtin_cpu_supports ("avx2") != 0;
+#endif
 jit_code = (uint8 *) p;
 jit_slot = (void **) p;
 jit_hot = jit_code + JIT_SHARED_SIZE;
@@ -2644,8 +2660,9 @@ return jit_tab[ppn];
    less the instructions of the chain of runs done), r13 = fmem + run start
    + 128 (the run's words at [r13 + disp8]), r14 = &d_mini_tlb (the globals
    it reaches are at [r14 + disp32]) and r15 = the data cache rows (jit_st
-   is just before them).  rax, rcx, rdx, rsi, rdi and r8-r11 are scratch;
-   nothing is kept in them from one instruction to the next.  The code a
+   is just before them). RAX may carry a result to the next instruction,
+   and RDI holds the host address during a group of EV6 loads or stores.
+   The remaining caller-saved registers are scratch. The code a
    run only needs now and then (leaving it, the helpers) is made in the cold
    part of the buffer, so that the code that does run stays together.  r12
    is lowered by a run's instructions only when it chains or leaves. */
@@ -3110,6 +3127,31 @@ static void j_check (JIT_BLK *b, uint32 fo, uint32 s, uint32 e)
 unsigned char *stale = jc_exit_before (b, fo, s, JIT_STALE, TRUE);
 uint32 n = e - s + 1, j, c, st, nc;
 
+/* For long EV6 stretches check eight words per vector. Overlap the
+   last vector with its predecessor to stay within the checked range.
+   The signed disp8 from R13 addresses all 64 words in a run. */
+if (es40_fast && jit_avx2 && n >= 8) {
+    for (j = s; j <= e; j += 8) {
+        uint32 more = j != s;
+        uint8 *pool = jit_cold;
+
+        st = j + 7 > e ? e - 7 : j;
+        memcpy (pool, &b->w[st], 32);
+        jit_cold += 32;
+        JB4 (0xC4, 0xC1, 0x7E, 0x6F);                  /* vmovdqu ymm, [r13 + disp8] */
+        JB2 (more ? 0x4D : 0x45, (int) (4 * st) - 128);
+        JB4 (0xC5, more ? 0xF5 : 0xFD, 0xEF, more ? 0x0D : 0x05); /* vpxor ymm, ymm, [pool] */
+        x4 (0);
+        x_patch32 (jp - 4, pool);
+        if (more)
+            JB4 (0xC5, 0xFD, 0xEB, 0xC1);              /* vpor ymm0, ymm0, ymm1 */
+        }
+    JB4 (0xC4, 0xE2, 0x7D, 0x17);
+    x1 (0xC0);                                          /* vptest ymm0, ymm0 */
+    JB3 (0xC5, 0xF8, 0x77);                             /* vzeroupper */
+    x_jcc_to (XC_NE, stale);
+    return;
+    }
 if ((n >= 3) && (b->len >= 4)) {
     nc = (n + 3) >> 2;
     for (c = 0; c < nc; c++) {
@@ -3236,11 +3278,11 @@ j_exit (i, fo + 4 * i, i != 0, (i != 0)? b->w[i - 1]: 0, FALSE, 0, JIT_SLOW);
 
 /* EV6 uses a full-width page key. Only validated RAM pages get a tag.
    Leave the effective address intact on a miss for the cold helper. */
-static void j_ev6_memory (t_bool store, uint32 size, unsigned char *miss)
+static void j_ev6_address (t_bool store, uint32 size, unsigned char *unaligned, unsigned char *miss)
 {
 if (size > 1) {
     JB2 (0xA8, size - 1);                               /* test al, alignment mask */
-    x_jcc_to (XC_NE, miss);
+    x_jcc_to (XC_NE, unaligned);
     }
 x_mov_rr (1, X_RDX, X_RAX);
 x_shift_ri (1, 5, X_RDX, VA_N_OFF);
@@ -3249,6 +3291,11 @@ x_shift_ri (0, 4, X_RCX, 6);
 x_op_m (1, 0x3B, X_RDX, X_R15, X_RCX, 0, store ? 8 : 0);
 x_jcc_to (XC_NE, miss);
 x_op_m (1, 0x03, X_RAX, X_R15, X_RCX, 0, 16);
+}
+
+static void j_ev6_memory (t_bool store, uint32 size, unsigned char *miss)
+{
+j_ev6_address (store, size, miss, miss);
 if (store) {
     if (size == 2)
         x1 (0x66);                                      /* operand size override */
@@ -3257,6 +3304,77 @@ if (store) {
 else if (size < 4)
     x_op2_m (0, size == 1 ? 0xB6 : 0xB7, X_RAX, X_RAX, X_NOIDX, 0, 0);
 else x_op_m (1, size == 4 ? 0x63 : 0x8B, X_RAX, X_RAX, X_NOIDX, 0, 0);
+}
+
+/* Consecutive EV6 loads or stores may share a checked RAM translation.
+   Use the lowest displacement for the page test, but execute in program
+   order. All displacements have the same low bits. A page crossing or
+   alignment fault returns to the first instruction with no side effects. */
+static uint32 j_ev6_group (JIT_BLK *b, uint32 fo, uint32 i)
+{
+uint32 w = b->w[i], op = I_GETOP (w), rb = I_GETRB (w), end, j;
+t_bool store = op == OP_STL || op == OP_STQ;
+uint32 size = (op == OP_STL || op == OP_LDL) ? 4 : 8;
+int32 low = (int32) SEXT_MDSP (I_GETMDSP (w)), high = low;
+unsigned char *slow, *hit;
+
+if (!(jit_flags & (store ? JF_ST : JF_LD)))
+    return i;
+for (end = i; end < b->len; end++) {
+    uint32 next = b->w[end];
+    int32 d = (int32) SEXT_MDSP (I_GETMDSP (next));
+
+    if (I_GETOP (next) != op || I_GETRB (next) != rb ||
+        (!store && I_GETRA (next) == 31) || ((d - low) & (size - 1)))
+        break;
+    if ((d > high ? d : high) - (d < low ? d : low) > (int32) VA_M_OFF)
+        break;
+    if (d < low)
+        low = d;
+    if (d > high)
+        high = d;
+    if (!store && I_GETRA (next) == rb) {
+        end++;
+        break;
+        }
+    }
+if (end < i + 2)
+    return i;
+slow = jc_exit_before (b, fo, i, JIT_SLOW, FALSE);
+j_ea (rb, low);
+if (high != low) {
+    x_mov_rr (0, X_RCX, X_RAX);
+    x_alu_ri (0, XA_AND, X_RCX, VA_M_OFF);
+    x_alu_ri (0, XA_CMP, X_RCX, VA_M_OFF - (high - low));
+    x_jcc_to (XC_A, slow);
+    }
+j_ev6_address (store, size, slow, jit_cold);
+hit = jp;
+cold_begin ();
+x_mov_rr (1, X_RDI, X_RAX);
+x_mov_ri32 (X_RSI, store);
+x_call_slot (&jit_slot[SL_EV6_PAGE]);
+JB3 (0x48, 0x85, 0xC0);                                 /* test rax, rax */
+x_jcc_to (XC_E, slow);
+x_jmp_to (hit);
+cold_end ();
+x_mov_rr (1, X_RDI, X_RAX);
+for (j = i; j < end; j++) {
+    uint32 ra = I_GETRA (b->w[j]);
+    int32 off = (int32) SEXT_MDSP (I_GETMDSP (b->w[j])) - low;
+
+    if (store) {
+        if (j != i)
+            j_check (b, fo, j, j);                      /* previous store may have changed it */
+        xl (X_R8, ra);
+        x_op_m (size == 8, 0x89, X_R8, X_RDI, X_NOIDX, 0, off);
+        }
+    else {
+        x_op_m (1, size == 8 ? 0x8B : 0x63, X_RAX, X_RDI, X_NOIDX, 0, off);
+        xs (X_RAX, ra);
+        }
+    }
+return end - 1;
 }
 
 /* Only EV6 type 0 accesses are eligible. HW_LD/ST align down. The
@@ -3525,6 +3643,15 @@ for (i = 0; i < len; i++) {                             /* the instructions */
             ;
         j_prev_reg = J_NO_REG;                          /* j_check may clobber RAX */
         j_check (b, fo, i, e);
+        }
+    if (es40_fast && i + 1 < len && (I_GETOP (w) == OP_LDL || I_GETOP (w) == OP_LDQ ||
+        I_GETOP (w) == OP_STL || I_GETOP (w) == OP_STQ)) {
+        uint32 last = j_ev6_group (b, fo, i);
+
+        if (last != i) {
+            i = last;
+            continue;
+            }
         }
     switch (I_GETOP (w)) {
 
@@ -4339,6 +4466,11 @@ while (reason == 0) {
 #define FAST_LIT_r      0                               /* register operand */
 #define FAST_LIT_l      1                               /* literal operand */
 
+        /* On EV6, resume a translated run directly after an event or
+           PAL transition. Its entry checks the event budget and code. */
+        if (es40_fast) {
+            FAST_JIT_PROBE;
+            }
         FAST_NEXT_H;                                    /* counts run starts (JIT) */
 
         FAST_IALU_FNCS (FAST_OPR, ialu, r)
