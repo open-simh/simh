@@ -3554,6 +3554,12 @@ if (jit_last (b->w[len - 1]))                           /* it left already */
     ;
 else if (t <= (VA_M_OFF & ~3))
     j_chain (pg, b, fo, len, TRUE, b->w[len - 1], t, JIT_NEXT_SEQ);
+else if (es40_fast) {
+    /* Fall through the page boundary without recording a taken branch.
+       The target fetch still observes the ITB and event deadline. */
+    x_mov_mi (0, X_R15, X_NOIDX, 0, JS (ir), b->w[len - 1]);
+    j_xfar (len, t, 0);
+    }
 else j_exit (len, t, TRUE, b->w[len - 1], FALSE, 0, JIT_NEXT_SEQ);
 jit_hot = jp;
 for (s = pg->sites[fo >> 2]; s != NULL; s = s->next)    /* jumps waiting */
