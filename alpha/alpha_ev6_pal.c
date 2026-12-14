@@ -103,6 +103,7 @@ tb->last = tb->next;
 tb->next = (tb->next + 1) % EV6_TB_ENTRIES;
 if (tb == &ev6_itb)
     ev6_itb_changed ();
+else ++dtlb_gen;
 }
 
 static void ev6_tb_invalidate (EV6_TB *tb, t_bool single, t_bool all, t_uint64 va)
@@ -118,9 +119,13 @@ for (i = 0; i < EV6_TB_ENTRIES; i++) {
     }
 if (tb == &ev6_itb)
     ev6_itb_changed ();
+else ++dtlb_gen;
 }
 
-t_uint64 ev6_translate (t_uint64 va, uint32 acc, t_bool instruction, uint32 mode)
+/* Return the fault to the caller. A translated block must synchronize its
+   PC and event count before the interpreter can deliver the exception. */
+static uint32 ev6_resolve (t_uint64 va, uint32 acc, t_bool instruction, uint32 mode,
+    t_uint64 *pa, uint32 *rights)
 {
 EV6_TB *tb = instruction ? &ev6_itb : &ev6_dtb;
 EV6_TB_ENTRY *entry = &tb->entries[tb->last];
@@ -134,7 +139,7 @@ t_uint64 physical;
 uint32 i;
 
 if (sign && sign != (1ULL << (65 - width)) - 1)
-    ABORT1 (va, EXC_BVA + access);
+    return EXC_BVA + access;
 if ((spage & SPEN_48) && (va >> 46) == 0x3FFFE)
     physical = va & EV6_PA_MASK;
 else if ((spage & SPEN_43) && ((va >> 41) & 0x7F) == 0x7E) {
@@ -150,17 +155,74 @@ else {
             if (ev6_tb_match (tb, &tb->entries[i], vpn))
                 break;
         if (i == EV6_TB_ENTRIES)
-            ABORT1 (va, EXC_TBM + access);
+            return EXC_TBM + access;
         tb->last = i;
         entry = &tb->entries[i];
         }
     if (acc & ~entry->pte)
-        ABORT1 (va, mm_exc (acc & ~entry->pte) + access);
-    return ((t_uint64) (entry->pfn | (vpn & entry->gh_mask)) << VA_N_OFF) | VA_GETOFF (va);
+        return mm_exc (acc & ~entry->pte) + access;
+    *rights = entry->pte;
+    *pa = ((t_uint64) (entry->pfn | (vpn & entry->gh_mask)) << VA_N_OFF) | VA_GETOFF (va);
+    return 0;
     }
 if (mode != MODE_K)
-    ABORT1 (va, EXC_ACV + access);
-return physical;
+    return EXC_ACV + access;
+*rights = ACC_R (MODE_K) | ACC_W (MODE_K) | ACC_E (MODE_K);
+*pa = physical;
+return 0;
+}
+
+/* Keep the full virtual page number, including the sign extension. Each
+   entry represents one 8 KB slice even for a GH mapping or superpage. */
+typedef struct {
+    t_uint64 page, base, gen;
+    uint32 rights;
+    } EV6_PAGE;
+
+#define EV6_CACHE_SIZE 256
+static EV6_PAGE ev6_icache[EV6_CACHE_SIZE], ev6_dcache[EV6_CACHE_SIZE];
+
+static uint32 ev6_cached (t_uint64 va, uint32 acc, t_bool instruction, uint32 mode,
+    t_uint64 *pa, uint32 *rights)
+{
+t_uint64 page = va >> VA_N_OFF;
+t_uint64 gen = instruction ? itlb_gen : dtlb_gen;
+EV6_PAGE *entry = &(instruction ? ev6_icache : ev6_dcache)[page & (EV6_CACHE_SIZE - 1)];
+uint32 fault;
+
+if (entry->gen == gen && entry->page == page && !(acc & ~entry->rights)) {
+    *pa = entry->base | VA_GETOFF (va);
+    *rights = entry->rights;
+    return 0;
+    }
+fault = ev6_resolve (va, acc, instruction, mode, pa, rights);
+if (!fault) {
+    entry->page = page;
+    entry->base = *pa & ~(t_uint64) VA_M_OFF;
+    entry->rights = *rights;
+    entry->gen = gen;
+    }
+return fault;
+}
+
+t_uint64 ev6_translate (t_uint64 va, uint32 acc, t_bool instruction, uint32 mode)
+{
+t_uint64 pa;
+uint32 rights, fault;
+
+/* PAL hardware memory operations can override the normal access mode. */
+if (instruction && !pal_mode)
+    fault = ev6_cached (va, acc, TRUE, mode, &pa, &rights);
+else fault = ev6_resolve (va, acc, instruction, mode, &pa, &rights);
+if (fault)
+    ABORT1 (va, fault);
+return pa;
+}
+
+t_bool ev6_ram_page (t_uint64 va, uint32 acc, t_uint64 *pa, uint32 *rights)
+{
+return !ev6_cached (va, acc, FALSE, dtlb_cm, pa, rights) &&
+    ADDR_IS_MEM (*pa | VA_M_OFF);
 }
 
 static void ev6_set_pal_mode (uint32 mode)
@@ -374,7 +436,10 @@ switch (index) {
     case EV6_DTB_ASN0:
     case EV6_DTB_ASN1:
         /* SIMH issues only one data access at a time through the shared DTB. */
-        ev6_dtb.asn = (uint8) (value >> 56);
+        if (ev6_dtb.asn != (uint8) (value >> 56)) {
+            ev6_dtb.asn = (uint8) (value >> 56);
+            ++dtlb_gen;
+            }
         break;
     case EV6_DTB_ALT_MODE: ev6_alt_mode = (uint32) value & 3; break;
     case EV6_C_DATA:
@@ -400,13 +465,19 @@ switch (index) {
            barrier. The write leaves the captured fault state intact. */
         break;
     case EV6_M_CTL:
-        dtlb_set_spage ((uint32) ((value >> 1) & 7));
+        if (dtlb_spage != ((value >> 1) & 7)) {
+            dtlb_set_spage ((uint32) ((value >> 1) & 7));
+            ++dtlb_gen;
+            }
         break;
     case EV6_VA_CTL:
         if (value & 1)
             return ev6_unimplemented ("big-endian mode", value);
         ev6_va_ctl = value;
-        ev6_d_va48 = (value & 2) != 0;
+        if (ev6_d_va48 != ((value & 2) != 0)) {
+            ev6_d_va48 = (value & 2) != 0;
+            ++dtlb_gen;
+            }
         break;
     case EV6_DC_CTL:                                  /* The data cache is abstracted */
         break;

@@ -325,7 +325,8 @@ extern void st_acc (t_uint64 va, t_uint64 pa);
 #else
 #define ST_ACC(va,pa)
 #endif
-#define FAST_MMU_OK (mikasa_mmu_fast || m300x_fast)
+static t_bool es40_fast = FALSE;
+#define FAST_MMU_OK (mikasa_mmu_fast || m300x_fast || es40_fast)
 extern uint32 dtlb_spage;
 extern uint32 cm_racc, cm_wacc;
 extern UNIT cpu_unit;
@@ -358,6 +359,13 @@ static inline t_bool fast_dpa_mapped (t_uint64 va, uint32 acc, uint32 spage,
 uint32 vpn = VA_GETVPN (va);
 uint32 va_sext = VA_GETSEXT (va);
 
+if (es40_fast) {
+    uint32 rights;
+    if (!ev6_ram_page (va, acc, pa, &rights))
+        return FALSE;
+    ST_ACC (va, *pa);
+    return TRUE;
+    }
 if (((va_sext != 0) && (va_sext != VA_M_SEXT)) ||
     ((spage & SPEN_43) && (VPN_GETSP43 (vpn) == 2)) ||
     ((spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)))
@@ -3820,6 +3828,7 @@ is_mikasa = (cpu_model == ALPHA_PLATFORM_MIKASA);
 stop_check = (cpu_astop != 0) || (sim_brk_summ != 0);   /* set only by SCP */
 alpha_pcc_update_add ();                                /* SCP may have changed it */
 fast_loop_ok = !slow_trace && !stop_check;
+es40_fast = cpu_model == ALPHA_PLATFORM_ES40 && fast_loop_ok && alpha_fast_cache && !cpu_jit;
 
 intr_summ = pal_eval_intr (1);                          /* eval interrupts */
 
@@ -4380,7 +4389,7 @@ while (reason == 0) {
            the fast loop does the same fetch and goes on with the page.  An
            exception in it leaves the state the main loop has when ReadI
            runs: the instruction counted, ir not fetched yet. */
-        if (!mikasa_boot_fetch_plain)
+        if (!mikasa_boot_fetch_plain && !es40_fast)
             goto fast_exit_slow;
 #if defined (ALPHA_JIT)
         if (jit_flush_pending)                          /* the entry frees all */
@@ -4392,7 +4401,7 @@ while (reason == 0) {
             goto fast_exit_slow;
             }
 #endif
-        if (!(IFC_HIT (fpc) && (ifc.mem != NULL)) && !itlb_xfer_page (fpc)) {
+        if (!(IFC_HIT (fpc) && (ifc.mem != NULL)) && (es40_fast || !itlb_xfer_page (fpc))) {
             PC = fpc, sim_interval = fint - 1,
                 alpha_pcc_fx.q = fpcc + fpcc_add, ir = fir;
             JIT_STAT (jit_st_xf[7]++);

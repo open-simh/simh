@@ -109,6 +109,7 @@ void alpha_ncr_config_write (uint32 offset, t_uint64 value, uint32 length);
 t_bool alpha_ncr_pci_read (uint32 addr, t_bool memory, t_uint64 *value, uint32 length);
 t_bool alpha_ncr_pci_write (uint32 addr, t_bool memory, t_uint64 value, uint32 length);
 void ev6_reset (t_uint64 pal_base);
+t_bool ev6_ram_page (t_uint64 va, uint32 acc, t_uint64 *pa, uint32 *rights);
 t_uint64 ev6_translate (t_uint64 va, uint32 acc, t_bool instruction, uint32 mode);
 t_stat ev6_hw_instruction (uint32 instruction);
 t_stat ev6_call_pal (uint32 function);
