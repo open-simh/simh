@@ -1,0 +1,168 @@
+"""Verify the ES40 DE500 PCI function, serial ROM, DMA, and interrupts."""
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import time
+import zlib
+from pathlib import Path
+
+
+def desc(status, ctl, addr1, addr2):
+    return struct.pack('<IIII', status, ctl, addr1, addr2)
+
+
+def payload(mac):
+    return mac + bytes.fromhex('02000000000288b5') + b'x' * 46
+
+
+def run():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
+        peer.bind(('127.0.0.1', 0))
+        reserve.bind(('127.0.0.1', 0))
+        local = reserve.getsockname()
+        reserve.close()
+        peer.settimeout(3)
+        binary = Path(__file__).resolve().parents[2] / 'BIN/alpha'
+        with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as sim:
+            def prompt():
+                response = b''
+                deadline = time.monotonic() + 10
+                while not response.endswith(b'sim> '):
+                    remaining = max(deadline - time.monotonic(), 0)
+                    if not select.select([sim.stdout], [], [], remaining)[0]:
+                        raise RuntimeError(response.decode())
+                    chunk = os.read(sim.stdout.fileno(), 65536)
+                    if not chunk:
+                        raise RuntimeError(response.decode())
+                    response += chunk
+                return response[:-5].decode()
+
+            def cmd(command):
+                sim.stdin.write((command + '\n').encode())
+                sim.stdin.flush()
+                return prompt()
+
+            def deposit(addr, data):
+                for offset in range(0, len(data), 8):
+                    word = int.from_bytes(data[offset:offset + 8], 'little')
+                    cmd(f'dep {addr + offset:X} {word:X}')
+
+            def examine(location):
+                if isinstance(location, int):
+                    location = f'{location:X}'
+                output = cmd(f'ex {location}')
+                match = re.search(r':\s*([A-Fa-f0-9]+)', output)
+                assert match, output
+                return int(match[1], 16)
+
+            try:
+                prompt()
+                cmd('set cpu es40')
+                cmd('set cpu 256m')
+                cmd('reset es40')
+                endpoint = f'udp:{local[1]}:127.0.0.1:{peer.getsockname()[1]}'
+                attach = cmd(f'attach tulip {endpoint}')
+                assert f'attached to {endpoint}' in cmd('show tulip'), attach
+                mac = bytes.fromhex('020000000001')
+                packet = payload(mac)
+                mac_filter = b''.join(mac[i:i + 2] * 2 for i in (0, 2, 4))
+                deposit(0x3000, mac_filter * 16)
+                deposit(0x4000, packet[:40])
+                deposit(0x4100, packet[40:])
+                # A setup descriptor followed by one TX descriptor with two buffers.
+                deposit(0x2000, desc(1 << 31, (0x20 << 22) | 192, 0x3000, 0))
+                deposit(0x2010, desc(1 << 31, (0x388 << 22) | (20 << 11) | 40,
+                                     0x4000, 0x4100))
+                # RX uses a chain pointer and a second descriptor with two buffers.
+                deposit(0x2100, desc(1 << 31, (4 << 22) | 32, 0x5000, 0x2200))
+                deposit(0x2200, desc(1 << 31, (8 << 22) | (32 << 11) | 32,
+                                     0x5100, 0x5200))
+                def io(addr, value=None, quad=False):
+                    cmd(f'dep r2 {addr:X}')
+                    if value is not None:
+                        cmd(f'dep r1 {value:X}')
+                    word = (0x6C620000 if value is None else 0x7C220000) | (0x1000 if quad else 0)
+                    cmd(f'dep -l 1000 {word:X}')
+                    cmd('dep pc 1000')
+                    result = cmd('step 1')
+                    assert 'Step expired' in result, result
+                    return examine('r3') & (0xffffffffffffffff if quad else 0xffffffff)
+
+                config = 0x803FE002000
+                bar = 0x80200010000
+                requests = 0x801A0000300
+                assert examine('palmode') == 1
+                assert io(config) == 0xffffffff
+                cmd('set es40 de500')
+                assert io(config) == 0x00191011
+                assert io(config+0x2c) == 0x500b1011
+                io(config+0x14,0xffffffff)
+                assert io(config+0x14) == 0xffffff80
+                io(config+0x14,0x10000)
+                io(config+4,6)
+                io(0x80380000000,1,quad=True)
+
+                def rom_word(address):
+                    io(bar+0x48,0x800)
+                    for bit in range(8,-1,-1):
+                        val=0x801|((((6<<6)|address)>>bit)&1)*4
+                        io(bar+0x48,val)
+                        io(bar+0x48,val|2)
+                    assert io(bar+0x48)&8==0
+                    word=0
+                    for _ in range(16):
+                        io(bar+0x48,0x801)
+                        io(bar+0x48,0x803)
+                        word=(word<<1)|bool(io(bar+0x48)&8)
+                    io(bar+0x48,0x800)
+                    return word
+
+                station = b''.join(rom_word(i).to_bytes(2, 'little') for i in (10, 11, 12))
+                assert station == bytes.fromhex('08002b000002')
+                assert rom_word(9) == 0x0101            # format 1, one controller
+                assert rom_word(13) == 0x1e04          # slot 4, media table at byte 30
+                io(bar+0x20,0x2000)
+                io(bar+0x18,0x2100)
+                io(bar+0x38,0x10041)
+                io(bar+0x30,0x2002)
+                # SIMH probes the backend for reflected DEC loopback frames.
+                for _ in range(16):
+                    received, address = peer.recvfrom(1024)
+                    if received == packet:
+                        break
+                    assert received[12:14] == bytes.fromhex("9000"), received.hex()
+                else:
+                    raise AssertionError("Guest frame did not reach UDP peer")
+                assert io(requests,quad=True)&(1<<36)
+                io(bar+0x28,0x1ffff)
+                assert io(requests,quad=True)&(1<<36)==0
+                peer.sendto(payload(bytes.fromhex('020000000009')),address)
+                peer.sendto(packet,address)
+                cmd('dep -l 1100 C3FFFFFF')
+                for _ in range(12):
+                    cmd('dep pc 1100')
+                    cmd('step 500000')
+                    if examine(0x2200)&(1<<31)==0:
+                        break
+                assert examine(0x2100)&0xffffffff==0x200
+                assert examine(0x2200)&0xffffffff==(64<<16)|0x100
+                raw = b''.join(examine(addr).to_bytes(8, 'little')
+                               for addr in (*range(0x5000, 0x5020, 8), *range(0x5100, 0x5120, 8)))
+                assert raw == packet + struct.pack('<I', zlib.crc32(packet)), raw.hex()
+                assert io(requests,quad=True)&(1<<36)
+                io(bar+0x28,0x1ffff)
+                assert io(requests,quad=True)&(1<<36)==0
+                cmd('set es40 node500')
+                assert io(config) == 0xffffffff
+            finally:
+                sim.stdin.write(b'quit\n')
+                sim.stdin.flush()
+    print('PASS ES40 DE500 PCI configuration, serial ROM, DMA and interrupt')
+
+
+if __name__ == '__main__':
+    run()

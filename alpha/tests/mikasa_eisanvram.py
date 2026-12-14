@@ -67,6 +67,32 @@ def main():
             else:
                 assert video[8] == 1 and video[34] == 0x81
                 assert not any(video[115:])
+        # A new EEPROM reserves ISA audio resources only when WSS is enabled.
+        run(sim, root, ["set wss enabled", "set mikasa eisanvram=audio.bin",
+                        *check(0x1C80, 0xFF)])
+        audio = (root / "audio.bin").read_bytes()
+        assert b"SIM0001\0" in audio[0x280:0x400]
+        assert b"SIM0001\0" not in before[0x280:0x400]
+        start = 0x1000 + int.from_bytes(audio[62:64], "little")
+        records = iter(audio[start:0x17FC])
+        config = bytearray()
+        for byte in records:
+            if byte:
+                config.append(byte)
+            else:
+                count = next(records)
+                if not count:
+                    break
+                config.extend(bytes(count))
+        assert len(config) == 31 + 320
+        assert config[20] == 0x40               # unreadable slot ID
+        assert config[31+178] == 0x29           # level-triggered IRQ 9
+        assert config[31+192:31+196] == bytes((0x80, 0, 1, 0))
+        assert config[31+200:31+206] == bytes((0x87, 0x04, 0x06, 3, 0x88, 0x03))
+        for start, end in ((0, 0xBF8), (0x1000, 0x17FC)):
+            assert sum(audio[start:end]) == int.from_bytes(audio[end:end+4], "little")
+        run(sim, root, ["set wss enabled", select])
+        assert image.read_bytes() == before     # keep an existing ECU configuration
         # The last byte on page 31 and the same offset on page 0 are distinct.
         exercise = [*write(0xC00, 31), *write(0x8FF, 0x5C), *write(0xC00, 0),
                     *write(0x8FF, 0xA6), *write(0xC00, 31), "reset mikasa",

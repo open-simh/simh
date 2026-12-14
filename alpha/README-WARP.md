@@ -26,8 +26,38 @@ to keep the cache alone or `SET CPU CACHE=DISABLE` to turn both off.
 `SHOW CPU JIT` reports the number of blocks and instructions compiled.
 Breakpoints, instruction history and debug output suspend accelerated execution.
 
+### Optional ES40 peripherals
+
+Use `SET ES40 DE500` before `BOOT CPU` to install a DE500-BA on PCI
+hose 1, slot 4. Attach the `TULIP` device to a host network backend.
+For example, the following attaches an isolated UDP link with a peer
+listening locally on port 19010.
+
+```text
+set es40 de500
+attach tulip udp:19009:127.0.0.1:19010
+```
+
+SRM lists the adapter as `ewa0`. OpenVMS identifies it as `EWA0:`;
+the emulated media profile is 10BASE-T. `SET ES40 NODE500` removes
+the adapter. The adapter starts disabled.
+
+`SET WSS ENABLED` exposes the optional AD1848-compatible playback
+codec at ISA ports 0x604–0x60b. The ES40 routes WSS DMA through
+PCI hose 0 and the interrupt through the cascaded ISA PICs. SDL2 audio
+is required for host playback. Guest driver initialization for this
+audio option is still unverified.
+
+```sh
+python3 alpha/tests/es40_tulip.py
+python3 alpha/tests/mikasa_wss.py --es40
+```
+
+### EV6 validation
+
 The EV6 translator checks the current address space and access rights before
-mapping a RAM page. PALcode, device accesses and faults use the interpreter.
+mapping a RAM page. The JIT can also execute supported EV6 PAL instructions.
+Unsupported instructions, device accesses and faults use the interpreter.
 To compare execution modes on a supported host, run the same regression in
 each mode.
 

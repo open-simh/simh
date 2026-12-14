@@ -5,6 +5,7 @@
 */
 
 #include "alpha_defs.h"
+#include "alpha_wss.h"
 
 #define ES40_ROM_MEMORY (2u * 1024 * 1024)
 #define ES40_PA_MASK    0xFFFFFFFFFFFULL
@@ -48,6 +49,8 @@
 #define ES40_ALI_SLOT   7
 #define ES40_SCSI_SLOT  3
 #define ES40_SCSI_IRQ   (1ULL << 32)
+#define ES40_TULIP_SLOT 4
+#define ES40_TULIP_IRQ  36
 #define ES40_PERROR_NDS (1ULL << 8)
 #define ES40_PERROR_BITS 0xDFFULL
 #define ES40_COM1       0x801FC0003F8ULL
@@ -102,6 +105,8 @@ static t_uint64 es40_pchip_error_mask[2];
 static t_uint64 es40_pchip_error[2];
 static t_uint64 es40_pchip_ctl[2];
 static t_bool es40_scsi_pending;
+static t_bool es40_tulip_pending;
+static t_bool es40_de500;
 static uint16 es40_ali_command;
 static uint8 es40_cmos[128] = { [ES40_RTC_A] = 0x26, [ES40_RTC_B] = ES40_RTC_24HR };
 static uint8 es40_cmos_selector;
@@ -118,6 +123,7 @@ typedef struct {
     t_bool single, icw4, auto_eoi, read_isr;
     } ES40_PIC;
 static ES40_PIC es40_pic[2];
+static uint8 es40_wss_irq;
 
 static t_stat es40_rtc_service (UNIT *uptr);
 static t_stat es40_console_service (UNIT *uptr);
@@ -126,9 +132,22 @@ static UNIT es40_units[] = {
     { UDATA (es40_console_service, 0, 0) }
     };
 
+static uint8 es40_pic_pending (const ES40_PIC *pic);
+
+static uint8 es40_pic_requests (const ES40_PIC *pic)
+{
+uint8 requests = pic->request;
+
+if (es40_wss_irq && ((es40_wss_irq >> 3) == (pic == &es40_pic[1])))
+    requests |= 1u << (es40_wss_irq & 7);
+if (pic == &es40_pic[0] && es40_pic_pending (&es40_pic[1]))
+    requests |= 1u << 2;
+return requests;
+}
+
 static uint8 es40_pic_pending (const ES40_PIC *pic)
 {
-uint8 pending = pic->request & ~pic->mask;
+uint8 pending = es40_pic_requests (pic) & ~pic->mask;
 
 if (pic->in_service) {
     uint8 priority = pic->in_service & -pic->in_service;
@@ -138,10 +157,16 @@ if (pic->in_service) {
 return pending;
 }
 
+void es40_wss_set_irq (uint32 irq, t_bool asserted)
+{
+es40_wss_irq = asserted && irq < 16 ? (uint8)irq : 0;
+}
+
 static t_uint64 es40_device_requests (void)
 {
 return (es40_pic_pending (&es40_pic[0]) ? ES40_ISA_IRQ : 0) |
-    (es40_scsi_pending ? ES40_SCSI_IRQ : 0);
+    (es40_scsi_pending ? ES40_SCSI_IRQ : 0) |
+    (es40_tulip_pending ? 1ULL << ES40_TULIP_IRQ : 0);
 }
 
 static uint32 es40_rtc_rate (void)
@@ -220,6 +245,7 @@ es40_dim0 = 0;
 es40_tig_halt = 0;
 es40_pci_reset = 0;
 es40_scsi_pending = FALSE;
+es40_tulip_pending = FALSE;
 es40_flash_mode = FLASH_ARRAY;
 es40_cmos_selector = 0;
 es40_cmos[ES40_RTC_C] = 0;
@@ -229,6 +255,7 @@ memset (&es40_uart, 0, sizeof (es40_uart));
 es40_uart.tx_pending = TRUE;
 sim_cancel (&es40_units[1]);
 memset (es40_pic, 0, sizeof (es40_pic));
+es40_wss_irq = 0;
 es40_pic[0].mask = es40_pic[1].mask = 0xFF;
 memset (es40_dpr, 0, sizeof (es40_dpr));
 memset (es40_ocp, ' ', ES40_OCP_WIDTH);
@@ -254,7 +281,11 @@ if (MEMSIZE >= (64u << 20)) {
     es40_dpr[0x81] = (uint8) (MEMSIZE >> 26);           /* Size in 64 MiB units */
     }
 es40_rtc_schedule ();
-return cpu_model == ALPHA_PLATFORM_ES40 ? alpha_ncr_reset (32) : SCPE_OK;
+if (cpu_model == ALPHA_PLATFORM_ES40) {
+    alpha_tulip_reset (ES40_TULIP_IRQ);
+    return alpha_ncr_reset (32);
+    }
+return SCPE_OK;
 }
 
 static t_stat es40_set_rom (UNIT *uptr, int32 val, CONST char *path, void *desc)
@@ -499,14 +530,12 @@ void es40_scsi_irq (t_bool asserted)
 es40_scsi_pending = asserted;
 }
 
-t_bool es40_scsi_dma_pa (uint32 addr, t_uint64 *pa)
+static t_bool es40_pci_dma_pa (uint32 hose, uint32 addr, t_uint64 *pa)
 {
-const t_uint64 *windows = es40_pchip_windows[1];
+const t_uint64 *windows = es40_pchip_windows[hose];
 uint32 i;
 
-if ((es40_pci_reset & 0x40) || !(alpha_ncr_config_read (4, L_LONG) & 4))
-    return FALSE;
-if ((es40_pchip_ctl[1] & (1u << 5)) && addr >= 0x80000 && addr < 0x100000)
+if ((es40_pchip_ctl[hose] & (1u << 5)) && addr >= 0x80000 && addr < 0x100000)
     return FALSE;                                      /* PCI legacy window hole */
 for (i = 0; i < 4; i++) {
     t_uint64 base = windows[i], mask = windows[4 + i] | 0xFFFFF;
@@ -531,6 +560,43 @@ for (i = 0; i < 4; i++) {
     return ADDR_IS_MEM (*pa);
     }
 return FALSE;
+}
+
+t_bool es40_scsi_dma_pa (uint32 addr, t_uint64 *pa)
+{
+return !(es40_pci_reset & 0x40) && (alpha_ncr_config_read (4, L_LONG) & 4) &&
+    es40_pci_dma_pa (1, addr, pa);
+}
+
+t_bool es40_wss_dma_read_byte (uint32 addr, uint8 *value)
+{
+t_uint64 pa;
+
+if ((es40_pci_reset & 0x20) || !es40_pci_dma_pa (0, addr, &pa))
+    return FALSE;
+*value = (uint8)ReadPB (pa);
+return TRUE;
+}
+
+static t_bool es40_tulip_visible (void)
+{
+return es40_de500 && !(es40_pci_reset & 0x40);
+}
+
+void es40_tulip_irq (t_bool asserted)
+{
+es40_tulip_pending = es40_tulip_visible () && asserted;
+}
+
+t_bool es40_tulip_dma_pa (uint32 addr, t_uint64 *pa)
+{
+return es40_tulip_visible () && (alpha_tulip_config_read (4) & 4) &&
+    es40_pci_dma_pa (1, addr, pa);
+}
+
+static t_bool es40_tulip_config_selected (uint32 hose, uint32 offset)
+{
+return hose == 1 && (offset >> 8) == (ES40_TULIP_SLOT << 3) && es40_tulip_visible ();
 }
 
 static uint32 es40_ali_config_dword (uint32 reg)
@@ -563,6 +629,14 @@ if (es40_scsi_config_selected (hose, offset)) {
     *value = alpha_ncr_config_read (offset & 0xFF, length);
     return;
     }
+if (es40_tulip_config_selected (hose, offset)) {
+    *value = alpha_tulip_config_read (reg);
+    if (length == L_QUAD)
+        *value |= (t_uint64)alpha_tulip_config_read (reg + 4) << 32;
+    else
+        *value = (*value >> ((offset & 3) * 8)) & masks[length];
+    return;
+    }
 if (es40_ali_config_selected (hose, offset)) {
     *value = es40_ali_config_dword (reg);
     if (length == L_QUAD)
@@ -576,6 +650,21 @@ static void es40_pci_config_write (uint32 hose, uint32 offset, uint32 length, t_
 {
 if (es40_scsi_config_selected (hose, offset))
     alpha_ncr_config_write (offset & 0xFF, value, length);
+else if (es40_tulip_config_selected (hose, offset)) {
+    uint32 reg = offset & 0xFC;
+
+    if (length == L_QUAD) {
+        alpha_tulip_config_write (reg, (uint32)value);
+        alpha_tulip_config_write (reg + 4, (uint32)(value >> 32));
+        }
+    else {
+        uint32 shift = (offset & 3) * 8;
+        uint32 mask = (length == L_BYTE ? M8 : length == L_WORD ? M16 : M32) << shift;
+
+        alpha_tulip_config_write (reg,
+            (alpha_tulip_config_read (reg) & ~mask) | (((uint32)value << shift) & mask));
+        }
+    }
 else if (!es40_ali_config_selected (hose, offset))
     es40_pchip_error_set (hose, ES40_PERROR_NDS, (0xBULL << 52) | ((t_uint64) (offset & ~3u) << 16));
 else if ((offset & 0xFF) == 4 || (length == L_QUAD && (offset & 0xFF) == 0)) {
@@ -882,9 +971,8 @@ else if (value & 0x20) {
     }
 }
 
-static uint8 es40_pic_ack (void)
+static uint32 es40_pic_acknowledge (ES40_PIC *pic)
 {
-ES40_PIC *pic = &es40_pic[0];
 uint8 pending = es40_pic_pending (pic);
 uint32 irq;
 
@@ -895,22 +983,47 @@ for (irq = 0; irq < 8; irq++) {
         pic->request &= ~bit;
         if (!pic->auto_eoi)
             pic->in_service |= bit;
-        return pic->vector | (uint8) irq;
+        break;
         }
     }
-return pic->vector | 7;                                /* Spurious acknowledge */
+return irq;
+}
+
+static uint8 es40_pic_ack (void)
+{
+ES40_PIC *pic = &es40_pic[0];
+uint32 irq = es40_pic_acknowledge (pic);
+
+if (irq == 2) {
+    pic = &es40_pic[1];
+    irq = es40_pic_acknowledge (pic);
+    }
+return pic->vector | (uint8)(irq < 8 ? irq : 7);       /* Spurious acknowledge */
 }
 
 t_bool es40_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
 {
 uint32 index, hose;
 ES40_PIC *pic;
+uint8 byte;
+
+if (length == L_BYTE && pa - ES40_ISA_IO < 0x10000 &&
+    !(es40_pci_reset & 0x20) && wss_io_read ((uint32)(pa - ES40_ISA_IO), &byte)) {
+    *value = byte;
+    return TRUE;
+    }
 
 if (!(es40_pci_reset & 0x40) &&
     ((pa - ES40_PCI1_MEM < 0x100000000ULL &&
       alpha_ncr_pci_read ((uint32) (pa - ES40_PCI1_MEM), TRUE, value, length)) ||
      (pa - ES40_PCI1_IO < 0x2000000 &&
       alpha_ncr_pci_read ((uint32) (pa - ES40_PCI1_IO), FALSE, value, length))))
+    return TRUE;
+if (es40_tulip_visible () &&
+    ((pa - ES40_PCI1_MEM < 0x100000000ULL &&
+      alpha_tulip_pci_read ((uint32)(pa - ES40_PCI1_MEM), TRUE, value, length)) ||
+     (pa - ES40_PCI1_IO < 0x2000000 &&
+      alpha_tulip_pci_read ((uint32)(pa - ES40_PCI1_IO), FALSE, value, length))))
     return TRUE;
 if (es40_pci_config_address (pa, &hose, &index)) {
     es40_pci_config_read (hose, index, length, value);
@@ -926,7 +1039,7 @@ if (length == L_BYTE && pa >= ES40_COM1 && pa < ES40_COM1 + 8) {
     return TRUE;
     }
 if (length == L_BYTE && (pic = es40_pic_address (pa)) != NULL) {
-    *value = (pa & 1) ? pic->mask : (pic->read_isr ? pic->in_service : pic->request);
+    *value = (pa & 1) ? pic->mask : (pic->read_isr ? pic->in_service : es40_pic_requests (pic));
     return TRUE;
     }
 if (pa == ES40_PCI0_IACK) {
@@ -1004,11 +1117,21 @@ t_bool es40_write_io (t_uint64 pa, t_uint64 value, uint32 length)
 uint32 index, hose;
 ES40_PIC *pic;
 
+if (length == L_BYTE && pa - ES40_ISA_IO < 0x10000 &&
+    !(es40_pci_reset & 0x20) && wss_io_write ((uint32)(pa - ES40_ISA_IO), (uint8)value))
+    return TRUE;
+
 if (!(es40_pci_reset & 0x40) &&
     ((pa - ES40_PCI1_MEM < 0x100000000ULL &&
       alpha_ncr_pci_write ((uint32) (pa - ES40_PCI1_MEM), TRUE, value, length)) ||
      (pa - ES40_PCI1_IO < 0x2000000 &&
       alpha_ncr_pci_write ((uint32) (pa - ES40_PCI1_IO), FALSE, value, length))))
+    return TRUE;
+if (es40_tulip_visible () &&
+    ((pa - ES40_PCI1_MEM < 0x100000000ULL &&
+      alpha_tulip_pci_write ((uint32)(pa - ES40_PCI1_MEM), TRUE, value, length)) ||
+     (pa - ES40_PCI1_IO < 0x2000000 &&
+      alpha_tulip_pci_write ((uint32)(pa - ES40_PCI1_IO), FALSE, value, length))))
     return TRUE;
 if (es40_pci_config_address (pa, &hose, &index)) {
     es40_pci_config_write (hose, index, length, value);
@@ -1055,8 +1178,10 @@ if (es40_pchip_address (pa, &hose, &index)) {
     else if (index == 0x20) {
         /* Each SPRST write toggles the PCI bus reset signal (section 8.7). */
         es40_pci_reset ^= 0x20u << hose;
-        if (hose == 1 && (es40_pci_reset & 0x40))
+        if (hose == 1 && (es40_pci_reset & 0x40)) {
+            alpha_tulip_reset (ES40_TULIP_IRQ);
             return alpha_ncr_reset (32) == SCPE_OK;
+            }
         }
     else
         return FALSE;
@@ -1097,7 +1222,27 @@ if (value & ES40_MISC_ACL)
 return TRUE;
 }
 
+static t_stat es40_set_de500 (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+if (cptr && *cptr)
+    return SCPE_ARG;
+es40_de500 = val != 0;
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    alpha_tulip_reset (ES40_TULIP_IRQ);
+return SCPE_OK;
+}
+
+static t_stat es40_show_de500 (FILE *stream, UNIT *uptr, int32 val, CONST void *desc)
+{
+fprintf (stream, "DE500=%s", es40_de500 ? "enabled" : "disabled");
+return SCPE_OK;
+}
+
 static MTAB es40_mod[] = {
+    { MTAB_XTD | MTAB_VDV, 1, "DE500", "DE500",
+      es40_set_de500, es40_show_de500, NULL, "Install the DE500-BA on PCI hose 1" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NODE500",
+      es40_set_de500, NULL, NULL, "Remove the DE500-BA from PCI hose 1" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "ROM",
       es40_set_rom, NULL, NULL, "Set the decompressed ES40 SRM image" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 1, NULL, "FLASH",

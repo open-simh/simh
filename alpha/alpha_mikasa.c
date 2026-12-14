@@ -4034,7 +4034,7 @@ if (!file && errno == ENOENT) {
     file = sim_fopen (cptr, "wb+x");
     if (file) {
         creating = TRUE;
-        mikasa_eisa_factory (image, mikasa_vga_model == VGA_GD5422);
+        mikasa_eisa_factory (image, mikasa_vga_model == VGA_GD5422, !(wss_dev.flags & DEV_DIS));
         if (fwrite (image, 1, sizeof (image), file) != sizeof (image) || fflush (file))
             status = SCPE_IOERR;
         }
@@ -4071,7 +4071,7 @@ return SCPE_OK;
 static uint8 *mikasa_eisa_byte (uint32 port)
 {
 if (!mikasa_eisa_initialized) {
-    mikasa_eisa_factory (mikasa_eisa_cram, mikasa_vga_model == VGA_GD5422);
+    mikasa_eisa_factory (mikasa_eisa_cram, mikasa_vga_model == VGA_GD5422, !(wss_dev.flags & DEV_DIS));
     mikasa_eisa_initialized = TRUE;
     }
 return &mikasa_eisa_cram[mikasa_eisa_cram_page * MIKASA_EISA_CRAM_SIZE +
@@ -4536,7 +4536,7 @@ static uint8 mikasa_tulip_read_b (uint32 reg)
 uint8 val;
 
 reg = reg & (MIKASA_TULIP_REG_SIZE - 1);
-if (reg == MIKASA_TULIP_CSR_SIO) {
+if (reg == MIKASA_TULIP_CSR_SIO && cpu_model != ALPHA_PLATFORM_ES40) {
     val = mikasa_tulip_enetrom[mikasa_tulip_enetrom_idx &
         (MIKASA_TULIP_ENETROM_BYTES - 1)];
     if (mikasa_tulip_enetrom_idx < (MIKASA_TULIP_ENETROM_BYTES - 1))
@@ -4589,10 +4589,16 @@ static void mikasa_tulip_update_irq (void)
 uint32 status = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_STATUS);
 uint32 intr = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_INTR);
 uint32 pending = status & intr;
+t_bool asserted;
 
 /* CSR7 requires both the event enable and its summary enable. */
-if (((intr & MIKASA_TULIP_STS_NORMAL) && (pending & MIKASA_TULIP_NORMAL_CAUSES)) ||
-    ((intr & MIKASA_TULIP_STS_ABNORMAL) && (pending & MIKASA_TULIP_ABNORMAL_CAUSES)))
+asserted = ((intr & MIKASA_TULIP_STS_NORMAL) && (pending & MIKASA_TULIP_NORMAL_CAUSES)) ||
+    ((intr & MIKASA_TULIP_STS_ABNORMAL) && (pending & MIKASA_TULIP_ABNORMAL_CAUSES));
+if (cpu_model == ALPHA_PLATFORM_ES40) {
+    es40_tulip_irq (asserted);
+    return;
+    }
+if (asserted)
     mikasa_irq_summary |= MIKASA_TULIP_INTBIT;
 else
     mikasa_irq_summary &= ~MIKASA_TULIP_INTBIT;
@@ -4607,6 +4613,41 @@ mikasa_tulip_srom_bits = 0;
 mikasa_tulip_srom_out = 0;
 mikasa_tulip_srom_out_bits = 0;
 return;
+}
+
+/* The 21143 reads a 93C46 in 16-bit organization. A READ command sends
+   three opcode bits followed by a six-bit word address, then reads MSB first. */
+static void alpha_tulip_srom_clock (uint32 value)
+{
+uint32 old = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_SIO);
+uint32 output = old & MIKASA_TULIP_SIO_EE_DATAOUT;
+uint32 select = MIKASA_TULIP_SIO_EESEL | MIKASA_TULIP_SIO_EE_CS;
+
+if ((value & select) != select) {
+    mikasa_tulip_srom_reset_state ();
+    output = 0;
+    }
+else if ((value & MIKASA_TULIP_SIO_EE_CLK) && !(old & MIKASA_TULIP_SIO_EE_CLK)) {
+    if (mikasa_tulip_srom_bits < 3 + MIKASA_TULIP_SROM_ADDR_BITS) {
+        mikasa_tulip_srom_shift = (mikasa_tulip_srom_shift << 1) |
+            ((value & MIKASA_TULIP_SIO_EE_DATAIN) != 0);
+        output = MIKASA_TULIP_SIO_EE_DATAOUT;
+        if (++mikasa_tulip_srom_bits == 3 + MIKASA_TULIP_SROM_ADDR_BITS &&
+            (mikasa_tulip_srom_shift >> MIKASA_TULIP_SROM_ADDR_BITS) == MIKASA_TULIP_SROM_READ) {
+            uint32 address = (mikasa_tulip_srom_shift & 63) * 2;
+
+            mikasa_tulip_srom_out = mikasa_tulip_srom[address] |
+                ((uint32)mikasa_tulip_srom[address + 1] << 8);
+            mikasa_tulip_srom_out_bits = 16;
+            output = 0;                                /* dummy bit before the word */
+            }
+        }
+    else if (mikasa_tulip_srom_out_bits)
+        output = (mikasa_tulip_srom_out >> --mikasa_tulip_srom_out_bits) & 1 ?
+            MIKASA_TULIP_SIO_EE_DATAOUT : 0;
+    }
+mikasa_tulip_set_l (MIKASA_TULIP_CSR_SIO,
+    (value & ~(MIKASA_TULIP_SIO_EE_DATAOUT | 0x80000000u)) | output);
 }
 
 static void mikasa_tulip_init_srom (void)
@@ -4654,12 +4695,48 @@ return;
 }
 
 
+static t_bool alpha_tulip_dma_read_byte (uint32 addr, uint8 *value)
+{
+t_uint64 pa;
+
+if (cpu_model != ALPHA_PLATFORM_ES40)
+    return mikasa_pci_dma_read_byte (addr, value);
+if (!es40_tulip_dma_pa (addr, &pa))
+    return FALSE;
+*value = mikasa_read_phys_byte (pa);
+return TRUE;
+}
+
+static t_bool alpha_tulip_dma_write_byte (uint32 addr, uint8 value)
+{
+t_uint64 pa;
+
+if (cpu_model != ALPHA_PLATFORM_ES40)
+    return mikasa_pci_dma_write_byte (addr, value);
+if (!es40_tulip_dma_pa (addr, &pa))
+    return FALSE;
+mikasa_write_phys_byte (pa, value);
+return TRUE;
+}
+
+static t_bool alpha_tulip_dma_read_long (uint32 addr, uint32 *value)
+{
+t_uint64 pa;
+
+if (cpu_model != ALPHA_PLATFORM_ES40)
+    return mikasa_pci_dma_read_long (addr, value);
+if (!es40_tulip_dma_pa (addr, &pa) || (pa & 3))
+    return FALSE;
+*value = mikasa_read_phys_long (pa);
+return TRUE;
+}
+
 static t_bool mikasa_tulip_dma_write_l (uint32 addr, uint32 val)
 {
-return mikasa_pci_dma_write_byte (addr, (uint8) val) &&
-    mikasa_pci_dma_write_byte (addr + 1, (uint8) (val >> 8)) &&
-    mikasa_pci_dma_write_byte (addr + 2, (uint8) (val >> 16)) &&
-    mikasa_pci_dma_write_byte (addr + 3, (uint8) (val >> 24));
+return alpha_tulip_dma_write_byte (addr, (uint8) val) &&
+    alpha_tulip_dma_write_byte (addr + 1, (uint8) (val >> 8)) &&
+    alpha_tulip_dma_write_byte (addr + 2, (uint8) (val >> 16)) &&
+    alpha_tulip_dma_write_byte (addr + 3, (uint8) (val >> 24));
 }
 
 static uint32 mikasa_tulip_next_desc (uint32 desc, uint32 ctl, uint32 addr2,
@@ -4677,10 +4754,10 @@ return desc + 16 + mikasa_tulip_desc_skip;
 static t_bool mikasa_tulip_read_desc (uint32 desc, uint32 *status,
     uint32 *ctl, uint32 *addr1, uint32 *addr2)
 {
-return mikasa_pci_dma_read_long (desc, status) &&
-    mikasa_pci_dma_read_long (desc + 4, ctl) &&
-    mikasa_pci_dma_read_long (desc + 8, addr1) &&
-    mikasa_pci_dma_read_long (desc + 12, addr2);
+return alpha_tulip_dma_read_long (desc, status) &&
+    alpha_tulip_dma_read_long (desc + 4, ctl) &&
+    alpha_tulip_dma_read_long (desc + 8, addr1) &&
+    alpha_tulip_dma_read_long (desc + 12, addr2);
 }
 
 static void mikasa_tulip_raise (uint32 causes)
@@ -4707,7 +4784,7 @@ if (bytes > (sizeof (packet->msg) - packet->len)) {
     return TRUE;
     }
 for (i = 0; i < bytes; i++)
-    if (!mikasa_pci_dma_read_byte (addr + i, &packet->msg[packet->len + i]))
+    if (!alpha_tulip_dma_read_byte (addr + i, &packet->msg[packet->len + i]))
         return FALSE;
 packet->len += bytes;
 return TRUE;
@@ -4768,7 +4845,7 @@ uint32 i;
 if (bytes > (packet->crc_len - *offset))
     bytes = packet->crc_len - *offset;
 for (i = 0; i < bytes; i++)
-    if (!mikasa_pci_dma_write_byte (addr + i, packet->msg[*offset + i]))
+    if (!alpha_tulip_dma_write_byte (addr + i, packet->msg[*offset + i]))
         return FALSE;
 *offset += bytes;
 return TRUE;
@@ -5017,6 +5094,10 @@ switch (reg) {
         break;
 
     case MIKASA_TULIP_CSR_SIO:
+        if (cpu_model == ALPHA_PLATFORM_ES40) {
+            alpha_tulip_srom_clock (val);
+            break;
+            }
         mikasa_tulip_enetrom_idx = 0;
         mikasa_tulip_set_l (reg, val & 0x7FFFFFFFu);
         mikasa_tulip_srom_reset_state ();
@@ -8873,6 +8954,70 @@ if (mask != 0)
     mikasa_tulip_cfg[reg >> 2] =
         mikasa_masked_update (mikasa_tulip_cfg[reg >> 2], val, mask);
 return;
+}
+
+/* PCI accessors for the ES40 bus. The Mikasa configuration path uses the
+   same register bank with its own address decoding. */
+void alpha_tulip_reset (uint8 irq)
+{
+uint32 crc;
+static const uint8 media_leaf[] = {
+    0x00, 0x08, 1,                         /* autosense, one media block */
+    0x86, 2, 0, 0, 0, 0, 0               /* 10BASE-T SIA and GPIO control */
+};
+
+memset (mikasa_tulip_cfg, 0, sizeof (mikasa_tulip_cfg));
+mikasa_tulip_cfg[0] = 0x00191011u;        /* DEC 21143 */
+mikasa_tulip_cfg[1] = 0x02800000u;
+mikasa_tulip_cfg[2] = 0x02000041u;
+mikasa_tulip_cfg[4] = 1;                 /* I/O BAR */
+mikasa_tulip_cfg[11] = 0x500B1011u;      /* DEC DE500-BA */
+mikasa_tulip_cfg[15] = 0x100u | irq;
+mikasa_tulip_init_srom ();
+memset (mikasa_tulip_srom, 0, 20);
+mikasa_tulip_srom[18] = 1;              /* SROM format version */
+mikasa_tulip_srom[19] = 1;              /* one controller */
+mikasa_tulip_srom[25] = 2;              /* distinct from the Mikasa adapter */
+mikasa_tulip_srom[26] = 4;
+mikasa_tulip_srom[27] = 30;
+mikasa_tulip_srom[28] = 0;
+memcpy (mikasa_tulip_srom + 30, media_leaf, sizeof (media_leaf));
+crc = eth_crc32 (0, mikasa_tulip_srom, MIKASA_TULIP_SROM_BYTES - 2);
+mikasa_tulip_srom[126] = (uint8)crc;
+mikasa_tulip_srom[127] = (uint8)(crc >> 8);
+mikasa_tulip_reset_regs ();
+}
+
+uint32 alpha_tulip_config_read (uint32 reg)
+{
+return mikasa_tulip_conf_read_l (0, reg);
+}
+
+void alpha_tulip_config_write (uint32 reg, uint32 value)
+{
+mikasa_tulip_conf_write_l (0, reg, value);
+}
+
+t_bool alpha_tulip_pci_read (uint32 addr, t_bool memory, t_uint64 *value, uint32 length)
+{
+uint32 reg;
+
+if (length > L_LONG || !(mikasa_tulip_cfg[1] & (memory ? 2 : 1)) ||
+    !mikasa_tulip_bar_reg (addr, memory ? 0x14 : 0x10, M32, &reg))
+    return FALSE;
+*value = mikasa_tulip_read_len (reg, length);
+return TRUE;
+}
+
+t_bool alpha_tulip_pci_write (uint32 addr, t_bool memory, t_uint64 value, uint32 length)
+{
+uint32 reg;
+
+if (length > L_LONG || !(mikasa_tulip_cfg[1] & (memory ? 2 : 1)) ||
+    !mikasa_tulip_bar_reg (addr, memory ? 0x14 : 0x10, M32, &reg))
+    return FALSE;
+mikasa_tulip_write_len (reg, value, length);
+return TRUE;
 }
 
 static uint32 mikasa_vga_conf_read_l (uint32 func, uint32 reg)

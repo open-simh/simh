@@ -64,6 +64,31 @@ BIN/alpha alpha/mikasa-v73-install.ini install.iso target.img mksrmrom.payload.b
 Use paths without spaces for the target disk and SRM payload. The script keeps
 the RTC/NVRAM image alongside the target as `target.img.rtc`.
 
+## Optional ISA audio
+
+Place `SET WSS ENABLED` before `SET MIKASA EISANVRAM=system-audio.eisa`
+and `BOOT CPU`. Use a new EISA NVRAM file to provision the ISA sound
+option in slot 1. Its WSS ports start at 0x604 and its IRQ is 9. SIMH
+preserves configurations already saved in existing EISA NVRAM files.
+The host build needs SDL2 audio for playback.
+
+`alpha/tools/wssplay.c` exercises the codec directly on OpenVMS Alpha.
+Compile and link it on the guest, enable PFNMAP for the diagnostic, and
+run it from an authorized account:
+
+```text
+$ CC WSSPLAY.C
+$ LINK/NOUSERLIBRARY WSSPLAY.OBJ
+$ SET PROCESS/PRIVILEGE=PFNMAP
+$ RUN WSSPLAY
+```
+
+By default the diagnostic plays `SYS$EXAMPLES:SOUND_SAMPLE.SND`. The WSS
+device currently provides playback. On OpenVMS V6.2, direct
+playback works and `AUA0:` remains offline after attaching the system
+driver. The DECwindows DECsound shipped with that installation expects
+the earlier DEC 3000 audio interface.
+
 ## Regression checks
 
 Run these commands from the repository root:
@@ -74,6 +99,8 @@ BIN/alpha alpha/tests/500au-io-isolation.ini
 BIN/alpha alpha/tests/mikasa-cpu-model.ini
 BIN/alpha alpha/tests/ncr-sg-boundary.ini
 python3 alpha/tests/mikasa_idle.py
+python3 alpha/tests/mikasa_eisanvram.py
+python3 alpha/tests/mikasa_wss.py
 ```
 
 The 500au test checks that switching models changes which hardware responds

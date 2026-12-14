@@ -9,6 +9,7 @@
 
 /* Compressed ARC configuration packets. Parent indexes start at one.
    The final controller's configuration is relative to ARC_EISA_DATA. */
+static const char identifiers[] = "DEC-1000\0EISA\0DEC5000";
 static const uint8 packets[][16] = {
     { [8] = 1 },                                      /* ArcSystem */
     { 1, 3, 8, [8] = 1, [12] = sizeof ("DEC-1000") }, /* EisaAdapter */
@@ -66,7 +67,7 @@ while (i < size) {
 return out;
 }
 
-static void mikasa_eisa_init_slot (uint8 *out, t_bool cirrus)
+static uint8 *mikasa_eisa_init_slot (uint8 *out, t_bool cirrus)
 {
 static const uint8 board_id[] = { 0x10, 0xA3, 0x50, 0 }; /* EISA DEC5000 */
 static const uint8 slot[31] = {
@@ -118,16 +119,63 @@ for (i = 0; i < sizeof (functions) / sizeof (functions[0]); ++i) {
     out = pack_record (out, record, sizeof (record));
     }
 out[0] = out[1] = 0;                /* end of the compressed data */
+return out + 2;
 }
 
-void mikasa_eisa_factory (uint8 *image, t_bool cirrus)
+/* A jumper-configured ISA option has no readable EISA product ID.
+   Publish its resources without adding a responder to slot ID reads. */
+static void mikasa_eisa_sound_slot (uint8 *image, uint8 *out)
 {
-static const char identifiers[] = "DEC-1000\0EISA\0DEC5000";
+static const char sound_id[] = "SIM0001";
+static const uint8 product_id[] = { 0x4D, 0x2D, 0x00, 0x01 };
+static const uint8 slot_info[] = { 0x40, 1, 0, 0, 0, 1, 0x1D };
+uint32 offset = (uint32)(out - (image + ARC_EISA_DATA));
+uint8 *packet = image + sizeof (packets);
+uint8 slot[31] = { 0 }, function[320] = { 0 };
+
+packet[0] = 2;                     /* child of the EISA adapter */
+packet[1] = 4;
+packet[2] = 24;                    /* OtherController */
+packet[3] = 0x80;                  /* compressed EISA configuration */
+packet[4] = 1;                     /* slot 1 */
+packet[8] = 1;
+packet[10] = (uint8)(sizeof (slot) + sizeof (function));
+packet[11] = (sizeof (slot) + sizeof (function)) >> 8;
+packet[12] = sizeof (identifiers);
+packet[14] = (uint8)offset;
+packet[15] = (uint8)(offset >> 8);
+memcpy (image + ARC_IDENTIFIERS + sizeof (identifiers), sound_id, sizeof (sound_id));
+
+memcpy (slot + 20, slot_info, sizeof (slot_info));
+memcpy (slot + 27, product_id, sizeof (product_id));
+memcpy (function, product_id, sizeof (product_id));
+function[4] = slot_info[0];
+function[34] = slot_info[6];        /* type, IRQ, DMA and I/O ranges */
+memcpy (function + 35, "AUDIO", sizeof ("AUDIO"));
+function[178] = 0x29;              /* level-triggered IRQ 9 */
+function[192] = 0x80;              /* DMA channel 0, another descriptor follows */
+function[194] = 1;                 /* DMA channel 1 */
+function[200] = 0x87;              /* eight ports, another range follows */
+function[201] = 0x04;
+function[202] = 0x06;              /* WSS at 0x604 */
+function[203] = 3;                 /* four ports */
+function[204] = 0x88;
+function[205] = 0x03;              /* reserved FM range at 0x388 */
+out = pack_record (out, slot, sizeof (slot));
+out = pack_record (out, function, sizeof (function));
+out[0] = out[1] = 0;
+}
+
+void mikasa_eisa_factory (uint8 *image, t_bool cirrus, t_bool sound)
+{
+uint8 *out;
 
 memset (image, 0, MIKASA_EISA_NVRAM_BYTES);
 memcpy (image, packets, sizeof (packets));
 memcpy (image + ARC_IDENTIFIERS, identifiers, sizeof (identifiers));
-mikasa_eisa_init_slot (image + ARC_EISA_DATA, cirrus);
+out = mikasa_eisa_init_slot (image + ARC_EISA_DATA, cirrus);
+if (sound)
+    mikasa_eisa_sound_slot (image, out);
 store_checksum (image, ARC_CONFIG_SUM);
 store_checksum (image + ARC_EISA_DATA, ARC_EISA_SUM - ARC_EISA_DATA);
 }

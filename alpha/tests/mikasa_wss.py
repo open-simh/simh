@@ -11,20 +11,32 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sim", type=Path, nargs="?",
                         default=Path(__file__).resolve().parents[2] / "BIN/alpha")
+    parser.add_argument("--es40", action="store_true", help="use ES40 ISA I/O and DMA")
     args = parser.parse_args()
-    commands = ["set cpu alphaserver1000-4/266", "set wss enabled",
-                "dep -l 1000 B0220000", "dep -l 1004 A0220000"]
+    if args.es40:
+        # Map low ISA DMA addresses through a direct window on hose 0.
+        commands = ["set cpu es40", "set cpu 256m", "reset es40", "set wss enabled",
+                    "dep r1 1", "dep r2 80180000000", "dep -l 0FFC 7C221000",
+                    "dep pc FFC", "step 1", "dep dmapen 0",
+                    "dep -l 1000 38220000", "dep -l 1004 28220000"]
+    else:
+        commands = ["set cpu alphaserver1000-4/266", "set wss enabled",
+                    "dep -l 1000 B0220000", "dep -l 1004 A0220000"]
 
     def port_io(port):
+        if args.es40:
+            return 0x801FC000000 + port
         return 0x1C0000000 + port * 32
 
     def write(port, value):
-        commands.extend((f"dep R2 {port_io(port):X}", f"dep R1 {value << ((port & 3) * 8):X}",
+        shifted = value if args.es40 else value << ((port & 3) * 8)
+        commands.extend((f"dep R2 {port_io(port):X}", f"dep R1 {shifted:X}",
                          "dep PC 1000", "step 1"))
 
     def check(port, value):
+        shifted = value if args.es40 else value << ((port & 3) * 8)
         commands.extend((f"dep R2 {port_io(port):X}", "dep PC 1004", "step 1",
-                         f"if R1&FFFFFFFF!={value << ((port & 3) * 8):X} exit 1"))
+                         f"if R1&FFFFFFFF!={shifted:X} exit 1"))
 
     def reg(index, value):
         write(0x608, index)
@@ -48,7 +60,13 @@ def main():
     reg(7, 0)
     reg(14, 0)
     reg(15, 63)
-    write(0x4D1, 2)                          # PIC2 IRQ9 level-sensitive
+    if args.es40:
+        for port, value in ((0x20, 0x11), (0xA0, 0x11), (0x21, 0x20), (0xA1, 0x28),
+                            (0x21, 4), (0xA1, 2), (0x21, 1), (0xA1, 1),
+                            (0x21, 0xFB), (0xA1, 0xFD)):
+            write(port, value)
+    else:
+        write(0x4D1, 2)                      # PIC2 IRQ9 level-sensitive
     reg(10, 2)
     reg(9, 1)
     commands.extend(("dep -l 1100 C3FFFFFF", "dep PC 1100",
@@ -57,9 +75,17 @@ def main():
     check(8, 0)
     check(0x60A, 1)
     check(0xA0, 2)
+    if args.es40:
+        check(0x20, 4)
+        commands.extend(("dep R2 801F8000000", "dep PC 1004", "step 1",
+                         "if R1!=29 exit 1"))
     write(0x60A, 0)
     check(0x60A, 0)
     check(0xA0, 0)
+    if args.es40:
+        write(0xA0, 0x20)
+        write(0x20, 0x20)
+        check(0x20, 0)
     write(12, 0)
     check(0, 0)
     check(0, 0)
@@ -100,7 +126,7 @@ def main():
         assert pcm in output, "DMA samples missing from SDL output"
         assert probe_pcm in output, "PIO samples missing from SDL output"
         assert struct.pack("<4h", 32124, 32124, -32124, -32124) in output, "mu-law playback"
-    print("PASS Mikasa WSS playback")
+    print("PASS ES40 WSS playback" if args.es40 else "PASS Mikasa WSS playback")
 
 
 if __name__ == "__main__":

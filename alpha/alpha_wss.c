@@ -111,6 +111,14 @@ if (!output_failed) {
 #endif
 }
 
+static void wss_set_irq (uint32 irq, t_bool asserted)
+{
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    es40_wss_set_irq (irq, asserted);
+else
+    mikasa_pic_set_irq (irq, asserted);
+}
+
 static void update_irq (void)
 {
 uint32 line = 0;
@@ -118,9 +126,9 @@ if ((codec[10] & 2) && (status & 1))
     line = irq_lines[(config >> 3) & 7];
 if (irq_asserted != line) {
     if (irq_asserted)
-        mikasa_pic_set_irq (irq_asserted, FALSE);
+        wss_set_irq (irq_asserted, FALSE);
     if (line)
-        mikasa_pic_set_irq (line, TRUE);
+        wss_set_irq (line, TRUE);
     irq_asserted = line;
     }
 }
@@ -159,9 +167,14 @@ return SCPE_OK;
 static t_bool dma_next (uint32 channel, uint8 *val)
 {
 DMA_CHANNEL *d = &dma[channel];
+uint32 address = ((uint32)d->page << 16) | d->address;
+t_bool read_ok;
+
 if ((dma_command & 4) || (dma_mask & (1u << channel)) || (d->mode & 0x0C) != 8)
     return FALSE;
-if (!mikasa_pci_dma_read_byte (((uint32)d->page << 16) | d->address, val))
+read_ok = cpu_model == ALPHA_PLATFORM_ES40 ? es40_wss_dma_read_byte (address, val) :
+    mikasa_pci_dma_read_byte (address, val);
+if (!read_ok)
     return FALSE;
 d->address += (d->mode & 0x20) ? -1 : 1;
 if (d->count-- == 0) {
