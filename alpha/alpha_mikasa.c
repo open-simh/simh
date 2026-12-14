@@ -884,6 +884,22 @@ return enabled != 0;
 #define MIKASA_TULIP_CSR_SIA_CONN   0x68
 #define MIKASA_TULIP_CSR_SIA_TXRX   0x70
 #define MIKASA_TULIP_CSR_SIA_GEN    0x78
+/* 21143 SIA and SYM operation on the ES40 DE500-BA. */
+#define TULIP_21143_LINK_PASS       0x00000010u
+#define TULIP_21143_LINK_FAIL       0x00001000u
+#define TULIP_21143_CSR6_PS         0x00040000u
+#define TULIP_21143_CSR6_FD         0x00000200u
+#define TULIP_21143_CSR13_RESET_N   0x00000001u
+#define TULIP_21143_CSR14_ANE       0x00000080u
+#define TULIP_21143_CSR14_TH        0x00000040u
+#define TULIP_21143_CSR14_TX_MASK   0x00030000u
+#define TULIP_21143_CSR15_FORCE_FAIL 0x00000400u
+#define TULIP_21143_CSR12_LS10      0x00000004u
+#define TULIP_21143_CSR12_LS100     0x00000002u
+#define TULIP_21143_CSR12_ANS       0x00007000u
+#define TULIP_21143_CSR12_RESTART   0x00001000u
+#define TULIP_21143_CSR12_COMPLETE  0x00005000u
+#define TULIP_21143_CSR12_PARTNER   0x01E18000u  /* 802.3 selector, both 10/100 duplex modes */
 #define MIKASA_TULIP_BUSMODE_SWR    0x00000001u
 #define MIKASA_TULIP_SIO_EE_CS      0x00000001u
 #define MIKASA_TULIP_SIO_EE_CLK     0x00000002u
@@ -2673,6 +2689,8 @@ static uint32 mikasa_tulip_cfg[MIKASA_PCI_CFG_DWORDS] = { 0 };
 static uint8 mikasa_tulip_reg[MIKASA_TULIP_REG_SIZE] = { 0 };
 static uint8 mikasa_tulip_srom[MIKASA_TULIP_SROM_BYTES] = { 0 };
 static uint8 mikasa_tulip_enetrom[MIKASA_TULIP_ENETROM_BYTES] = { 0 };
+static uint32 tulip_21143_negotiation_ticks;
+static uint32 tulip_21143_speed;
 static uint32 mikasa_tulip_srom_shift = 0;
 static uint32 mikasa_tulip_srom_bits = 0;
 static uint32 mikasa_tulip_srom_out = 0;
@@ -4589,11 +4607,15 @@ static void mikasa_tulip_update_irq (void)
 uint32 status = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_STATUS);
 uint32 intr = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_INTR);
 uint32 pending = status & intr;
+uint32 abnormal = MIKASA_TULIP_ABNORMAL_CAUSES;
 t_bool asserted;
+
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    abnormal |= TULIP_21143_LINK_PASS | TULIP_21143_LINK_FAIL;
 
 /* CSR7 requires both the event enable and its summary enable. */
 asserted = ((intr & MIKASA_TULIP_STS_NORMAL) && (pending & MIKASA_TULIP_NORMAL_CAUSES)) ||
-    ((intr & MIKASA_TULIP_STS_ABNORMAL) && (pending & MIKASA_TULIP_ABNORMAL_CAUSES));
+    ((intr & MIKASA_TULIP_STS_ABNORMAL) && (pending & abnormal));
 if (cpu_model == ALPHA_PLATFORM_ES40) {
     es40_tulip_irq (asserted);
     return;
@@ -4766,6 +4788,79 @@ uint32 status = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_STATUS);
 
 mikasa_tulip_set_l (MIKASA_TULIP_CSR_STATUS, status | causes);
 mikasa_tulip_update_irq ();
+}
+
+/* UDP, TAP and pcap carry frames, leaving link pulses to the emulated
+   transceiver. An attached backend represents a 10/100-capable partner. */
+static void tulip_21143_update_link (t_bool restart)
+{
+uint32 csr6 = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_CMD);
+uint32 csr13 = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_SIA_CONN);
+uint32 csr14 = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_SIA_TXRX);
+uint32 csr15 = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_SIA_GEN);
+uint32 status = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_SIA_STATUS);
+uint32 old_speed = tulip_21143_speed;
+t_bool negotiated = FALSE;
+uint32 event = 0;
+
+status &= 0x00000FF9u;                 /* retain activity and control bits */
+status |= TULIP_21143_CSR12_LS10 | TULIP_21143_CSR12_LS100;
+if (!mikasa_eth_attached () || !(csr13 & TULIP_21143_CSR13_RESET_N) ||
+    (csr15 & TULIP_21143_CSR15_FORCE_FAIL)) {
+    tulip_21143_negotiation_ticks = 0;
+    tulip_21143_speed = 0;
+    }
+else if (csr14 & TULIP_21143_CSR14_ANE) {
+    if (restart) {
+        tulip_21143_negotiation_ticks = 20;
+        tulip_21143_speed = 0;
+        }
+    if (tulip_21143_negotiation_ticks)
+        status |= TULIP_21143_CSR12_RESTART;
+    else {
+        tulip_21143_speed = (csr14 & TULIP_21143_CSR14_TX_MASK) ? 100 :
+            ((csr14 & TULIP_21143_CSR14_TH) || (csr6 & TULIP_21143_CSR6_FD)) ? 10 : 0;
+        if (tulip_21143_speed) {
+            status |= TULIP_21143_CSR12_PARTNER | TULIP_21143_CSR12_COMPLETE;
+            negotiated = TRUE;
+            }
+        }
+    }
+else {
+    tulip_21143_negotiation_ticks = 0;
+    tulip_21143_speed = (csr6 & TULIP_21143_CSR6_PS) ? 100 : 10;
+    }
+
+if (tulip_21143_speed == 100)
+    status &= ~TULIP_21143_CSR12_LS100;
+else if (tulip_21143_speed == 10)
+    status &= ~TULIP_21143_CSR12_LS10;
+mikasa_tulip_set_l (MIKASA_TULIP_CSR_SIA_STATUS, status);
+
+if (old_speed && !tulip_21143_speed)
+    event = TULIP_21143_LINK_FAIL;
+else if (!old_speed && tulip_21143_speed && (negotiated || tulip_21143_speed == 10))
+    event = TULIP_21143_LINK_PASS;
+if (event) {
+    uint32 csr5 = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_STATUS);
+
+    csr5 &= ~(TULIP_21143_LINK_PASS | TULIP_21143_LINK_FAIL);
+    mikasa_tulip_set_l (MIKASA_TULIP_CSR_STATUS, csr5);
+    mikasa_tulip_raise (event | MIKASA_TULIP_STS_ABNORMAL);
+    }
+}
+
+void alpha_tulip_backend_changed (void)
+{
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    tulip_21143_update_link (TRUE);
+}
+
+void alpha_tulip_backend_tick (void)
+{
+if (cpu_model == ALPHA_PLATFORM_ES40 && tulip_21143_negotiation_ticks &&
+    !--tulip_21143_negotiation_ticks)
+    tulip_21143_update_link (FALSE);
 }
 
 static void mikasa_tulip_dma_error (void)
@@ -5030,6 +5125,11 @@ mikasa_tulip_tx_assembling = FALSE;
 mikasa_tulip_rx_suspended = FALSE;
 mikasa_tulip_filter_valid = FALSE;
 mikasa_eth_update_poll (FALSE);
+tulip_21143_negotiation_ticks = 0;
+tulip_21143_speed = 0;
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    mikasa_tulip_set_l (MIKASA_TULIP_CSR_SIA_STATUS,
+        TULIP_21143_CSR12_LS10 | TULIP_21143_CSR12_LS100);
 mikasa_tulip_set_l (MIKASA_TULIP_CSR_STATUS,
     MIKASA_TULIP_STS_TXS_STOP | MIKASA_TULIP_STS_RXS_STOP);
 mikasa_tulip_update_irq ();
@@ -5082,6 +5182,8 @@ switch (reg) {
                 MIKASA_TULIP_STS_ABNORMAL);
             }
         mikasa_tulip_set_l (reg, val);
+        if (cpu_model == ALPHA_PLATFORM_ES40)
+            tulip_21143_update_link (FALSE);
         if (val & MIKASA_TULIP_CMD_TXRUN)
             mikasa_tulip_process_tx ();
         mikasa_tulip_update_state ();
@@ -5102,6 +5204,31 @@ switch (reg) {
         mikasa_tulip_set_l (reg, val & 0x7FFFFFFFu);
         mikasa_tulip_srom_reset_state ();
         break;
+
+    case MIKASA_TULIP_CSR_SIA_STATUS:
+        if (cpu_model == ALPHA_PLATFORM_ES40) {
+            tulip_21143_update_link ((val & TULIP_21143_CSR12_ANS) == TULIP_21143_CSR12_RESTART);
+            break;
+            }
+        mikasa_tulip_set_l (reg, val);
+        break;
+
+    case MIKASA_TULIP_CSR_SIA_CONN:
+    case MIKASA_TULIP_CSR_SIA_TXRX:
+    case MIKASA_TULIP_CSR_SIA_GEN: {
+        uint32 previous = mikasa_tulip_reg_l (reg);
+
+        mikasa_tulip_set_l (reg, val);
+        if (cpu_model == ALPHA_PLATFORM_ES40) {
+            t_bool restart =
+                (reg == MIKASA_TULIP_CSR_SIA_CONN && !(previous & TULIP_21143_CSR13_RESET_N)) ||
+                (reg == MIKASA_TULIP_CSR_SIA_TXRX && !(previous & TULIP_21143_CSR14_ANE)) ||
+                (reg == MIKASA_TULIP_CSR_SIA_GEN && (previous & TULIP_21143_CSR15_FORCE_FAIL));
+
+            tulip_21143_update_link (restart);
+            }
+        break;
+        }
 
     case MIKASA_TULIP_CSR_TXLIST:
         mikasa_tulip_tx_base = val & ~3u;
@@ -8962,8 +9089,11 @@ void alpha_tulip_reset (uint8 irq)
 {
 uint32 crc;
 static const uint8 media_leaf[] = {
-    0x00, 0x08, 1,                         /* autosense, one media block */
-    0x86, 2, 0, 0, 0, 0, 0               /* 10BASE-T SIA and GPIO control */
+    0x00, 0x01, 4,                         /* 10BASE-T with NWay, four media blocks */
+    0x86, 2, 0, 0, 0, 0, 0,               /* 10BASE-T half duplex */
+    0x86, 2, 4, 0, 0, 0, 0,               /* 10BASE-T full duplex */
+    0x88, 4, 3, 0, 0, 0, 0, 0x61, 0x80,   /* 100BASE-TX half duplex, SYM */
+    0x88, 4, 5, 0, 0, 0, 0, 0x61, 0x80    /* 100BASE-TX full duplex, SYM */
 };
 
 memset (mikasa_tulip_cfg, 0, sizeof (mikasa_tulip_cfg));

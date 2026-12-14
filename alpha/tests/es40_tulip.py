@@ -125,10 +125,29 @@ def run():
                 assert station == bytes.fromhex('08002b000002')
                 assert rom_word(9) == 0x0101            # format 1, one controller
                 assert rom_word(13) == 0x1e04          # slot 4, media table at byte 30
+                assert rom_word(15) == 0x0100          # 10BASE-T with NWay
+                assert rom_word(24) == 0x0304          # 100BASE-TX half-duplex media
+                assert rom_word(28) == 0x0488          # second SYM media block
+                io(bar+0x68, 1)
+                io(bar+0x30, 0x40000)                # forced SYM, 100BASE-TX
+                assert io(bar+0x60) & 6 == 4
+                io(bar+0x30, 0)
+                io(bar+0x70, 0x300C0)                # NWay, 10 HD and both 100 modes
+                io(bar+0x60, 0x1000)
+                assert io(bar+0x60) & 0x7000 == 0x1000
+                cmd('dep -l 1100 C3FFFFFF')
+                for _ in range(32):
+                    cmd('dep pc 1100')
+                    cmd('step 500000')
+                    if io(bar+0x60) & 0x7000 == 0x5000:
+                        break
+                assert io(bar+0x60) == 0x01E1D004
+                assert io(bar+0x28) & 0x10
+                io(bar+0x28, 0x1ffff)
                 io(bar+0x20,0x2000)
                 io(bar+0x18,0x2100)
                 io(bar+0x38,0x10041)
-                io(bar+0x30,0x2002)
+                io(bar+0x30,0x42202)                 # 100BASE-TX full duplex, TX and RX
                 # SIMH probes the backend for reflected DEC loopback frames.
                 for _ in range(16):
                     received, address = peer.recvfrom(1024)
@@ -156,12 +175,15 @@ def run():
                 assert io(requests,quad=True)&(1<<36)
                 io(bar+0x28,0x1ffff)
                 assert io(requests,quad=True)&(1<<36)==0
+                cmd('detach tulip')
+                assert io(bar+0x60) & 0x7006 == 6
+                assert io(bar+0x28) & 0x1000
                 cmd('set es40 node500')
                 assert io(config) == 0xffffffff
             finally:
                 sim.stdin.write(b'quit\n')
                 sim.stdin.flush()
-    print('PASS ES40 DE500 PCI configuration, serial ROM, DMA and interrupt')
+    print('PASS ES40 DE500 serial ROM, 100BASE-TX, NWay, DMA and interrupts')
 
 
 if __name__ == '__main__':

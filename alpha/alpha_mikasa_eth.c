@@ -1,4 +1,4 @@
-/* Host Ethernet attachment for the Mikasa DECchip 21040. */
+/* Host Ethernet attachment for the Alpha Tulip devices. */
 
 #include "alpha_defs.h"
 #include "alpha_mikasa_eth.h"
@@ -38,6 +38,11 @@ void mikasa_eth_update_poll (t_bool receive_enabled)
         sim_activate_after (&mikasa_eth_unit, MIKASA_ETH_POLL_US);
 }
 
+t_bool mikasa_eth_attached (void)
+{
+    return (mikasa_eth_unit.flags & UNIT_ATT) != 0;
+}
+
 void mikasa_eth_add_fcs (ETH_PACK *packet)
 {
     uint32 crc = eth_crc32 (0, packet->msg, packet->len);
@@ -62,6 +67,7 @@ static t_stat mikasa_eth_service (UNIT *uptr)
 
     if (!(uptr->flags & UNIT_ATT))
         return SCPE_OK;
+    alpha_tulip_backend_tick ();
     memset (&packet, 0, sizeof (packet));
     for (i = 0; i < MIKASA_ETH_POLL_LIMIT; i++) {
         if (eth_read (&mikasa_eth_backend, &packet, NULL) <= 0)
@@ -106,6 +112,7 @@ static t_stat mikasa_eth_attach (UNIT *uptr, CONST char *cptr)
     }
     uptr->filename = filename;
     uptr->flags |= UNIT_ATT;
+    alpha_tulip_backend_changed ();
     mikasa_eth_update_poll (mikasa_eth_receive_enabled);
     return SCPE_OK;
 }
@@ -121,5 +128,6 @@ static t_stat mikasa_eth_detach (UNIT *uptr)
     free (uptr->filename);
     uptr->filename = NULL;
     uptr->flags &= ~UNIT_ATT;
+    alpha_tulip_backend_changed ();
     return status;
 }

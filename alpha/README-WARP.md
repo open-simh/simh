@@ -39,8 +39,20 @@ attach tulip udp:19009:127.0.0.1:19010
 ```
 
 SRM lists the adapter as `ewa0`. OpenVMS identifies it as `EWA0:`;
-the emulated media profile is 10BASE-T. `SET ES40 NODE500` removes
-the adapter. The adapter starts disabled.
+the adapter supports 10BASE-T and 100BASE-TX. SIMH models an attached
+backend as a 10/100 link partner for autonegotiation. The selected
+media describes the guest link. Actual throughput depends on the
+simulator and the host backend. `SET ES40 NODE500` removes the adapter.
+The adapter starts disabled.
+
+On OpenVMS, select and check the link mode with LANCP.
+
+```text
+$ MCR LANCP SET DEVICE EWA0 /SPEED=AUTONEGOTIATE
+$ MCR LANCP SHOW DEVICE EWA0 /CHARACTERISTICS
+```
+
+Use `/SPEED=100/FULL_DUPLEX` to select 100BASE-TX full duplex explicitly.
 
 `SET WSS ENABLED` exposes the optional AD1848-compatible playback
 codec at ISA ports 0x604–0x60b. The ES40 routes WSS DMA through
