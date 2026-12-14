@@ -176,7 +176,7 @@ return 0;
    entry represents one 8 KB slice even for a GH mapping or superpage. */
 typedef struct {
     t_uint64 page, base, gen;
-    uint32 rights;
+    uint32 rights, mode;
     } EV6_PAGE;
 
 #define EV6_CACHE_SIZE 256
@@ -190,7 +190,7 @@ t_uint64 gen = instruction ? itlb_gen : dtlb_gen;
 EV6_PAGE *entry = &(instruction ? ev6_icache : ev6_dcache)[page & (EV6_CACHE_SIZE - 1)];
 uint32 fault;
 
-if (entry->gen == gen && entry->page == page && !(acc & ~entry->rights)) {
+if (entry->gen == gen && entry->page == page && entry->mode == mode && !(acc & ~entry->rights)) {
     *pa = entry->base | VA_GETOFF (va);
     *rights = entry->rights;
     return 0;
@@ -200,6 +200,7 @@ if (!fault) {
     entry->page = page;
     entry->base = *pa & ~(t_uint64) VA_M_OFF;
     entry->rights = *rights;
+    entry->mode = mode;
     entry->gen = gen;
     }
 return fault;
@@ -210,10 +211,9 @@ t_uint64 ev6_translate (t_uint64 va, uint32 acc, t_bool instruction, uint32 mode
 t_uint64 pa;
 uint32 rights, fault;
 
-/* PAL hardware memory operations can override the normal access mode. */
-if (instruction && !pal_mode)
-    fault = ev6_cached (va, acc, TRUE, mode, &pa, &rights);
-else fault = ev6_resolve (va, acc, instruction, mode, &pa, &rights);
+/* HW_LD may use alternate mode or request only PTE_V. Include mode in
+   the key so a kernel superpage hit cannot satisfy a user-mode probe. */
+fault = ev6_cached (va, acc, instruction, mode, &pa, &rights);
 if (fault)
     ABORT1 (va, fault);
 return pa;

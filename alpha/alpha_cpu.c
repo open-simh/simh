@@ -1620,6 +1620,17 @@ typedef struct {
     uint16              cnt[FDEC_PAGE_N];               /* hits before */
     } JIT_PAGE;
 
+/* EV6 ITB hits have no replacement side effects. Keep the validated fetch
+   page and its dispatch table together. Entries in that table are checked
+   on each transfer, including after a store replaces translated code. */
+typedef struct {
+    IFETCH_CACHE fetch;
+    JIT_PAGE *page;
+    } JIT_EV6_FETCH;
+
+#define JIT_EV6_PAGES 256
+static JIT_EV6_FETCH jit_ev6_fetch[JIT_EV6_PAGES];
+
 enum { SL_OPR, SL_LDQ_U, SL_LDL, SL_LDQ, SL_LDL_L, SL_LDQ_L, SL_STL, SL_STQ,
     SL_STQ_U, SL_STL_C, SL_STQ_C, SL_NLU, SL_XFAR, SL_XABS, SL_BWX, SL_N };
 
@@ -1756,6 +1767,7 @@ static void jit_reset (void)
 {
 uint32 i;
 
+memset (jit_ev6_fetch, 0, sizeof (jit_ev6_fetch));
 for (i = 0; i < jit_ntab; i++) {
     free (jit_tab[i]);
     jit_tab[i] = NULL;
@@ -2144,6 +2156,18 @@ if ((fint <= 0) || (!es40_fast && !mikasa_boot_fetch_plain) || jit_flush_pending
     JIT_STAT (jit_st_xf[3]++);
     return nx;
     }
+if (es40_fast) {
+    t_uint64 page = target >> VA_N_OFF;
+    JIT_EV6_FETCH *cache = &jit_ev6_fetch[page & (JIT_EV6_PAGES - 1)];
+
+    if (cache->fetch.gen == itlb_gen && cache->fetch.vpage == page) {
+        ifc = cache->fetch;
+        nmem = (const uint8 *) ifc.mem;
+        pg = cache->page;
+        JIT_STAT (jit_st_xf[5]++);
+        goto dispatch;
+        }
+    }
 if (IFC_HIT (target) && (ifc.mem != NULL)) {
     JIT_STAT (jit_st_xf[4]++);
     }
@@ -2174,8 +2198,19 @@ if (((uintptr_t) nmem < (uintptr_t) M) || (noff & VA_M_OFF) ||
     }
 ppn = (uint32) (noff >> VA_N_OFF);
 pg = jit_tab[ppn];
-if ((pg == NULL) || (fdec_tab[ppn] == NULL) ||
-    ((ent = pg->ent[(((uint32) target) & (VA_M_OFF & ~3)) >> 2]) == NULL)) {
+if (pg == NULL || fdec_tab[ppn] == NULL) {
+    JIT_STAT (jit_st_xf[2]++);
+    return nx;
+    }
+if (es40_fast) {
+    JIT_EV6_FETCH *cache = &jit_ev6_fetch[ifc.vpage & (JIT_EV6_PAGES - 1)];
+
+    cache->fetch = ifc;
+    cache->page = pg;
+    }
+dispatch:
+ent = pg->ent[(((uint32) target) & (VA_M_OFF & ~3)) >> 2];
+if (ent == NULL) {
     JIT_STAT (jit_st_xf[2]++);                                     /* (its entry has the events check) */
     return nx;
     }
@@ -2247,7 +2282,7 @@ switch (op) {
     case OP_BGE: case OP_BGT:
         return TRUE;
     case OP_BNE:                                        /* not the idle ones */
-        return !vms_idle_mask_branch (w);
+        return es40_fast || !vms_idle_mask_branch (w);
     case OP_STL: case OP_STQ: case OP_STQ_U: case OP_JMP:
         return TRUE;
     case OP_BR: case OP_BSR:                            /* not the idle one */
@@ -2579,14 +2614,24 @@ static unsigned char *jcold_save;
 static void cold_begin (void) { jcold_save = jp; jp = jit_cold; }
 static void cold_end (void) { jit_cold = jp; jp = jcold_save; }
 
+/* Track RAX only within a straight-line EV6 block. Results are still
+   written through to R so every helper, exit and fault sees precise state.
+   The next instruction can reuse the value and, for comparisons, flags. */
+#define J_NO_REG 32
+static uint32 j_prev_reg = J_NO_REG, j_out_reg = J_NO_REG;
+static uint32 j_prev_cc, j_out_cc;
+
 static void xl (uint32 reg, uint32 r)                   /* mov reg, R[r] */
 {
-x_op_m (1, 0x8B, reg, X_RBX, X_NOIDX, 0, RD (r));
+if (reg != X_RAX || r != j_prev_reg)
+    x_op_m (1, 0x8B, reg, X_RBX, X_NOIDX, 0, RD (r));
 }
 
 static void xs (uint32 reg, uint32 r)                   /* mov R[r], reg */
 {
 x_op_m (1, 0x89, reg, X_RBX, X_NOIDX, 0, RD (r));
+if (reg == X_RAX)
+    j_out_reg = r;
 }
 
 /* rax = R[rb] + d (R31 reads as zero). */
@@ -2752,6 +2797,7 @@ switch ((op << 8) | fnc) {
     case (OP_IALU << 8) | 0x4D: cc = XC_L; goto setcc;  /* CMPLT */
     case (OP_IALU << 8) | 0x6D: cc = XC_LE;             /* CMPLE */
     setcc:
+        j_out_cc = cc;
         JB3 (0x48, 0x39, 0xC8);                         /* cmp rax, rcx */
         JB3 (0x0F, 0x90 | cc, 0xC0);                    /* setcc al */
         JB3 (0x0F, 0xB6, 0xC0);                         /* movzx eax, al */
@@ -3153,7 +3199,7 @@ static void j_bwx (JIT_BLK *b, uint32 fo, uint32 i, uint32 w)
 {
 uint32 op = I_GETOP (w), ra = I_GETRA (w);
 t_bool store = op == OP_STB || op == OP_STW;
-unsigned char *back;
+unsigned char *back, *failed;
 
 if (!store && ra == 31)
     return;
@@ -3169,7 +3215,11 @@ x_mov_rr (1, X_RDI, X_RAX);
 x_mov_ri32 (X_RSI, w);
 x_call_slot (&jit_slot[SL_BWX]);
 JB2 (0x85, 0xC0);
-x_jcc_to (XC_NE, back);
+failed = x_jcc32 (XC_E);
+if (!store)
+    x_op_m (1, 0x8B, X_RAX, X_RBX, X_NOIDX, 0, RD (ra));
+x_jmp_to (back);
+x_patch32 (failed, jp);
 j_slow (b, fo, i);
 cold_end ();
 }
@@ -3217,7 +3267,14 @@ x_mov_rr (1, X_RDI, X_RAX);
 x_mov_ri32 (X_RSI, ra);
 x_call_slot (slot);
 JB2 (0x85, 0xC0);                                       /* test eax, eax */
-x_jcc_to (XC_NE, back);
+if (es40_fast) {
+    /* Successful helper calls wrote R[ra] and returned a status in EAX. */
+    jc = x_jcc32 (XC_E);
+    x_op_m (1, 0x8B, X_RAX, X_RBX, X_NOIDX, 0, RD (ra));
+    x_jmp_to (back);
+    x_patch32 (jc, jp);
+    }
+else x_jcc_to (XC_NE, back);
 j_slow (b, fo, i);
 cold_end ();
 }
@@ -3281,12 +3338,23 @@ static unsigned char *j_cbr_test (uint32 w)
 {
 uint32 ra = I_GETRA (w);
 
+if (ra == j_prev_reg && j_prev_cc) {
+    /* SETcc, MOVZX and MOV preserve CMP flags. Skip the taken path
+       directly when the previous Boolean result fails the branch test. */
+    switch (I_GETOP (w)) {
+        case OP_BLBC: case OP_BEQ: return x_jcc8 (j_prev_cc);
+        case OP_BLBS: case OP_BNE: return x_jcc8 (j_prev_cc ^ 1);
+        default: break;
+        }
+    }
 switch (I_GETOP (w)) {
     case OP_BLBC: x_test_mb (X_RBX, X_NOIDX, 0, RD (ra), 1); return x_jcc8 (XC_NE);
     case OP_BLBS: x_test_mb (X_RBX, X_NOIDX, 0, RD (ra), 1); return x_jcc8 (XC_E);
     default: break;
     }
-x_alu_mi (1, XA_CMP, X_RBX, X_NOIDX, 0, RD (ra), 0);
+if (ra == j_prev_reg)
+    x_rr (1, 0x85, X_RAX, X_RAX);
+else x_alu_mi (1, XA_CMP, X_RBX, X_NOIDX, 0, RD (ra), 0);
 switch (I_GETOP (w)) {
     case OP_BEQ: return x_jcc8 (XC_NE);
     case OP_BNE: return x_jcc8 (XC_E);
@@ -3352,6 +3420,10 @@ cold_end ();
 x_jcc_to (XC_L, budget);
 
 for (i = 0; i < len; i++) {                             /* the instructions */
+    j_prev_reg = es40_fast && i != 0 ? j_out_reg : J_NO_REG;
+    j_prev_cc = j_out_cc;
+    j_out_reg = J_NO_REG;
+    j_out_cc = 0;
     w = b->w[i];
     ra = I_GETRA (w);
     if ((i == 0) || jit_isstore (b->w[i - 1])) {        /* a stretch starts */
@@ -3359,6 +3431,7 @@ for (i = 0; i < len; i++) {                             /* the instructions */
 
         for (e = i; ((e + 1) < len) && !jit_isstore (b->w[e]); e++)
             ;
+        j_prev_reg = J_NO_REG;                          /* j_check may clobber RAX */
         j_check (b, fo, i, e);
         }
     switch (I_GETOP (w)) {
@@ -3377,9 +3450,9 @@ for (i = 0; i < len; i++) {                             /* the instructions */
             break;
         if (rb == 31)
             x_mov_mi (1, X_RBX, X_NOIDX, 0, RD (ra), (uint32) imm);
-        else if ((rb == ra) && (imm != 0))
+        else if (!es40_fast && (rb == ra) && (imm != 0))
             x_alu_mi (1, XA_ADD, X_RBX, X_NOIDX, 0, RD (ra), imm);
-        else if (rb != ra) {
+        else if (rb != ra || imm != 0) {
             xl (X_RAX, rb);
             if (imm != 0)
                 x_alu_ri (1, XA_ADD, X_RAX, imm);
@@ -3475,6 +3548,7 @@ for (i = 0; i < len; i++) {                             /* the instructions */
         }
         }
     }
+j_prev_reg = J_NO_REG;
 t = fo + 4 * len;                                       /* ran them all */
 if (jit_last (b->w[len - 1]))                           /* it left already */
     ;
@@ -4456,7 +4530,7 @@ while (reason == 0) {
         case OP_BGE:  fh = &&fast_bge;  goto fast_dec_br;
         case OP_BGT:  fh = &&fast_bgt;  goto fast_dec_br;
         case OP_BNE:
-            if (vms_idle_mask_branch (w))
+            if (!es40_fast && vms_idle_mask_branch (w))
                 fh = &&fast_exit_slow;                  /* VMS idle branches */
             else fh = &&fast_bne;
         fast_dec_br:
