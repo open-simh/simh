@@ -2006,6 +2006,10 @@ t_uint64 pc = (jit_st.pcbase + off) & M64;
 int32 si = jit_st.fint0 - (int32) k;
 t_uint64 pcc = jit_st.pcc0 + k * jit_st.pccadd;
 
+/* Only Mikasa has a store hook. Like an inline EV6 store, a completed
+   EV6 RAM refill cannot change the event budget or translation state. */
+if (es40_fast)
+    return 1;
 PC = pc;                                                /* FAST_SYNC_OUT */
 sim_interval = si;
 alpha_pcc_fx.q = pcc;
@@ -2145,7 +2149,7 @@ typedef struct {
 static t_bool jit_np_pre = FALSE;                       /* the fetch jit_xfer did */
 static uint32 jit_np_ir = 0;                            /* for fast_newpage */
 
-static JIT_XRET jit_xfer (t_uint64 target, uint32 rem)
+static JIT_XRET jit_xfer_lookup (t_uint64 target, uint32 rem)
 {
 JIT_XRET nx = { NULL, NULL };
 int32 fint = (int32) rem;
@@ -2155,22 +2159,6 @@ uint32 ppn, np_ir;
 JIT_PAGE *pg;
 const uint8 *ent;
 
-if ((fint <= 0) || (!es40_fast && !mikasa_boot_fetch_plain) || jit_flush_pending) {
-    JIT_STAT (jit_st_xf[3]++);
-    return nx;
-    }
-if (es40_fast) {
-    t_uint64 page = target >> VA_N_OFF;
-    JIT_EV6_FETCH *cache = &jit_ev6_fetch[page & (JIT_EV6_PAGES - 1)];
-
-    if (cache->fetch.gen == itlb_gen && cache->fetch.vpage == page) {
-        ifc = cache->fetch;
-        nmem = (const uint8 *) ifc.mem;
-        pg = cache->page;
-        JIT_STAT (jit_st_xf[5]++);
-        goto dispatch;
-        }
-    }
 if (IFC_HIT (target) && (ifc.mem != NULL)) {
     JIT_STAT (jit_st_xf[4]++);
     }
@@ -2201,33 +2189,67 @@ if (((uintptr_t) nmem < (uintptr_t) M) || (noff & VA_M_OFF) ||
     }
 ppn = (uint32) (noff >> VA_N_OFF);
 pg = jit_tab[ppn];
-if (pg == NULL || fdec_tab[ppn] == NULL) {
+if (pg == NULL || fdec_tab[ppn] == NULL ||
+    (ent = pg->ent[(((uint32) target) & (VA_M_OFF & ~3)) >> 2]) == NULL) {
     JIT_STAT (jit_st_xf[2]++);
     return nx;
     }
 if (es40_fast) {
     JIT_EV6_FETCH *cache = &jit_ev6_fetch[ifc.vpage & (JIT_EV6_PAGES - 1)];
 
+    /* Install only on a successful transfer. A miss at a colliding
+       page must leave the current chain's fetch entry intact. */
     cache->fetch = ifc;
     cache->page = pg;
     }
-dispatch:
-ent = pg->ent[(((uint32) target) & (VA_M_OFF & ~3)) >> 2];
-if (ent == NULL) {
-    JIT_STAT (jit_st_xf[2]++);                                     /* (its entry has the events check) */
-    return nx;
+else {
+    ifc_fast_mem = ifc.mem;
+    ifc_fast_vpage = ifc.vpage;
+    jit_st.pclow = target & 3;
+    jit_st.vpage = ifc.vpage;
+    jit_st.fmem = nmem;
     }
-ifc_fast_mem = ifc.mem;                                 /* as fast_newpage */
-ifc_fast_vpage = ifc.vpage;
-jit_st.pcbase = target & ~((t_uint64) (VA_M_OFF & ~3));
-jit_st.pclink = jit_st.pcbase & ~((t_uint64) 3);
-jit_st.pclow = jit_st.pcbase & 3;
-jit_st.vpage = ifc.vpage;
-jit_st.fmem = nmem;
-jit_st.moved = 1;
-JIT_STAT (jit_st_xf[0]++);
 nx.entry = ent;
 nx.fmem = nmem;
+return nx;
+}
+
+/* EV6 transfers within a chain need only the new code base and the entry
+   point. The page cannot be remapped within a chain. Publish the final
+   fetch page once on return to the interpreter. */
+static inline JIT_XRET jit_xfer (t_uint64 target, uint32 rem)
+{
+JIT_XRET nx = { NULL, NULL };
+
+if (((int32) rem <= 0) || (!es40_fast && !mikasa_boot_fetch_plain) || jit_flush_pending) {
+    JIT_STAT (jit_st_xf[3]++);
+    return nx;
+    }
+if (es40_fast) {
+    t_uint64 page = target >> VA_N_OFF;
+    JIT_EV6_FETCH *cache = &jit_ev6_fetch[page & (JIT_EV6_PAGES - 1)];
+
+    if (cache->fetch.gen == itlb_gen && cache->fetch.vpage == page) {
+        JIT_STAT (jit_st_xf[5]++);
+        nx.entry = cache->page->ent[(((uint32) target) & (VA_M_OFF & ~3)) >> 2];
+        if (nx.entry == NULL) {
+            ifc = cache->fetch;
+            IFC_FAST_INVALIDATE ();
+            JIT_STAT (jit_st_xf[2]++);
+            return nx;
+            }
+        nx.fmem = (const uint8 *) cache->fetch.mem;
+        goto chain;
+        }
+    }
+nx = jit_xfer_lookup (target, rem);
+if (nx.entry == NULL)
+    return nx;
+chain:
+jit_st.pcbase = target & ~((t_uint64) (VA_M_OFF & ~3));
+jit_st.pclink = target & ~(t_uint64) VA_M_OFF;
+jit_st.moved = 1;
+JIT_STAT (jit_st_xf[0]++);
 return nx;
 }
 
@@ -2241,7 +2263,7 @@ static JIT_XRET jit_xfer_abs (uint32 rem)
 return jit_xfer (jit_st.abs, rem);
 }
 
-/* Operate functions the fast loop runs (the FAST_*_FNCS lists). */
+/* Operate functions from FAST_*_FNCS and non-trapping EV6 multiplies. */
 
 static t_bool jit_opr_ok (uint32 op, uint32 fnc)
 {
@@ -2255,6 +2277,8 @@ static const uint8 ishft[] = { 0x02, 0x06, 0x0B, 0x12, 0x16, 0x1B, 0x22,
 const uint8 *t;
 size_t i, n;
 
+if (op == OP_IMUL)
+    return fnc == 0x00 || fnc == 0x20 || fnc == 0x30;
 if (op == OP_IALU) t = ialu, n = sizeof (ialu);
 else if (op == OP_ILOG) t = ilog, n = sizeof (ilog);
 else t = ishft, n = sizeof (ishft);
@@ -2272,6 +2296,8 @@ static t_bool jit_can (uint32 w)
 uint32 op = I_GETOP (w);
 
 switch (op) {
+    case OP_IMUL:                                       /* /V variants may trap */
+        return es40_fast && jit_opr_ok (op, I_GETIFNC (w));
     case OP_IALU: case OP_ILOG: case OP_ISHFT:
         return jit_opr_ok (op, I_GETIFNC (w));
     case OP_LDA: case OP_LDAH: case OP_LDQ_U: case OP_LDL: case OP_LDQ:
@@ -2767,8 +2793,25 @@ if (alu != 0xFF) {
     }
 
 xl (X_RAX, ra);
+if (lit && op == OP_ISHFT && (fnc == 0x39 || fnc == 0x34 || fnc == 0x3C)) {
+    /* The shift count is known when the block is translated. */
+    x_shift_ri (1, fnc == 0x39 ? 4 : (fnc == 0x34 ? 5 : 7), X_RAX, I_GETLIT8 (w) & 63);
+    xs (X_RAX, rc);
+    return TRUE;
+    }
 j_opb (w);
 switch ((op << 8) | fnc) {
+    case (OP_IMUL << 8) | 0x00:                         /* MULL */
+        JB3 (0x0F, 0xAF, 0xC1);                         /* imul eax, ecx */
+        JB3 (0x48, 0x63, 0xC0);                         /* movsxd rax, eax */
+        break;
+    case (OP_IMUL << 8) | 0x20:                         /* MULQ */
+        JB4 (0x48, 0x0F, 0xAF, 0xC1);                   /* imul rax, rcx */
+        break;
+    case (OP_IMUL << 8) | 0x30:                         /* UMULH */
+        JB3 (0x48, 0xF7, 0xE1);                         /* mul rcx */
+        x_mov_rr (1, X_RAX, X_RDX);
+        break;
 
     case (OP_IALU << 8) | 0x00:                         /* ADDL */
         JB3 (0x48, 0x01, 0xC8); JB3 (0x48, 0x63, 0xC0); break;
@@ -2917,9 +2960,8 @@ return TRUE;
 
 /* Test of the operate code: each function j_opr makes without a helper call
    is run on edge and pseudo-random operands, in the register and literal
-   forms and with the registers the same, against alpha_op_ialu, _ilog and
-   _ishft.  ALPHA_JIT_SELFTEST=1 in the environment runs it when the JIT is
-   first started. */
+   forms and with the registers the same, against the interpreter's integer
+   operations. ALPHA_JIT_SELFTEST=1 runs it when the JIT is first started. */
 
 static t_uint64 jst_rnd (void)
 {
@@ -2944,7 +2986,7 @@ static const uint32 cfg[8][3] = { {1,2,3}, {1,1,3}, {1,2,1}, {1,2,2},
 const uint32 nev = (uint32) (sizeof (ev) / sizeof (ev[0]));    /* nev + 100 <= 160 */
 unsigned char *save = jp, *buf = jit_hot;
 t_uint64 tr[32], av[96], bv[160];
-uint32 opc[3] = { OP_IALU, OP_ILOG, OP_ISHFT };
+uint32 opc[] = { OP_IALU, OP_ILOG, OP_ISHFT, OP_IMUL };
 uint32 o, fnc, c, lit, i, j, na, nb, nfail = 0, nrun = 0, nfn = 0, nhelp = 0;
 
 for (i = 0; i < nev; i++)
@@ -2955,7 +2997,7 @@ for (nb = nev, i = 0; i < 72; i++)
     bv[nb++] = i;
 for (; nb < nev + 100; nb++)
     bv[nb] = jst_rnd ();
-for (o = 0; o < 3; o++) {
+for (o = 0; o < sizeof (opc) / sizeof (opc[0]); o++) {
     for (fnc = 0; fnc < 128; fnc++) {
         t_bool any = FALSE;
 
@@ -3010,6 +3052,13 @@ for (o = 0; o < 3; o++) {
                             want = alpha_op_ialu (ww, rav, rbv, rcv) & M64;
                         else if (opc[o] == OP_ILOG)
                             want = alpha_op_ilog (ww, rav, rbv, rcv) & M64;
+                        else if (opc[o] == OP_IMUL) {
+                            if (fnc == 0x30)
+                                uemul64 (rav, rbv, &want);
+                            else if (fnc == 0x20)
+                                want = uemul64 (rav, rbv, NULL);
+                            else want = SEXT_L_Q (rav * rbv);
+                            }
                         else want = alpha_op_ishft (ww, rav, rbv, rcv) & M64;
                         ((void (*) (t_uint64 *)) buf) (&tr[16]);
                         got = tr[rc];
@@ -3439,7 +3488,7 @@ for (i = 0; i < len; i++) {                             /* the instructions */
         }
     switch (I_GETOP (w)) {
 
-    case OP_IALU: case OP_ILOG: case OP_ISHFT:
+    case OP_IALU: case OP_ILOG: case OP_ISHFT: case OP_IMUL:
         if (I_GETRC (w) != 31)                          /* else fast_nop */
             j_opr (w);
         break;
@@ -4070,9 +4119,9 @@ while (reason == 0) {
    PC, the event counter and the PCC in registers.  It is entered only in
    the state where the loop head above has nothing to do for them: no
    PALmode, no pending interrupt, no trace, debug, breakpoint or
-   pre-instruction hook, and PC on the fast fetch page.  It also needs
-   mikasa_mmu_fast (with it the JMP trace hooks do nothing, as they test
-   MIKASA_* environment variables) and data mapping on; it keeps
+   pre-instruction hook, and PC on the fast fetch page or a checked EV6
+   page transfer. The platform must allow fast MMU access and have data
+   mapping enabled. The loop keeps
    dtlb_spage, cm_racc and cm_wacc in registers.  Each instruction is checked before it
    changes anything; one it cannot run whole (other opcode, unaligned or
    slow access, idle branch, page change) leaves the loop untouched and
@@ -4093,7 +4142,7 @@ while (reason == 0) {
 #if defined (__GNUC__) && defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     if (alpha_fast_cache && fast_loop_ok && !pal_mode && (intr_summ == 0) &&
         FAST_MMU_OK && dmapen &&
-        ((PC >> VA_N_OFF) == ifc_fast_vpage)) {
+        (es40_fast || (PC >> VA_N_OFF) == ifc_fast_vpage)) {
 
 /* Integer operate functions the loop runs, by group (not the /V ones,
    which may trap). */
@@ -4155,6 +4204,14 @@ while (reason == 0) {
         jit_ep_ok = FALSE;                              /* a run of the fast loop */
 #endif
 
+        /* After an event or HW_RET the first EV6 instruction may already
+           cross a page. Use the usual checked fetch immediately, otherwise
+           short sequences can miss the fast page on every trip. */
+        if ((fpc >> VA_N_OFF) != fvpage) {
+            if (fint <= 0)
+                goto fast_exit_top;
+            goto fast_newpage;
+            }
         if ((fmem == NULL) || ((uintptr_t) fmem < (uintptr_t) M) ||
             (fmoff & VA_M_OFF) || ((fmoff >> VA_N_OFF) >= fdec_ntab))
             goto fast_exit_slow;                        /* not a memory page */
@@ -4397,8 +4454,23 @@ while (reason == 0) {
         fjk = jit_tramp (fmem, R, fint, fjb->chain);
         if (jit_st.moved) {                             /* went on in other pages: */
             jit_st.moved = 0;                           /* the fast page is the last */
-            fvpage = jit_st.vpage;
-            fmem = jit_st.fmem;
+            if (es40_fast) {
+                JIT_EV6_FETCH *cache;
+
+                fvpage = jit_st.pcbase >> VA_N_OFF;
+                cache = &jit_ev6_fetch[fvpage & (JIT_EV6_PAGES - 1)];
+                fmem = (const uint8 *) cache->fetch.mem;
+                /* A failed transfer may already have fetched the next page. */
+                if (fjk != JIT_FAR && fjk != JIT_ABS) {
+                    ifc = cache->fetch;
+                    ifc_fast_mem = ifc.mem;
+                    ifc_fast_vpage = fvpage;
+                    }
+                }
+            else {
+                fvpage = jit_st.vpage;
+                fmem = jit_st.fmem;
+                }
             fmoff = (uintptr_t) fmem - (uintptr_t) M;
             fdec = fdec_tab[fmoff >> VA_N_OFF];
             fjpage = jit_tab[fmoff >> VA_N_OFF];
