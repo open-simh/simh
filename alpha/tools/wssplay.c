@@ -1,5 +1,5 @@
-/* OpenVMS Alpha Mikasa diagnostic: play 8 kHz raw stereo S16LE or Sun mu-law AU on the
-   AD1848 through its programmed I/O port. Requires PFNMAP privilege. */
+/* OpenVMS Alpha diagnostic: play 8 kHz raw stereo S16LE or Sun mu-law AU
+   through the AD1848 programmed I/O port. Requires PFNMAP privilege. */
 #include <builtins.h>
 #include <secdef.h>
 #include <starlet.h>
@@ -7,12 +7,34 @@
 #include <stdlib.h>
 #include <string.h>
 
-static volatile unsigned *port_page;
 #define BASE 0x604
 #define INDEX 4
 #define DATA 5
 #define STATUS 6
 #define PLAY 7
+
+#ifdef WSSPLAY_ES40
+/* Typhoon hose 0 dense PCI I/O at 0x801FC000000. Build this version
+   with /ARCHITECTURE=EV56 or later so port accesses use LDBU and STB. */
+#define WSS_PFN 0x400FE000u
+static volatile unsigned char *port_page;
+
+static unsigned read_port (unsigned offset)
+{
+    unsigned value = port_page[BASE + offset];
+    __MB();
+    return value;
+}
+
+static void write_port (unsigned offset, unsigned value)
+{
+    port_page[BASE + offset] = (unsigned char)value;
+    __MB();
+}
+#else
+/* APECS sparse I/O at 0x1C0000000, port stride 32, 8 KiB pages. */
+#define WSS_PFN 0xE0006u
+static volatile unsigned *port_page;
 
 static unsigned read_port (unsigned offset)
 {
@@ -28,6 +50,7 @@ static void write_port (unsigned offset, unsigned value)
     port_page[(port & 255) * 8] = value << ((port & 3) * 8);
     __MB();
 }
+#endif
 
 static void set_register (unsigned index, unsigned value)
 {
@@ -89,14 +112,13 @@ int main (int argc, char **argv)
     } else {
         rewind(f);
     }
-    /* APECS sparse I/O base 0x1c0000000, port stride 32, 8 KiB pages. */
     status = sys$crmpsc(range, mapped, 0, SEC$M_PFNMAP | SEC$M_WRT | SEC$M_EXPREG,
-                        0, 0, 0, 0, 1, 0xe0006, 0, 0);
+                        0, 0, 0, 0, 1, WSS_PFN, 0, 0);
     if (!(status & 1)) {
         printf("WSS map status %08X\n", status);
         return status;
     }
-    port_page = (volatile unsigned *)mapped[0];
+    port_page = (volatile void *)mapped[0];
     if ((read_port(3) & 63) != 4) {
         fprintf(stderr, "WSS board missing at ISA port 604\n");
         return EXIT_FAILURE;

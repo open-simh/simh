@@ -45,8 +45,22 @@ the adapter. The adapter starts disabled.
 `SET WSS ENABLED` exposes the optional AD1848-compatible playback
 codec at ISA ports 0x604–0x60b. The ES40 routes WSS DMA through
 PCI hose 0 and the interrupt through the cascaded ISA PICs. SDL2 audio
-is required for host playback. Guest driver initialization for this
-audio option is still unverified.
+is required for host playback. The direct playback diagnostic in
+`alpha/tools/wssplay.c` works from OpenVMS Alpha V7.3. To build it for
+ES40, use a C compiler that supports EV56 or later instructions.
+
+```text
+$ CC/ARCHITECTURE=EV56/DEFINE=WSSPLAY_ES40 WSSPLAY.C
+$ LINK/NOUSERLIBRARY WSSPLAY.OBJ
+$ SET PROCESS/PRIVILEGE=PFNMAP
+$ RUN WSSPLAY
+```
+
+The diagnostic needs exclusive access to the codec. Its default input is
+`SYS$EXAMPLES:SOUND_SAMPLE.SND`. The program also accepts an 8 kHz µ-law
+AU file as an argument when invoked as a foreign command. On OpenVMS V7.3
+the diagnostic delivered the expected PCM with some gaps. Native MMOV
+driver initialization and continuous playback remain unverified.
 
 ```sh
 python3 alpha/tests/es40_tulip.py
