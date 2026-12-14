@@ -1275,7 +1275,7 @@ else alpha_pcc_add = ((t_uint64) 1) << 32;
 
 static t_bool alpha_fast_cache = FALSE;
 static t_bool cpu_jit = FALSE;                          /* SET CPU JIT */
-static t_bool cpu_legacy_pal_jit = FALSE;               /* SET CPU JIT=PAL */
+static t_bool cpu_legacy_pal_jit = TRUE;                /* SET CPU JIT=PAL/NOPAL */
 
 /* Detailed statistics of the JIT (ALPHA_JIT_STATS, for the development of
    the JIT only: they cost time): the extra lines of SHOW CPU JIT, and
@@ -4294,7 +4294,7 @@ fast3_exit_slow:                                     /* run it below */
 
 #if defined (ALPHA_JIT)
 #define PAL_LOOP_BACKEDGE() do { \
-    if (pal_mode && cpu_legacy_pal_jit && !es40_fast && \
+    if (pal_mode && cpu_jit && cpu_legacy_pal_jit && !es40_fast && \
         PC <= inst_pc && (inst_pc - PC) < 4 * JIT_MAX_LEN && \
         (PC >> VA_N_OFF) == (inst_pc >> VA_N_OFF)) \
         pal_backedge = inst_pc; \
