@@ -72,6 +72,7 @@ typedef struct {
 
 typedef struct {
     EV6_TB_ENTRY entries[EV6_TB_ENTRIES];
+    t_uint64 candidates[EV6_TB_ENTRIES + 1][EV6_TB_ENTRIES / 64];
     uint32 next, last;
     uint8 asn;
     } EV6_TB;
@@ -90,15 +91,52 @@ return (entry->pte & PTE_V) && ((entry->pte & PTE_ASM) || entry->asn == tb->asn)
     (vpn & ~(t_uint64) entry->gh_mask) == entry->vpn;
 }
 
+/* The extra bucket holds granularity-hint mappings that can match more
+   than one VPN. Search candidates in hardware slot order. Invalidations
+   need only clear PTE_V since every candidate is checked again. */
+static uint32 ev6_tb_bucket (const EV6_TB_ENTRY *entry)
+{
+return entry->gh_mask ? EV6_TB_ENTRIES : (uint32) entry->vpn & (EV6_TB_ENTRIES - 1);
+}
+
+static uint32 ev6_tb_search (const EV6_TB *tb, t_uint64 vpn)
+{
+uint32 bucket = (uint32) vpn & (EV6_TB_ENTRIES - 1);
+uint32 i;
+
+for (i = 0; i < EV6_TB_ENTRIES / 64; i++) {
+    t_uint64 mask = tb->candidates[bucket][i] | tb->candidates[EV6_TB_ENTRIES][i];
+
+    while (mask) {
+#if defined (__GNUC__) || defined (__clang__)
+        uint32 bit = (uint32) __builtin_ctzll (mask);
+#else
+        uint32 bit = 0;
+
+        while (!(mask & (1ULL << bit)))
+            ++bit;
+#endif
+        if (ev6_tb_match (tb, &tb->entries[i * 64 + bit], vpn))
+            return i * 64 + bit;
+        mask &= mask - 1;
+        }
+    }
+return EV6_TB_ENTRIES;
+}
+
 static void ev6_tb_load (EV6_TB *tb, t_uint64 tag, t_uint64 pte)
 {
 EV6_TB_ENTRY *entry = &tb->entries[tb->next];
+uint32 group = tb->next / 64;
+t_uint64 bit = 1ULL << (tb->next % 64);
 
+tb->candidates[ev6_tb_bucket (entry)][group] &= ~bit;
 entry->gh_mask = (1u << (3 * PTE_GETGH (pte))) - 1;
 entry->vpn = ((tag & EV6_VA_MASK) >> VA_N_OFF) & ~(t_uint64) entry->gh_mask;
 entry->pfn = (uint32) (pte >> PTE_V_PFN) & ~entry->gh_mask;
 entry->pte = ((uint32) pte & PTE_MASK) ^ (PTE_FOR | PTE_FOW | PTE_FOE);
 entry->asn = tb->asn;
+tb->candidates[ev6_tb_bucket (entry)][group] |= bit;
 tb->last = tb->next;
 tb->next = (tb->next + 1) % EV6_TB_ENTRIES;
 if (tb == &ev6_itb)
@@ -151,9 +189,7 @@ else if ((spage & SPEN_32) && ((va >> 30) & 0x3FFFF) == 0x3FFFE)
     physical = va & SP32_MASK;
 else {
     if (!ev6_tb_match (tb, entry, vpn)) {
-        for (i = 0; i < EV6_TB_ENTRIES; i++)
-            if (ev6_tb_match (tb, &tb->entries[i], vpn))
-                break;
+        i = ev6_tb_search (tb, vpn);
         if (i == EV6_TB_ENTRIES)
             return EXC_TBM + access;
         tb->last = i;
