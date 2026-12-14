@@ -1287,7 +1287,7 @@ static t_uint64 jit_st_cold[8];                         /* ld, st, fill */
 static t_uint64 jit_st_ep[16];                          /* epoch checks, flushes by field */
 static t_uint64 jit_st_opr[3][128];                     /* jit_opr users: ialu, ilog, ishft */
 static t_uint64 jit_st_slow[2][64];                     /* slow path instructions by pal_mode, opcode */
-static t_uint64 jit_st_ldf[8];                          /* loads left: unaligned, address, superpage, DTLB miss, DTLB hit (no cache), access, not memory */
+static t_uint64 jit_st_ldf[8];                          /* loads left: unaligned, address, superpage, DTLB miss, DTLB hit (no cache), access, not memory, EV6 fallback */
 static t_uint64 jit_st_seq[2][64];                      /* sequential exits: next opcode, has a run */
 static t_uint64 jit_st_xf[8];                           /* transfers: done, fetch, no run, other, same page, search cache, ReadI_page; ReadI_page of the fast loop */
 #else
@@ -1853,7 +1853,10 @@ static void jit_ld_why (t_uint64 va)                    /* why fast_dpa_mapped s
 uint32 vpn = VA_GETVPN (va), sx = VA_GETSEXT (va), pte, pfn, idx;
 DTLB_VCACHE *c = &dvc[vpn & (DVC_SIZE - 1)];
 
-if ((sx != 0) && (sx != VA_M_SEXT))
+/* The legacy DTLB and mini TLB cannot explain an EV6 fallback. */
+if (es40_fast)
+    jit_st_ldf[7]++;
+else if ((sx != 0) && (sx != VA_M_SEXT))
     jit_st_ldf[1]++;
 else if (((dtlb_spage & SPEN_43) && (VPN_GETSP43 (vpn) == 2)) ||
     ((dtlb_spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)))
@@ -3634,10 +3637,10 @@ if (cpu_jit) {
         (unsigned long long) jit_st_xf[2], (unsigned long long) jit_st_xf[3],
         (unsigned long long) jit_st_xf[4], (unsigned long long) jit_st_xf[5],
         (unsigned long long) jit_st_xf[6], (unsigned long long) jit_st_xf[7]);
-    fprintf (st, "\nJITLDF unal %llu addr %llu spage %llu dtlbmiss %llu dtlbhit %llu access %llu nomem %llu",
+    fprintf (st, "\nJITLDF unal %llu addr %llu spage %llu dtlbmiss %llu dtlbhit %llu access %llu nomem %llu ev6 %llu",
         (unsigned long long) jit_st_ldf[0], (unsigned long long) jit_st_ldf[1], (unsigned long long) jit_st_ldf[2],
         (unsigned long long) jit_st_ldf[3], (unsigned long long) jit_st_ldf[4], (unsigned long long) jit_st_ldf[5],
-        (unsigned long long) jit_st_ldf[6]);
+        (unsigned long long) jit_st_ldf[6], (unsigned long long) jit_st_ldf[7]);
     {
     uint32 o, f, n;
 
