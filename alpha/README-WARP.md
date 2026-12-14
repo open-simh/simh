@@ -65,14 +65,16 @@ ES40, use a C compiler that supports EV56 or later instructions.
 $ CC/ARCHITECTURE=EV56/DEFINE=WSSPLAY_ES40 WSSPLAY.C
 $ LINK/NOUSERLIBRARY WSSPLAY.OBJ
 $ SET PROCESS/PRIVILEGE=PFNMAP
-$ RUN WSSPLAY
+$ WSSPLAY :== $SYS$DISK:[]WSSPLAY.EXE
+$ WSSPLAY SAMPLE.AU
 ```
 
-The diagnostic needs exclusive access to the codec. Its default input is
-`SYS$EXAMPLES:SOUND_SAMPLE.SND`. The program also accepts an 8 kHz µ-law
-AU file as an argument when invoked as a foreign command. On OpenVMS V7.3
-the diagnostic delivered the expected PCM with some gaps. Native MMOV
-driver initialization and continuous playback remain unverified.
+The diagnostic needs exclusive access to the codec. Supply an 8 kHz µ-law
+AU file as shown above. The default input for older OpenVMS installations
+is `SYS$EXAMPLES:SOUND_SAMPLE.SND`. On OpenVMS V7.3 the diagnostic played
+the 8 kHz test clip without gaps in the SDL2 capture.
+Native MMOV driver initialization and application playback still need
+validation with the Multimedia Services kit and its runtime license.
 
 ```sh
 python3 alpha/tests/es40_tulip.py

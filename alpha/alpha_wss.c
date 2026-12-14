@@ -32,6 +32,7 @@ static uint32 irq_asserted;
 static t_uint64 played;
 static uint8 pio_frame[4];
 static uint32 pio_bytes, pio_samples;
+static double pio_deadline;
 static int16 pio_output[256 * 2];
 static double gain[2];
 static const uint32 rates[16] = { 8000, 5512, 16000, 11025, 27429, 18900,
@@ -43,6 +44,12 @@ static t_bool output_failed;
 #ifdef WSS_SDL
 static SDL_AudioDeviceID output;
 static t_bool audio_initialized;
+
+static t_bool output_backlogged (uint32 rate)
+{
+return output && !output_failed &&
+    SDL_GetQueuedAudioSize (output) >= rate * sizeof (int16) * 2 / 4;
+}
 #endif
 
 static t_stat wss_service (UNIT *uptr);
@@ -158,6 +165,7 @@ config = index_reg = status = 0;
 frames_left = 1;
 rate_remainder = calibration_reads = 0;
 pio_bytes = pio_samples = 0;
+pio_deadline = 0;
 gain[0] = gain[1] = 0;
 played = 0;
 update_irq ();
@@ -241,6 +249,34 @@ if (pio_samples) {
     }
 }
 
+static void consume_pio (uint32 rate, uint32 width)
+{
+if (pio_bytes != width)
+    return;
+if (sim_step)
+    pio_deadline = 0;
+else {
+    double period = 1.0 / rate;
+    double now = sim_timer_running_time ();
+
+    if (!pio_deadline || now < pio_deadline - 2 * period)
+        pio_deadline = now + period;
+    if (now < pio_deadline)
+        return;
+    pio_deadline += period;
+    if (pio_deadline <= now)
+        pio_deadline = now + period;
+    }
+#ifdef WSS_SDL
+if (!pio_samples && output_backlogged (rate))
+    return;
+#endif
+convert_frame (pio_frame, &pio_output[pio_samples * 2]);
+pio_bytes = 0;
+if (++pio_samples == sizeof (pio_output) / (2 * sizeof (*pio_output)))
+    flush_pio ();
+}
+
 static t_stat wss_service (UNIT *uptr)
 {
 int16 samples[MAX_FRAMES * 2];
@@ -259,10 +295,8 @@ if (!(codec[9] & 1) || (wss_dev.flags & DEV_DIS)) {
     return SCPE_OK;
     }
 #ifdef WSS_SDL
-/* Allow the host to drain at real playback speed when simulated time runs
-   faster. Keep the pending PIO frame or DMA address until there is room. */
-if (output && !output_failed && !pio_samples &&
-    SDL_GetQueuedAudioSize (output) >= rate * sizeof (int16) * 2 / 4) {
+/* Keep the DMA address until the host queue has room. */
+if (rate && !(codec[9] & 0x40) && output_backlogged (rate)) {
     sim_activate_after (uptr, 1000);
     return SCPE_OK;
     }
@@ -275,12 +309,8 @@ if (codec[9] & 0x40) {
     rate_remainder += 1000000;
     sim_activate_after (uptr, rate_remainder / rate);
     rate_remainder %= rate;
-    if (pio_bytes == width) {
-        convert_frame (pio_frame, &pio_output[pio_samples * 2]);
-        pio_bytes = 0;
-        if (++pio_samples == sizeof (pio_output) / (2 * sizeof (*pio_output)))
-            flush_pio ();
-        }
+    if (!(index_reg & 0x40))
+        consume_pio (rate, width);
     return SCPE_OK;
     }
 sim_activate_after (uptr, TICK_US);
@@ -307,9 +337,17 @@ return SCPE_OK;
 
 static t_bool pio_ready (void)
 {
-return (codec[9] & 0x41) == 0x41 && !(index_reg & 0x40) &&
-    rates[codec[8] & 15] && !((index_reg & 0x20) && (status & 1)) &&
-    pio_bytes < frame_bytes ();
+uint32 rate = rates[codec[8] & 15];
+uint32 width = frame_bytes ();
+
+if ((codec[9] & 0x41) != 0x41 || (index_reg & 0x40) || !rate)
+    return FALSE;
+/* SIMH schedules short events using an estimated instruction rate.
+   A guest polling the codec sees the actual sample edge even when a
+   tight MMIO loop runs more slowly than the calibration workload. */
+if (sim_is_running && !sim_step)
+    consume_pio (rate, width);
+return !((index_reg & 0x20) && (status & 1)) && pio_bytes < width;
 }
 
 static uint8 codec_read (uint32 port)
@@ -364,6 +402,7 @@ switch (port - WSS_BASE) {
             frames_left = block_frames ();
         if (reg == 8 && old != val) {
             pio_bytes = 0;
+            pio_deadline = 0;
             rate_remainder = 0;
             /* The host stream is always stereo S16. A format-only change
                can preserve audio still queued at the same sample rate. */
@@ -377,6 +416,7 @@ switch (port - WSS_BASE) {
         if (reg == 9 && ((old ^ val) & 0x41)) {
             sim_cancel (&wss_unit);
             pio_bytes = 0;
+            pio_deadline = 0;
             rate_remainder = 0;
             if (val & 1) {
                 frames_left = block_frames ();
