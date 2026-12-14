@@ -400,16 +400,10 @@ pa = (((t_uint64) c->pfn << VA_N_OFF) | VA_GETOFF (va)) & EV5_PA_MASK;
 pa = pa & ~((t_uint64) VA_M_OFF);
 if (!ADDR_IS_MEM (pa + VA_M_OFF))
     return FALSE;
-i_mini_tlb.tag = vpn;                                   /* the search hit */
-i_mini_tlb.pte = c->pte;
-i_mini_tlb.pfn = c->pfn;
-i_mini_tlb.gh_mask = 0;
-itlb_gen++;
-itlb_nlu = c->nlu;
+ifc.gen = itlb_select_xfer (vpn, c->pte, c->pfn, c->nlu);
 ifc.vpage = va >> VA_N_OFF;                             /* trans_i_cached */
 ifc.pbase = pa;
 ifc.mem = &M[pa >> 3];
-ifc.gen = itlb_gen;
 ifc.cm = itlb_cm;
 ifc.eacc = cm_eacc;
 ifc.spage = itlb_spage;

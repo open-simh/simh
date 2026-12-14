@@ -89,6 +89,19 @@ typedef struct {
     } TLBENT;
 
 extern t_uint64 itlb_gen, itlb_cgen, dtlb_gen;
+extern TLBENT i_mini_tlb;
+extern uint32 itlb_nlu;
+
+/* Replay a successful instruction TLB search on a page transfer. */
+static inline t_uint64 itlb_select_xfer (uint32 vpn, uint32 pte, uint32 pfn, uint32 nlu)
+{
+i_mini_tlb.tag = vpn;
+i_mini_tlb.pte = pte;
+i_mini_tlb.pfn = pfn;
+i_mini_tlb.gh_mask = 0;
+itlb_nlu = nlu;
+return ++itlb_gen;
+}
 
 /* trans_i_kind result classes, used by the ReadI translation cache */
 

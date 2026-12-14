@@ -306,7 +306,6 @@ t_stat mikasa_boot_rom (int32 unitno);
 extern uint32 itlb_cm;
 extern uint32 itlb_spage;
 extern uint32 cm_eacc;
-extern TLBENT i_mini_tlb;
 extern IFETCH_CACHE ifc;
 extern t_bool mikasa_boot_fetch_plain;
 extern void mikasa_mmu_update_quiet (void);
@@ -1304,7 +1303,6 @@ static void jit_reset (void);
    compare runs with and without the JIT (ALPHA_STATE_TRACE=file). */
 
 extern TLBENT itlb[ITLB_SIZE], dtlb[DTLB_SIZE];
-extern uint32 itlb_nlu;
 
 static void st_hash (t_uint64 *h, const void *p, size_t n)
 {
@@ -1633,6 +1631,15 @@ typedef struct {
 #define JIT_EV6_PAGES 256
 static JIT_EV6_FETCH jit_ev6_fetch[JIT_EV6_PAGES];
 
+#define JIT_LEGACY_PAGES 256
+typedef struct {
+    t_uint64 cgen, vpage, pbase;
+    t_uint64 *mem;
+    JIT_PAGE *page;
+    uint32 cm, eacc, spage, pte, pfn, nlu;
+    } JIT_LEGACY_FETCH;
+static JIT_LEGACY_FETCH jit_legacy_fetch[JIT_LEGACY_PAGES];
+
 #define JIT_PAL_LOOPS 256
 typedef struct {
     t_uint64 target, branch;
@@ -1783,6 +1790,7 @@ static void jit_reset (void)
 uint32 i;
 
 memset (jit_ev6_fetch, 0, sizeof (jit_ev6_fetch));
+memset (jit_legacy_fetch, 0, sizeof (jit_legacy_fetch));
 memset (jit_pal_loop, 0, sizeof (jit_pal_loop));
 for (i = 0; i < jit_ntab; i++) {
     free (jit_tab[i]);
@@ -2186,11 +2194,13 @@ uintptr_t noff;
 uint32 ppn, np_ir;
 JIT_PAGE *pg;
 const uint8 *ent;
+t_bool legacy_hit = FALSE;
 
 if (IFC_HIT (target) && (ifc.mem != NULL)) {
     JIT_STAT (jit_st_xf[4]++);
     }
 else if (!es40_fast && itlb_xfer_page (target)) {
+    legacy_hit = TRUE;
     JIT_STAT (jit_st_xf[5]++);
     }
 else {
@@ -2231,6 +2241,21 @@ if (es40_fast) {
     cache->page = pg;
     }
 else {
+    if (legacy_hit) {
+        JIT_LEGACY_FETCH *cache = &jit_legacy_fetch[ifc.vpage & (JIT_LEGACY_PAGES - 1)];
+
+        cache->cgen = itlb_cgen;
+        cache->vpage = ifc.vpage;
+        cache->pbase = ifc.pbase;
+        cache->mem = ifc.mem;
+        cache->page = pg;
+        cache->cm = ifc.cm;
+        cache->eacc = ifc.eacc;
+        cache->spage = ifc.spage;
+        cache->pte = i_mini_tlb.pte;
+        cache->pfn = i_mini_tlb.pfn;
+        cache->nlu = itlb_nlu;
+        }
     ifc_fast_mem = ifc.mem;
     ifc_fast_vpage = ifc.vpage;
     jit_st.pclow = target & 3;
@@ -2270,6 +2295,37 @@ if (es40_fast) {
             }
         nx.fmem = (const uint8 *) cache->fetch.mem;
         goto chain;
+        }
+    }
+else {
+    t_uint64 page = target >> VA_N_OFF;
+    uint32 vpn = VA_GETVPN (target);
+    JIT_LEGACY_FETCH *cache = &jit_legacy_fetch[page & (JIT_LEGACY_PAGES - 1)];
+
+    /* A validated ITLB hit survives replacement of the mini TLB. Replay
+       the search's mini TLB and NLU update only when it would search again. */
+    if (cache->cgen == itlb_cgen && cache->vpage == page &&
+        cache->cm == itlb_cm && cache->eacc == cm_eacc &&
+        cache->spage == itlb_spage && vpn != i_mini_tlb.tag) {
+        nx.entry = cache->page->ent[(((uint32) target) & (VA_M_OFF & ~3)) >> 2];
+        if (nx.entry != NULL) {
+            JIT_STAT (jit_st_xf[5]++);
+            ifc.vpage = page;
+            ifc.pbase = cache->pbase;
+            ifc.mem = cache->mem;
+            ifc.gen = itlb_select_xfer (vpn, cache->pte, cache->pfn, cache->nlu);
+            ifc.cm = cache->cm;
+            ifc.eacc = cache->eacc;
+            ifc.spage = cache->spage;
+            ifc.tag = vpn;
+            ifc.kind = TRANS_I_TLB;
+            ifc_fast_mem = cache->mem;
+            ifc_fast_vpage = page;
+            jit_st.pclow = target & 3;
+            jit_st.vpage = page;
+            jit_st.fmem = nx.fmem = (const uint8 *) cache->mem;
+            goto chain;
+            }
         }
     }
 nx = jit_xfer_lookup (target, rem);
