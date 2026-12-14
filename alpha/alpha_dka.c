@@ -245,6 +245,8 @@ t_seccnt read;
 
 if (cpu_model == ALPHA_PLATFORM_M300X)
     return sim_messagef (SCPE_NOFNC, "M300X: native TCDS boot is not implemented\n");
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return sim_messagef (SCPE_NOFNC, "ES40: boot attached SCSI media from the SRM console\n");
 if (unitno != 0)
     return SCPE_ARG;
 uptr = dptr->units;

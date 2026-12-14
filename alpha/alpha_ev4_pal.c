@@ -250,6 +250,8 @@ lock_flag = ev4_state.lock_flag;
 
 t_stat pal_proc_intr (uint32 lvl)
 {
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return ev6_interrupt ();
 if (cpu_model == ALPHA_PLATFORM_M300X)
     return ev4_palent (PC, EV4_PAL_OFF_INTR);
 if (cpu_model == ALPHA_MODEL_MIKASA_4_266) {
@@ -269,6 +271,8 @@ return ev5_pal_proc_intr (lvl);
 
 t_stat pal_proc_trap (uint32 summ)
 {
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return ev6_trap ();
 if (cpu_model == ALPHA_PLATFORM_M300X)
     return ev4_palent (PC, EV4_PAL_OFF_ARITH);
 if (cpu_model == ALPHA_MODEL_MIKASA_4_266) {
@@ -315,6 +319,8 @@ return 0;
 
 t_stat pal_proc_excp (uint32 abval)
 {
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return ev6_exception (abval);
 if (cpu_model == ALPHA_PLATFORM_M300X) {
     switch (abval) {
         case EXC_TBM + EXC_E: return ev4_palent (PC, EV4_PAL_OFF_ITBM);
@@ -358,6 +364,8 @@ return ev5_pal_proc_excp (abval);
 
 t_stat pal_proc_inst (uint32 fnc)
 {
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return ev6_call_pal (fnc);
 if (cpu_model == ALPHA_PLATFORM_M300X)
     return ev4_call_palent (PC, fnc);
 if (cpu_model == ALPHA_MODEL_MIKASA_4_266) {

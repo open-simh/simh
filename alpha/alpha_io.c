@@ -83,6 +83,8 @@ uint32 i;
 
 if (cpu_model == ALPHA_PLATFORM_M300X)
     return m300x_read_io (pa, dat, lnt);
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return es40_read_io (pa, dat, lnt);
 for (i = 0; sim_devices[i] != NULL; i++) {
     dptr = sim_devices[i];
     if ((dptr == &mikasa_dev) && (cpu_model != ALPHA_PLATFORM_MIKASA))
@@ -114,6 +116,8 @@ uint32 i;
 
 if (cpu_model == ALPHA_PLATFORM_M300X)
     return m300x_write_io (pa, dat, lnt);
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return es40_write_io (pa, dat, lnt);
 for (i = 0; sim_devices[i] != NULL; i++) {
     dptr = sim_devices[i];
     if ((dptr == &mikasa_dev) && (cpu_model != ALPHA_PLATFORM_MIKASA))

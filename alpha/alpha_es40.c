@@ -1,0 +1,1099 @@
+/* alpha_es40.c - AlphaServer ES40 firmware bootstrap and platform I/O
+
+   Copyright (c) 2026, MIAI-MUSIF
+   See LICENSE.txt for license terms.
+*/
+
+#include "alpha_defs.h"
+
+#define ES40_ROM_MEMORY (2u * 1024 * 1024)
+#define ES40_PA_MASK    0xFFFFFFFFFFFULL
+#define ES40_CCHIP_MISC 0x801A0000080ULL
+#define ES40_CCHIP_DIM0 0x801A0000200ULL
+#define ES40_CCHIP_DIR0 0x801A0000280ULL
+#define ES40_CCHIP_DRIR 0x801A0000300ULL
+#define ES40_ISA_IRQ    (1ULL << 55)
+#define ES40_CCHIP_CSC  0x801A0000000ULL
+#define ES40_CCHIP_AAR0 0x801A0000100ULL
+#define ES40_TIG_HALT   0x801300005C0ULL
+#define ES40_TIG_SMIR   0x80130000040ULL
+#define ES40_TIG_CLR_PWR 0x80130000480ULL
+#define ES40_DPR_BASE   0x80110000000ULL
+#define ES40_DPR_SHIFT  6
+#define ES40_DPR_SIZE   0x4000
+#define ES40_FLASH_BASE 0x80100000000ULL
+#define ES40_FLASH_SIZE (2u * 1024 * 1024)
+#define ES40_FLASH_SHIFT 6
+#define ES40_RMC_LENGTH 0xF9
+#define ES40_RMC_QUAL_LO 0xFA
+#define ES40_RMC_QUAL_HI 0xFB
+#define ES40_RMC_STATUS 0xFC
+#define ES40_RMC_REPLY  0xFD
+#define ES40_RMC_CMD    0xFE
+#define ES40_RMC_ID     0xFF
+#define ES40_RMC_BUFFER 0x3500
+#define ES40_RMC_BAUD   2
+#define ES40_RMC_BAUD_CODE 0xD9
+#define ES40_RMC_DISPLAY 3
+#define ES40_OCP_WIDTH  16
+#define ES40_PCHIP0     0x80180000000ULL
+#define ES40_PCHIP1     0x80380000000ULL
+#define ES40_PCI0_CFG   0x801FE000000ULL
+#define ES40_PCI1_CFG   0x803FE000000ULL
+#define ES40_PCI0_IACK  0x801F8000000ULL
+#define ES40_ISA_IO     0x801FC000000ULL
+#define ES40_PCI1_IO    0x803FC000000ULL
+#define ES40_PCI1_MEM   0x80200000000ULL
+#define ES40_PCI_CFG_SIZE 0x1000000
+#define ES40_ALI_SLOT   7
+#define ES40_SCSI_SLOT  3
+#define ES40_SCSI_IRQ   (1ULL << 32)
+#define ES40_PERROR_NDS (1ULL << 8)
+#define ES40_PERROR_BITS 0xDFFULL
+#define ES40_COM1       0x801FC0003F8ULL
+#define ES40_CMOS_INDEX 0x801FC000070ULL
+#define ES40_CMOS_DATA  0x801FC000071ULL
+#define ES40_UART_DLAB      0x80
+#define ES40_UART_LOOPBACK  0x10
+#define ES40_UART_OUT2      0x08
+#define ES40_UART_IRQ4      0x10
+#define ES40_UART_TX_EMPTY  0x60
+#define ES40_MISC_REV   (8ULL << 32)
+#define ES40_MISC_ABT   (1ULL << 20)
+#define ES40_MISC_ABW   (1ULL << 16)
+#define ES40_MISC_ACL   (1ULL << 24)
+#define ES40_MISC_ITINTR (1ULL << 4)
+#define ES40_MISC_IPINTR (1ULL << 8)
+#define ES40_MISC_IPREQ  (1ULL << 12)
+#define ES40_RTC_A      0x0A
+#define ES40_RTC_B      0x0B
+#define ES40_RTC_C      0x0C
+#define ES40_RTC_D      0x0D
+#define ES40_RTC_SET    0x80
+#define ES40_RTC_BINARY 0x04
+#define ES40_RTC_24HR   0x02
+#define ES40_RTC_SQWE   0x08
+#define ES40_RTC_PIE    0x40
+#define ES40_RTC_PF     0x40
+#define ES40_RTC_AF     0x20
+#define ES40_RTC_UF     0x10
+
+extern t_uint64 PC, R[32], *M;
+extern uint32 pc_align;
+extern UNIT cpu_unit;
+
+static char es40_rom_path[CBUFSIZE];
+static uint8 *es40_flash_image;
+static enum {
+    FLASH_ARRAY, FLASH_UNLOCK_1, FLASH_UNLOCK_2, FLASH_AUTOSELECT
+    } es40_flash_mode;
+static t_uint64 es40_misc_arbitration;
+static t_bool es40_interval_pending;
+static t_bool es40_ipi_pending;
+static t_uint64 es40_dim0;
+static t_uint64 es40_aar0;
+static uint8 es40_tig_halt;
+static t_bool es40_halt_switch;
+static uint8 es40_pci_reset;
+static uint8 es40_dpr[ES40_DPR_SIZE];
+static char es40_ocp[ES40_OCP_WIDTH + 1];
+static t_uint64 es40_pchip_windows[2][12];
+static t_uint64 es40_pchip_error_mask[2];
+static t_uint64 es40_pchip_error[2];
+static t_uint64 es40_pchip_ctl[2];
+static t_bool es40_scsi_pending;
+static uint16 es40_ali_command;
+static uint8 es40_cmos[128] = { [ES40_RTC_A] = 0x26, [ES40_RTC_B] = ES40_RTC_24HR };
+static uint8 es40_cmos_selector;
+static time_t es40_rtc_offset, es40_rtc_last_second;
+static t_uint64 es40_rtc_last_period;
+static const uint8 es40_rtc_calendar[] = { 0, 2, 4, 6, 7, 8, 9 };
+static struct {
+    uint8 rbr, dll, dlm, ier, lcr, mcr, scr;
+    t_bool rx_ready, overrun, tx_pending, irq_level;
+    } es40_uart;
+typedef struct {
+    uint8 mask, request, in_service, vector, init_step;
+    t_bool single, icw4, auto_eoi, read_isr;
+    } ES40_PIC;
+static ES40_PIC es40_pic[2];
+
+static t_stat es40_rtc_service (UNIT *uptr);
+static t_stat es40_console_service (UNIT *uptr);
+static UNIT es40_units[] = {
+    { UDATA (es40_rtc_service, 0, 0) },
+    { UDATA (es40_console_service, 0, 0) }
+    };
+
+static uint8 es40_pic_pending (const ES40_PIC *pic)
+{
+uint8 pending = pic->request & ~pic->mask;
+
+if (pic->in_service) {
+    uint8 priority = pic->in_service & -pic->in_service;
+
+    pending &= priority - 1;
+    }
+return pending;
+}
+
+static t_uint64 es40_device_requests (void)
+{
+return (es40_pic_pending (&es40_pic[0]) ? ES40_ISA_IRQ : 0) |
+    (es40_scsi_pending ? ES40_SCSI_IRQ : 0);
+}
+
+static uint32 es40_rtc_rate (void)
+{
+uint32 rate = es40_cmos[ES40_RTC_A] & 15;
+
+if (!rate || (es40_cmos[ES40_RTC_A] & 0x70) != 0x20)
+    return 0;
+return 32768u >> ((rate < 3 ? rate + 7 : rate) - 1);
+}
+
+static t_stat es40_rtc_service (UNIT *uptr)
+{
+uint32 rate = es40_rtc_rate ();
+
+if (cpu_model == ALPHA_PLATFORM_ES40 && rate &&
+    (es40_cmos[ES40_RTC_B] & (ES40_RTC_SQWE | ES40_RTC_PIE))) {
+    /* SRM enables the RTC square-wave output for the interval timer. The
+       Cchip holds CPU0 IRQ2 until PALcode clears MISC[ITINTR0]. */
+    es40_cmos[ES40_RTC_C] |= ES40_RTC_PF;
+    if (es40_cmos[ES40_RTC_B] & ES40_RTC_SQWE)
+        es40_interval_pending = TRUE;
+    return sim_activate_after_d (uptr, 1000000.0 / rate);
+    }
+return SCPE_OK;
+}
+
+static void es40_rtc_schedule (void)
+{
+uint32 rate = es40_rtc_rate ();
+
+sim_cancel (&es40_units[0]);
+if (cpu_model == ALPHA_PLATFORM_ES40 && rate &&
+    (es40_cmos[ES40_RTC_B] & (ES40_RTC_SQWE | ES40_RTC_PIE)))
+    sim_activate_after_d (&es40_units[0], 1000000.0 / rate);
+}
+
+t_uint64 es40_interrupt_flags (void)
+{
+t_uint64 flags = es40_interval_pending ? 1ULL << 35 : 0; /* ISUM[EI2] */
+
+if (es40_device_requests () & es40_dim0)
+    flags |= 1ULL << 34;                                 /* ISUM[EI1] */
+if (es40_ipi_pending)
+    flags |= 1ULL << 36;                                 /* ISUM[EI3] */
+return flags;
+}
+
+static t_stat es40_reset (DEVICE *dptr)
+{
+uint32 mhz = alpha_cpu_get_profile ()->frequency_hz / 1000000;
+uint32 size = MEMSIZE >> 24, asiz = 0;
+
+es40_misc_arbitration = 0;
+es40_interval_pending = FALSE;
+es40_ipi_pending = FALSE;
+es40_dim0 = 0;
+es40_tig_halt = 0;
+es40_pci_reset = 0;
+es40_scsi_pending = FALSE;
+es40_flash_mode = FLASH_ARRAY;
+es40_cmos_selector = 0;
+es40_cmos[ES40_RTC_C] = 0;
+es40_rtc_last_second = sim_get_time (NULL) + es40_rtc_offset;
+es40_rtc_last_period = 0;
+memset (&es40_uart, 0, sizeof (es40_uart));
+es40_uart.tx_pending = TRUE;
+sim_cancel (&es40_units[1]);
+memset (es40_pic, 0, sizeof (es40_pic));
+es40_pic[0].mask = es40_pic[1].mask = 0xFF;
+memset (es40_dpr, 0, sizeof (es40_dpr));
+memset (es40_ocp, ' ', ES40_OCP_WIDTH);
+memset (es40_pchip_windows, 0, sizeof (es40_pchip_windows));
+memset (es40_pchip_error_mask, 0, sizeof (es40_pchip_error_mask));
+memset (es40_pchip_error, 0, sizeof (es40_pchip_error));
+memset (es40_pchip_ctl, 0, sizeof (es40_pchip_ctl));
+es40_ali_command = 0x000F;
+es40_pchip_windows[0][3] = es40_pchip_windows[1][3] = 2;  /* WSBA3: SG is read-only */
+/* The decompressed SRM image starts after SROM. Publish the primary CPU
+   identity and frequency in the SROM handoff area (ES40 Service Guide C.1). */
+es40_dpr[0x01] = 0x80;
+es40_dpr[0x0A] = 0xFF;
+es40_dpr[0x0B] = (uint8) mhz;
+es40_dpr[0x0C] = (uint8) (mhz >> 8);
+/* SROM programs one contiguous, non-split array starting at address zero.
+   The Typhoon ASIZ field uses powers of two starting at 16 MiB. */
+for (; size; size >>= 1)
+    ++asiz;
+es40_aar0 = asiz ? ((t_uint64) asiz << 12) | 5 : 0;      /* 12 row bits, two SDRAM banks */
+if (MEMSIZE >= (64u << 20)) {
+    es40_dpr[0x80] = 0x40;                             /* Array zero, lower set, non-split */
+    es40_dpr[0x81] = (uint8) (MEMSIZE >> 26);           /* Size in 64 MiB units */
+    }
+es40_rtc_schedule ();
+return cpu_model == ALPHA_PLATFORM_ES40 ? alpha_ncr_reset (32) : SCPE_OK;
+}
+
+static t_stat es40_set_rom (UNIT *uptr, int32 val, CONST char *path, void *desc)
+{
+if (!path || !*path || strlen (path) >= sizeof (es40_rom_path))
+    return SCPE_ARG;
+strcpy (es40_rom_path, path);
+return SCPE_OK;
+}
+
+static t_stat es40_set_flash (UNIT *uptr, int32 val, CONST char *path, void *desc)
+{
+FILE *file;
+uint8 *image = NULL;
+t_stat status = SCPE_OK;
+
+if (val) {
+    if (!path || !*path)
+        return SCPE_ARG;
+    file = sim_fopen (path, "rb");
+    if (!file)
+        return SCPE_OPENERR;
+    image = (uint8 *) malloc (ES40_FLASH_SIZE);
+    if (!image)
+        status = SCPE_MEM;
+    else if (fread (image, 1, ES40_FLASH_SIZE, file) != ES40_FLASH_SIZE || fgetc (file) != EOF)
+        status = SCPE_FMT;
+    if (ferror (file))
+        status = SCPE_IOERR;
+    fclose (file);
+    if (status != SCPE_OK) {
+        free (image);
+        return status;
+        }
+    }
+free (es40_flash_image);
+es40_flash_image = image;
+es40_flash_mode = FLASH_ARRAY;
+return SCPE_OK;
+}
+
+static t_stat es40_set_halt (UNIT *uptr, int32 val, CONST char *value, void *desc)
+{
+if (!value)
+    return SCPE_ARG;
+if (sim_strcasecmp (value, "IN") == 0)
+    es40_halt_switch = TRUE;
+else if (sim_strcasecmp (value, "OUT") == 0)
+    es40_halt_switch = FALSE;
+else
+    return SCPE_ARG;
+return SCPE_OK;
+}
+
+t_stat es40_boot_firmware (void)
+{
+FILE *file;
+t_uint64 pc, pal_base;
+t_uint64 *payload;
+t_stat status = SCPE_FMT;
+
+if (!es40_rom_path[0])
+    return sim_messagef (SCPE_UNATT, "ES40: set ES40 ROM to a decompressed SRM image\n");
+if (MEMSIZE < ES40_ROM_MEMORY)
+    return SCPE_MEM;
+file = sim_fopen (es40_rom_path, "rb");
+if (!file)
+    return sim_messagef (SCPE_OPENERR, "ES40: cannot open SRM image %s\n", es40_rom_path);
+payload = (t_uint64 *) malloc (ES40_ROM_MEMORY);
+if (!payload) {
+    fclose (file);
+    return SCPE_MEM;
+    }
+
+/* The decompressed image starts with little-endian PC and PAL_BASE
+   quadwords followed by the contents of the first 2 MiB of guest RAM. */
+if (sim_fread (&pc, sizeof (pc), 1, file) == 1 &&
+    sim_fread (&pal_base, sizeof (pal_base), 1, file) == 1 &&
+    sim_fread (payload, sizeof (*payload), ES40_ROM_MEMORY / sizeof (*payload),
+        file) == ES40_ROM_MEMORY / sizeof (*payload) &&
+    fgetc (file) == EOF && !ferror (file) &&
+    (pc & 3) == 1 && (pc & ~3ULL) < ES40_ROM_MEMORY &&
+    !(pal_base & ~ES40_PA_MASK) && !(pal_base & 0x7FFF)) {
+    memcpy (M, payload, ES40_ROM_MEMORY);
+    memset (R, 0, sizeof (R[0]) * 32);
+    status = es40_reset (NULL);
+    if (status == SCPE_OK) {
+        ev6_reset (pal_base);
+        PC = pc & ~3ULL;
+        pc_align = 0;
+        }
+    }
+if (ferror (file))
+    status = SCPE_IOERR;
+free (payload);
+fclose (file);
+if (status != SCPE_OK)
+    return sim_messagef (status, "ES40: invalid decompressed SRM image %s\n", es40_rom_path);
+return SCPE_OK;
+}
+
+/* Typhoon reference manual, section 10.1.3.6. A TIGbus byte occupies one
+   cache block in the physical address space and is accessed with LDQ/STQ. */
+static t_bool es40_dpr_address (t_uint64 pa, uint32 *index)
+{
+t_uint64 offset = pa - ES40_DPR_BASE;
+
+if (offset >= (ES40_DPR_SIZE << ES40_DPR_SHIFT) || (offset & 63))
+    return FALSE;
+*index = (uint32) (offset >> ES40_DPR_SHIFT);
+return TRUE;
+}
+
+static t_bool es40_flash_address (t_uint64 pa, uint32 *index)
+{
+t_uint64 offset = pa - ES40_FLASH_BASE;
+
+if (offset >= ((t_uint64) ES40_FLASH_SIZE << ES40_FLASH_SHIFT) || (offset & 63))
+    return FALSE;
+*index = (uint32) (offset >> ES40_FLASH_SHIFT);
+return TRUE;
+}
+
+static uint8 es40_flash_read (uint32 index)
+{
+if (es40_flash_mode == FLASH_AUTOSELECT) {
+    switch (index & 0xFFFF) {
+        case 0: return 0x01;                            /* AMD manufacturer ID */
+        case 1: return 0xAD;                            /* Am29F016 device ID */
+        case 2: return 1;                               /* Every sector is protected */
+        default: return 0;
+        }
+    }
+return es40_flash_image ? es40_flash_image[index] : 0xFF;
+}
+
+static t_bool es40_flash_write (uint32 index, uint8 value)
+{
+uint32 address = index & 0x7FFF;
+
+if (value == 0xF0) {                                   /* Reset to array read mode */
+    es40_flash_mode = FLASH_ARRAY;
+    return TRUE;
+    }
+switch (es40_flash_mode) {
+    case FLASH_ARRAY:
+        if (address == 0x5555 && value == 0xAA)
+            es40_flash_mode = FLASH_UNLOCK_1;
+        break;
+    case FLASH_UNLOCK_1:
+        es40_flash_mode = (address == 0x2AAA && value == 0x55) ? FLASH_UNLOCK_2 : FLASH_ARRAY;
+        break;
+    case FLASH_UNLOCK_2:
+        es40_flash_mode = FLASH_ARRAY;
+        if (address == 0x5555) {
+            if (value == 0x90)
+                es40_flash_mode = FLASH_AUTOSELECT;
+            else if (value == 0x80 || value == 0xA0 || value == 0x20)
+                return FALSE;                          /* Program and erase are unsupported */
+            }
+        break;
+    case FLASH_AUTOSELECT:
+        break;
+    }
+return TRUE;
+}
+
+static void es40_rmc_command (void)
+{
+uint32 offset = es40_dpr[ES40_RMC_QUAL_LO] | (es40_dpr[ES40_RMC_QUAL_HI] << 8);
+uint32 length = es40_dpr[ES40_RMC_LENGTH] + 1u;
+uint8 status = 0;
+
+/* RMC mailbox layout and statuses are defined in the ES40 Service Guide C.1. */
+if (es40_dpr[ES40_RMC_CMD] == ES40_RMC_BAUD) {
+    if (offset || length != 1)
+        status = 0x82;
+    else
+        es40_dpr[ES40_RMC_BAUD_CODE] = es40_dpr[ES40_RMC_BUFFER];
+    }
+else if (es40_dpr[ES40_RMC_CMD] == ES40_RMC_DISPLAY) {
+    uint32 i;
+
+    /* The address qualifier is used by EEPROM commands. OCP text always
+       starts at the first column and is clipped to the display width. */
+    memset (es40_ocp, ' ', ES40_OCP_WIDTH);
+    for (i = 0; i < length && i < ES40_OCP_WIDTH; i++) {
+        uint8 ch = es40_dpr[ES40_RMC_BUFFER + i];
+
+        es40_ocp[i] = ch >= ' ' && ch <= '~' ? (char) ch : ' ';
+        }
+    }
+else
+    status = 0x81;                                      /* Unsupported command */
+es40_dpr[ES40_RMC_STATUS] = status;
+es40_dpr[ES40_RMC_REPLY] = es40_dpr[ES40_RMC_ID];
+}
+
+static t_stat es40_show_ocp (FILE *stream, UNIT *uptr, int32 val, CONST void *desc)
+{
+fprintf (stream, "OCP=[%s]", es40_ocp);
+return SCPE_OK;
+}
+
+/* Typhoon reference manual, section 10.2.5. Pchip CSR slots are 64 bytes
+   apart. The first 12 hold the four WSBA, WSM and TBA window registers. */
+static t_bool es40_pchip_address (t_uint64 pa, uint32 *hose, uint32 *reg)
+{
+t_uint64 offset = pa - (pa >= ES40_PCHIP1 ? ES40_PCHIP1 : ES40_PCHIP0);
+
+if (offset > 0x800 || (offset & 63))
+    return FALSE;
+*hose = pa >= ES40_PCHIP1;
+*reg = (uint32) (offset >> 6);
+return TRUE;
+}
+
+static t_bool es40_pci_config_address (t_uint64 pa, uint32 *hose, uint32 *offset)
+{
+t_uint64 address = pa - (pa >= ES40_PCI1_CFG ? ES40_PCI1_CFG : ES40_PCI0_CFG);
+
+if (address >= ES40_PCI_CFG_SIZE)
+    return FALSE;
+*hose = pa >= ES40_PCI1_CFG;
+*offset = (uint32) address;
+return TRUE;
+}
+
+static t_bool es40_ali_config_selected (uint32 hose, uint32 offset)
+{
+return hose == 0 && (offset >> 8) == (ES40_ALI_SLOT << 3) && !(es40_pci_reset & 0x20);
+}
+
+static t_bool es40_scsi_config_selected (uint32 hose, uint32 offset)
+{
+return hose == 1 && (offset >> 8) == (ES40_SCSI_SLOT << 3) && !(es40_pci_reset & 0x40);
+}
+
+void es40_scsi_irq (t_bool asserted)
+{
+/* Clipper hose 1, IDSEL 3, INTA. */
+es40_scsi_pending = asserted;
+}
+
+t_bool es40_scsi_dma_pa (uint32 addr, t_uint64 *pa)
+{
+const t_uint64 *windows = es40_pchip_windows[1];
+uint32 i;
+
+if ((es40_pci_reset & 0x40) || !(alpha_ncr_config_read (4, L_LONG) & 4))
+    return FALSE;
+if ((es40_pchip_ctl[1] & (1u << 5)) && addr >= 0x80000 && addr < 0x100000)
+    return FALSE;                                      /* PCI legacy window hole */
+for (i = 0; i < 4; i++) {
+    t_uint64 base = windows[i], mask = windows[4 + i] | 0xFFFFF;
+    t_uint64 translated = windows[8 + i];
+    t_uint64 offset = addr & mask;
+
+    if (!(base & 1) || (base & (1ULL << 39)) || (addr & ~mask) != (base & 0xFFF00000 & ~mask))
+        continue;
+    if (base & 2) {
+        t_uint64 table = (translated & ~(mask >> 10)) | ((offset >> 13) << 3);
+        t_uint64 pte;
+
+        if (!ADDR_IS_MEM (table + 7))
+            return FALSE;
+        pte = ReadPQ (table);
+        if (!(pte & 1) || (pte & ((1u << 31) | (1u << 28))))
+            return FALSE;                              /* Invalid or peer-to-peer PTE */
+        *pa = ((pte & 0x7FFFFE) << 12) | (offset & 0x1FFF);
+        }
+    else
+        *pa = (translated & ~mask) | offset;
+    return ADDR_IS_MEM (*pa);
+    }
+return FALSE;
+}
+
+static uint32 es40_ali_config_dword (uint32 reg)
+{
+switch (reg) {
+    case 0x00: return 0x153310B9;                        /* ALi PCI-to-ISA bridge */
+    case 0x04: return 0x02000000 | es40_ali_command;
+    case 0x08: return 0x060100C3;                        /* ISA bridge, revision C3 */
+    default: return 0;                                 /* No PCI BARs */
+    }
+}
+
+static void es40_pchip_error_set (uint32 hose, t_uint64 flags, t_uint64 info)
+{
+flags &= es40_pchip_error_mask[hose];
+if (flags)
+    es40_pchip_error[hose] = (es40_pchip_error[hose] & ES40_PERROR_BITS) ?
+        es40_pchip_error[hose] | 1 : flags | info;
+}
+
+static void es40_pci_config_read (uint32 hose, uint32 offset, uint32 length, t_uint64 *value)
+{
+static const t_uint64 masks[] = { M8, M16, M32, M64 };
+uint32 reg = offset & 0xFC;
+
+/* A configuration read with no DEVSEL returns all ones and raises no
+   Pchip error (Typhoon Hardware Reference Manual, sections 8.8 and 10.1). */
+*value = masks[length];
+if (es40_scsi_config_selected (hose, offset)) {
+    *value = alpha_ncr_config_read (offset & 0xFF, length);
+    return;
+    }
+if (es40_ali_config_selected (hose, offset)) {
+    *value = es40_ali_config_dword (reg);
+    if (length == L_QUAD)
+        *value |= (t_uint64) es40_ali_config_dword (reg + 4) << 32;
+    else
+        *value = (*value >> ((offset & 3) * 8)) & masks[length];
+    }
+}
+
+static void es40_pci_config_write (uint32 hose, uint32 offset, uint32 length, t_uint64 value)
+{
+if (es40_scsi_config_selected (hose, offset))
+    alpha_ncr_config_write (offset & 0xFF, value, length);
+else if (!es40_ali_config_selected (hose, offset))
+    es40_pchip_error_set (hose, ES40_PERROR_NDS, (0xBULL << 52) | ((t_uint64) (offset & ~3u) << 16));
+else if ((offset & 0xFF) == 4 || (length == L_QUAD && (offset & 0xFF) == 0)) {
+    if (length == L_QUAD)
+        value >>= 32;
+    es40_ali_command = (uint16) (value & 0xF);
+    }
+}
+
+static uint8 es40_rtc_encode (uint32 value, uint8 control)
+{
+return (uint8) ((control & ES40_RTC_BINARY) ? value : ((value / 10) << 4) | (value % 10));
+}
+
+static uint32 es40_rtc_decode (uint8 value, uint8 control)
+{
+return (control & ES40_RTC_BINARY) ? value : ((value >> 4) * 10) + (value & 15);
+}
+
+static uint8 es40_rtc_calendar_read (uint8 index, const struct tm *tm, uint8 control)
+{
+uint32 hour = (uint32) tm->tm_hour, pm = 0;
+
+switch (index) {
+    case 0: return es40_rtc_encode (tm->tm_sec, control);
+    case 2: return es40_rtc_encode (tm->tm_min, control);
+    case 4:
+        if (!(control & ES40_RTC_24HR)) {
+            pm = hour >= 12 ? 0x80 : 0;
+            hour = ((hour + 11) % 12) + 1;
+            }
+        return (uint8) (es40_rtc_encode (hour, control) | pm);
+    case 6: return es40_rtc_encode (tm->tm_wday + 1, control);
+    case 7: return es40_rtc_encode (tm->tm_mday, control);
+    case 8: return es40_rtc_encode (tm->tm_mon + 1, control);
+    default: return es40_rtc_encode (tm->tm_year % 100, control);
+    }
+}
+
+static uint8 es40_rtc_read (uint8 index)
+{
+struct timespec now;
+struct tm *tm;
+time_t guest;
+uint8 control = es40_cmos[ES40_RTC_B];
+uint32 i;
+
+if (index == ES40_RTC_D)
+    return 0x80;                                        /* Battery-backed RAM is valid */
+if (index > ES40_RTC_D)
+    return es40_cmos[index];
+sim_rtcn_get_time (&now, 0);
+guest = now.tv_sec + es40_rtc_offset;
+if (index == ES40_RTC_A)
+    return es40_cmos[index] | (((control & ES40_RTC_SET) == 0 &&
+        (es40_cmos[index] & 0x70) == 0x20 && now.tv_nsec >= 999756000) ? 0x80 : 0);
+if (index == ES40_RTC_C) {
+    uint32 rate = es40_rtc_rate ();
+    uint8 flags = es40_cmos[index];
+
+    if (rate && !(control & (ES40_RTC_SQWE | ES40_RTC_PIE))) {
+        t_uint64 period = (t_uint64) now.tv_sec * rate + ((t_uint64) now.tv_nsec * rate) / 1000000000;
+
+        if (es40_rtc_last_period && period > es40_rtc_last_period)
+            flags |= ES40_RTC_PF;
+        es40_rtc_last_period = period;
+        }
+    if (!(control & ES40_RTC_SET) && (es40_cmos[ES40_RTC_A] & 0x70) == 0x20 &&
+        guest != es40_rtc_last_second) {
+        flags |= ES40_RTC_UF;
+        es40_rtc_last_second = guest;
+        tm = localtime (&guest);
+        if (tm) {
+            for (i = 1; i < 6; i += 2)
+                if ((es40_cmos[i] & 0xC0) != 0xC0 &&
+                    es40_cmos[i] != es40_rtc_calendar_read ((uint8) (i - 1), tm, control))
+                    break;
+            if (i == 7)
+                flags |= ES40_RTC_AF;
+            }
+        }
+    es40_cmos[index] = 0;
+    return flags | ((flags & control & 0x70) ? 0x80 : 0);
+    }
+if (!(control & ES40_RTC_SET) && (es40_cmos[ES40_RTC_A] & 0x70) == 0x20) {
+    for (i = 0; i < sizeof (es40_rtc_calendar); i++)
+        if (index == es40_rtc_calendar[i]) {
+            tm = localtime (&guest);
+            if (tm)
+                return es40_rtc_calendar_read (index, tm, control);
+            break;
+            }
+    }
+return es40_cmos[index];
+}
+
+static void es40_rtc_write (uint8 index, uint8 value)
+{
+uint8 control = es40_cmos[ES40_RTC_B];
+
+if (index == ES40_RTC_C || index == ES40_RTC_D)
+    return;
+if (index == ES40_RTC_A) {
+    value &= 0x7F;
+    es40_rtc_last_period = 0;
+    }
+if (index == ES40_RTC_B && ((control ^ value) & ES40_RTC_SET)) {
+    time_t host = sim_get_time (NULL), guest = host + es40_rtc_offset;
+    struct tm *tm = localtime (&guest);
+
+    if (tm && (value & ES40_RTC_SET)) {
+        uint32 i;
+
+        for (i = 0; i < sizeof (es40_rtc_calendar); i++) {
+            uint8 reg = es40_rtc_calendar[i];
+
+            es40_cmos[reg] = es40_rtc_calendar_read (reg, tm, value);
+            }
+        }
+    else if (tm) {
+        struct tm requested = *tm;
+        uint8 hour = es40_cmos[4];
+
+        requested.tm_sec = es40_rtc_decode (es40_cmos[0] & 0x7F, control);
+        requested.tm_min = es40_rtc_decode (es40_cmos[2], control);
+        requested.tm_hour = es40_rtc_decode (hour & 0x7F, control);
+        if (!(control & ES40_RTC_24HR))
+            requested.tm_hour = requested.tm_hour % 12 + ((hour & 0x80) ? 12 : 0);
+        requested.tm_mday = es40_rtc_decode (es40_cmos[7], control);
+        requested.tm_mon = (int) es40_rtc_decode (es40_cmos[8], control) - 1;
+        requested.tm_year = (requested.tm_year / 100) * 100 + es40_rtc_decode (es40_cmos[9], control);
+        requested.tm_isdst = -1;
+        guest = mktime (&requested);
+        if (guest != (time_t) -1)
+            es40_rtc_offset = guest - host;
+        }
+    }
+es40_cmos[index] = value;
+if (index == ES40_RTC_A || index == ES40_RTC_B)
+    es40_rtc_schedule ();
+}
+
+static void es40_uart_poll (void)
+{
+t_stat c;
+
+if (es40_uart.rx_ready || (es40_uart.mcr & ES40_UART_LOOPBACK))
+    return;
+c = sim_poll_kbd ();
+if (c & SCPE_KFLAG) {
+    es40_uart.rbr = (uint8) c;
+    es40_uart.rx_ready = TRUE;
+    }
+}
+
+static void es40_uart_update_irq (void)
+{
+t_bool asserted = (es40_uart.mcr & ES40_UART_OUT2) &&
+    ((es40_uart.rx_ready && (es40_uart.ier & 1)) ||
+     (es40_uart.tx_pending && (es40_uart.ier & 2)) ||
+     (es40_uart.overrun && (es40_uart.ier & 4)));
+
+if (asserted && !es40_uart.irq_level)
+    es40_pic[0].request |= ES40_UART_IRQ4;
+es40_uart.irq_level = asserted;
+}
+
+static t_stat es40_console_service (UNIT *uptr)
+{
+if (cpu_model == ALPHA_PLATFORM_ES40 && (es40_uart.ier & 1)) {
+    es40_uart_poll ();
+    es40_uart_update_irq ();
+    return sim_activate_after (uptr, 1000);
+    }
+return SCPE_OK;
+}
+
+static uint8 es40_uart_read (uint32 reg)
+{
+uint8 value;
+
+switch (reg) {
+    case 0:
+        if (es40_uart.lcr & ES40_UART_DLAB)
+            return es40_uart.dll;
+        es40_uart_poll ();
+        es40_uart.rx_ready = FALSE;
+        return es40_uart.rbr;
+    case 1:
+        return (es40_uart.lcr & ES40_UART_DLAB) ? es40_uart.dlm : es40_uart.ier;
+    case 2:
+        es40_uart_poll ();
+        if (es40_uart.overrun && (es40_uart.ier & 4))
+            return 6;
+        if (es40_uart.rx_ready && (es40_uart.ier & 1))
+            return 4;
+        if (es40_uart.tx_pending && (es40_uart.ier & 2)) {
+            es40_uart.tx_pending = FALSE;
+            return 2;
+            }
+        return 1;
+    case 3: return es40_uart.lcr;
+    case 4: return es40_uart.mcr;
+    case 5:
+        es40_uart_poll ();
+        value = ES40_UART_TX_EMPTY | es40_uart.rx_ready | (es40_uart.overrun << 1);
+        es40_uart.overrun = FALSE;
+        return value;
+    case 6:
+        if (es40_uart.mcr & ES40_UART_LOOPBACK)
+            return ((es40_uart.mcr & 1) << 5) | ((es40_uart.mcr & 2) << 3) |
+                ((es40_uart.mcr & 0xC) << 4);
+        return 0xB0;                                   /* CTS, DSR and carrier asserted */
+    default: return es40_uart.scr;
+    }
+}
+
+static void es40_uart_write (uint32 reg, uint8 value)
+{
+switch (reg) {
+    case 0:
+        if (es40_uart.lcr & ES40_UART_DLAB)
+            es40_uart.dll = value;
+        else {
+            if (es40_uart.mcr & ES40_UART_LOOPBACK) {
+                if (es40_uart.rx_ready)
+                    es40_uart.overrun = TRUE;
+                else {
+                    es40_uart.rbr = value;
+                    es40_uart.rx_ready = TRUE;
+                    }
+                }
+            else
+                sim_putchar (value);
+            es40_uart.tx_pending = TRUE;
+            }
+        break;
+    case 1:
+        if (es40_uart.lcr & ES40_UART_DLAB)
+            es40_uart.dlm = value;
+        else {
+            if ((value & ~es40_uart.ier) & 2)
+                es40_uart.tx_pending = TRUE;
+            es40_uart.ier = value & 0xF;
+            if (es40_uart.ier & 1)
+                sim_activate_after (&es40_units[1], 1000);
+            else
+                sim_cancel (&es40_units[1]);
+            }
+        break;
+    case 2:
+        if (value & 2)
+            es40_uart.rx_ready = FALSE;
+        break;
+    case 3: es40_uart.lcr = value; break;
+    case 4: es40_uart.mcr = value & 0x1F; break;
+    case 7: es40_uart.scr = value; break;
+    }
+}
+
+static ES40_PIC *es40_pic_address (t_uint64 pa)
+{
+if (pa == ES40_ISA_IO + 0x20 || pa == ES40_ISA_IO + 0x21)
+    return &es40_pic[0];
+if (pa == ES40_ISA_IO + 0xA0 || pa == ES40_ISA_IO + 0xA1)
+    return &es40_pic[1];
+return NULL;
+}
+
+static void es40_pic_write (ES40_PIC *pic, t_bool data, uint8 value)
+{
+if (data) {
+    switch (pic->init_step) {
+        case 1:
+            pic->vector = value & 0xF8;
+            pic->init_step = pic->single ? (pic->icw4 ? 3 : 0) : 2;
+            break;
+        case 2:
+            pic->init_step = pic->icw4 ? 3 : 0;
+            break;
+        case 3:
+            pic->auto_eoi = (value & 2) != 0;
+            pic->init_step = 0;
+            break;
+        default:
+            pic->mask = value;
+            break;
+        }
+    }
+else if (value & 0x10) {
+    memset (pic, 0, sizeof (*pic));
+    pic->init_step = 1;
+    pic->single = (value & 2) != 0;
+    pic->icw4 = (value & 1) != 0;
+    }
+else if (value & 8) {
+    if (value & 2)
+        pic->read_isr = (value & 1) != 0;
+    }
+else if (value & 0x20) {
+    uint8 bit = (value & 0x40) ? (1u << (value & 7)) : (pic->in_service & -pic->in_service);
+
+    pic->in_service &= ~bit;
+    }
+}
+
+static uint8 es40_pic_ack (void)
+{
+ES40_PIC *pic = &es40_pic[0];
+uint8 pending = es40_pic_pending (pic);
+uint32 irq;
+
+for (irq = 0; irq < 8; irq++) {
+    uint8 bit = 1u << irq;
+
+    if (pending & bit) {
+        pic->request &= ~bit;
+        if (!pic->auto_eoi)
+            pic->in_service |= bit;
+        return pic->vector | (uint8) irq;
+        }
+    }
+return pic->vector | 7;                                /* Spurious acknowledge */
+}
+
+t_bool es40_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
+{
+uint32 index, hose;
+ES40_PIC *pic;
+
+if (!(es40_pci_reset & 0x40) &&
+    ((pa - ES40_PCI1_MEM < 0x100000000ULL &&
+      alpha_ncr_pci_read ((uint32) (pa - ES40_PCI1_MEM), TRUE, value, length)) ||
+     (pa - ES40_PCI1_IO < 0x2000000 &&
+      alpha_ncr_pci_read ((uint32) (pa - ES40_PCI1_IO), FALSE, value, length))))
+    return TRUE;
+if (es40_pci_config_address (pa, &hose, &index)) {
+    es40_pci_config_read (hose, index, length, value);
+    return TRUE;
+    }
+if (length == L_BYTE && pa == ES40_CMOS_DATA) {
+    *value = es40_rtc_read (es40_cmos_selector & 0x7F);
+    return TRUE;
+    }
+if (length == L_BYTE && pa >= ES40_COM1 && pa < ES40_COM1 + 8) {
+    *value = es40_uart_read ((uint32) (pa - ES40_COM1));
+    es40_uart_update_irq ();
+    return TRUE;
+    }
+if (length == L_BYTE && (pic = es40_pic_address (pa)) != NULL) {
+    *value = (pa & 1) ? pic->mask : (pic->read_isr ? pic->in_service : pic->request);
+    return TRUE;
+    }
+if (pa == ES40_PCI0_IACK) {
+    *value = es40_pic_ack ();
+    return TRUE;
+    }
+if (length != L_QUAD)
+    return FALSE;
+if (es40_flash_address (pa, &index)) {
+    *value = es40_flash_read (index);
+    return TRUE;
+    }
+if (pa == ES40_TIG_SMIR) {
+    /* SMIR reports system and PCI reset inputs after inversion. Bit 1
+       reports the asserted front-panel/RMC Halt request. */
+    *value = (0xE0 ^ es40_pci_reset) | (es40_halt_switch ? 2 : 0);
+    return TRUE;
+    }
+if (pa == ES40_TIG_CLR_PWR) {
+    *value = 0;                                        /* No power fault asserted */
+    return TRUE;
+    }
+if (es40_pchip_address (pa, &hose, &index)) {
+    if (index < 12)
+        *value = es40_pchip_windows[hose][index];
+    else if (index == 0x0C)                            /* PCTL */
+        *value = es40_pchip_ctl[hose] | ((t_uint64) hose << 46) | (1ULL << 45) | (2ULL << 40);
+    else if (index == 0x10)                            /* PERRMASK */
+        *value = es40_pchip_error_mask[hose];
+    else if (index == 0x0F)                            /* PERROR */
+        *value = es40_pchip_error[hose];
+    else if (index == 0x20)                            /* SPRST */
+        *value = 0;
+    else
+        return FALSE;
+    return TRUE;
+    }
+if (es40_dpr_address (pa, &index)) {
+    *value = es40_dpr[index];
+    return TRUE;
+    }
+if (pa == ES40_TIG_HALT) {
+    *value = es40_tig_halt;
+    return TRUE;
+    }
+if (pa == ES40_CCHIP_DIM0) {
+    *value = es40_dim0;
+    return TRUE;
+    }
+if (pa == ES40_CCHIP_DIR0 || pa == ES40_CCHIP_DRIR) {
+    *value = es40_device_requests ();
+    if (pa == ES40_CCHIP_DIR0)
+        *value &= es40_dim0;
+    return TRUE;
+    }
+if (pa == ES40_CCHIP_CSC) {
+    /* Two wide PAD buses, both Pchips populated. */
+    *value = (3ULL << 60) | (1u << 14);
+    return TRUE;
+    }
+if (pa >= ES40_CCHIP_AAR0 && pa < ES40_CCHIP_AAR0 + 0x100 && !(pa & 63)) {
+    *value = pa == ES40_CCHIP_AAR0 ? es40_aar0 : 0;
+    return TRUE;
+    }
+if (pa != ES40_CCHIP_MISC)
+    return FALSE;
+/* Typhoon reference manual, section 10.2.2.3. Only CPU 0 is present. */
+*value = ES40_MISC_REV | es40_misc_arbitration | (es40_interval_pending ? ES40_MISC_ITINTR : 0) |
+    (es40_ipi_pending ? ES40_MISC_IPINTR : 0);
+return TRUE;
+}
+
+t_bool es40_write_io (t_uint64 pa, t_uint64 value, uint32 length)
+{
+uint32 index, hose;
+ES40_PIC *pic;
+
+if (!(es40_pci_reset & 0x40) &&
+    ((pa - ES40_PCI1_MEM < 0x100000000ULL &&
+      alpha_ncr_pci_write ((uint32) (pa - ES40_PCI1_MEM), TRUE, value, length)) ||
+     (pa - ES40_PCI1_IO < 0x2000000 &&
+      alpha_ncr_pci_write ((uint32) (pa - ES40_PCI1_IO), FALSE, value, length))))
+    return TRUE;
+if (es40_pci_config_address (pa, &hose, &index)) {
+    es40_pci_config_write (hose, index, length, value);
+    return TRUE;
+    }
+if (length == L_BYTE && pa == ES40_CMOS_INDEX) {
+    es40_cmos_selector = (uint8) value;
+    return TRUE;
+    }
+if (length == L_BYTE && pa == ES40_CMOS_DATA) {
+    es40_rtc_write (es40_cmos_selector & 0x7F, (uint8) value);
+    return TRUE;
+    }
+if (length == L_BYTE && pa >= ES40_COM1 && pa < ES40_COM1 + 8) {
+    es40_uart_write ((uint32) (pa - ES40_COM1), (uint8) value);
+    es40_uart_update_irq ();
+    return TRUE;
+    }
+if (length == L_BYTE && (pic = es40_pic_address (pa)) != NULL) {
+    es40_pic_write (pic, (pa & 1) != 0, (uint8) value);
+    return TRUE;
+    }
+if (length != L_QUAD)
+    return FALSE;
+if (es40_pchip_address (pa, &hose, &index)) {
+    if (index < 3)
+        es40_pchip_windows[hose][index] = value & 0xFFF00003ULL;
+    else if (index == 3)
+        es40_pchip_windows[hose][index] = (value & 0x80FFF00001ULL) | 2;
+    else if (index < 8)
+        es40_pchip_windows[hose][index] = value & 0xFFF00000ULL;
+    else if (index < 12)
+        es40_pchip_windows[hose][index] = value & 0x7FFFFFC00ULL;
+    else if (index == 0x0C)
+        es40_pchip_ctl[hose] = value & 0x1CFF00FC7FFFULL;
+    else if (index == 0x10)
+        es40_pchip_error_mask[hose] = value & ES40_PERROR_BITS;
+    else if (index == 0x0F)
+        es40_pchip_error[hose] &= ~(value & ES40_PERROR_BITS);
+    else if (index == 0x11)
+        es40_pchip_error_set (hose, value & ES40_PERROR_BITS, value & ~(t_uint64) M16);
+    else if (index == 0x12 || index == 0x13)            /* No cached DMA translations */
+        return TRUE;
+    else if (index == 0x20) {
+        /* Each SPRST write toggles the PCI bus reset signal (section 8.7). */
+        es40_pci_reset ^= 0x20u << hose;
+        if (hose == 1 && (es40_pci_reset & 0x40))
+            return alpha_ncr_reset (32) == SCPE_OK;
+        }
+    else
+        return FALSE;
+    return TRUE;
+    }
+if (es40_dpr_address (pa, &index)) {
+    es40_dpr[index] = (uint8) value;
+    if (index == ES40_RMC_ID)
+        es40_rmc_command ();
+    return TRUE;
+    }
+if (es40_flash_address (pa, &index))
+    return es40_flash_write (index, (uint8) value);
+if (pa == ES40_TIG_CLR_PWR)                             /* No power fault asserted */
+    return TRUE;
+if (pa == ES40_TIG_HALT) {
+    /* TIGbus transfers one byte over a quadword PIO transaction. */
+    es40_tig_halt = (uint8) value;
+    return TRUE;
+    }
+if (pa == ES40_CCHIP_DIM0) {
+    es40_dim0 = value;
+    return TRUE;
+    }
+if (pa != ES40_CCHIP_MISC)
+    return FALSE;
+if (value & ES40_MISC_ITINTR)
+    es40_interval_pending = FALSE;
+/* ITINTR and IPINTR are W1C. A write to IPREQ0 then asserts IRQ3.
+   The remaining request and pending bits belong to unpopulated sockets. */
+if (value & ES40_MISC_IPINTR)
+    es40_ipi_pending = FALSE;
+if (value & ES40_MISC_IPREQ)
+    es40_ipi_pending = TRUE;
+es40_misc_arbitration |= value & (ES40_MISC_ABT | ES40_MISC_ABW);
+if (value & ES40_MISC_ACL)
+    es40_misc_arbitration = 0;
+return TRUE;
+}
+
+static MTAB es40_mod[] = {
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "ROM",
+      es40_set_rom, NULL, NULL, "Set the decompressed ES40 SRM image" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 1, NULL, "FLASH",
+      es40_set_flash, NULL, NULL, "Load a read-only 2 MiB raw system flash image" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFLASH",
+      es40_set_flash, NULL, NULL, "Expose an erased system flash" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, NULL, "HALT",
+      es40_set_halt, NULL, NULL, "Set the front-panel Halt input (IN or OUT)" },
+    { MTAB_XTD | MTAB_VDV, 0, "OCP", NULL,
+      NULL, es40_show_ocp, NULL, "Show the operator control panel display" },
+    { 0 }
+    };
+
+DEVICE es40_dev = {
+    .name = "ES40", .units = es40_units, .numunits = 2,
+    .modifiers = es40_mod, .aradix = 16, .awidth = 44, .aincr = 1,
+    .dradix = 16, .dwidth = 64, .reset = es40_reset
+    };

@@ -208,6 +208,10 @@ TLBENT *tlbp;
 t_uint64 pa;
 
 *kind = TRANS_I_NOCACHE;
+if (cpu_model == ALPHA_PLATFORM_ES40) {
+    *kind = TRANS_I_EV6;
+    return ev6_translate (va, cm_eacc, TRUE, itlb_cm);
+    }
 if ((va_sext != 0) && (va_sext != VA_M_SEXT))           /* invalid virt addr? */
     ABORT1 (va, EXC_BVA + EXC_E);
 if ((itlb_spage & SPEN_43) && VPN_GETSP43 (vpn) == 2) { /* 43b superpage? */
@@ -252,6 +256,8 @@ uint32 vpn = VA_GETVPN (va);
 TLBENT *tlbp;
 t_uint64 pa;
 
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return ev6_translate (va, acc, FALSE, dtlb_cm);
 if ((va_sext != 0) && (va_sext != VA_M_SEXT))           /* invalid virt addr? */
     ABORT1 (va, EXC_BVA + MM_RW (acc));
 if ((dtlb_spage & SPEN_43) && (VPN_GETSP43 (vpn) == 2)) {

@@ -2222,6 +2222,7 @@ ALPHAD = ${SIMHD}/alpha
 ALPHA = ${ALPHAD}/alpha_500au_syslist.c ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_cirrus.c \
     ${ALPHAD}/alpha_dka.c \
     ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev4_ipr.c ${ALPHAD}/alpha_ev4_pal.c ${ALPHAD}/alpha_ev5_pal.c \
+    ${ALPHAD}/alpha_ev6_pal.c ${ALPHAD}/alpha_es40.c \
     ${ALPHAD}/alpha_ev5_tlb.c ${ALPHAD}/alpha_fpi.c \
     ${ALPHAD}/alpha_fpv.c ${ALPHAD}/alpha_io.c \
     ${ALPHAD}/alpha_m300x.c ${ALPHAD}/alpha_m400.c ${ALPHAD}/alpha_m300x_tcds.c ${ALPHAD}/alpha_m300x_lance.c ${ALPHAD}/alpha_mikasa.c ${ALPHAD}/alpha_mikasa_eisa.c ${ALPHAD}/alpha_mikasa_eth.c ${ALPHAD}/alpha_mikasa_keyboard.c \

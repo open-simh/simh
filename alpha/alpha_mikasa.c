@@ -5654,6 +5654,10 @@ return;
 
 static void mikasa_ncr_assert_irq (void)
 {
+if (cpu_model == ALPHA_PLATFORM_ES40) {
+    es40_scsi_irq (TRUE);
+    return;
+    }
 mikasa_irq_summary |= MIKASA_NCR_INTBIT;
 mikasa_irq_update ();
 return;
@@ -5661,6 +5665,10 @@ return;
 
 static void mikasa_ncr_clear_irq (void)
 {
+if (cpu_model == ALPHA_PLATFORM_ES40) {
+    es40_scsi_irq (FALSE);
+    return;
+    }
 mikasa_irq_summary &= ~MIKASA_NCR_INTBIT;
 mikasa_irq_update ();
 return;
@@ -8885,6 +8893,89 @@ if (mask != 0)
     mikasa_vga_cfg[reg >> 2] =
         mikasa_masked_update (mikasa_vga_cfg[reg >> 2], val, mask);
 return;
+}
+
+/* The 53C810 and its SCSI targets are shared by the Alpha PCI platforms.
+   Chipset-specific configuration decode, DMA and interrupt routing live in
+   the platform models. */
+t_stat alpha_ncr_reset (uint8 irq)
+{
+t_stat r;
+
+memset (mikasa_ncr_cfg, 0, sizeof (mikasa_ncr_cfg));
+mikasa_ncr_cfg[0x00 >> 2] = 0x00011000u;
+mikasa_ncr_cfg[0x04 >> 2] = 0x02000001u;
+mikasa_ncr_cfg[0x08 >> 2] = 0x01000001u;
+mikasa_ncr_cfg[0x10 >> 2] = 0x00000001u;
+mikasa_ncr_cfg[0x3C >> 2] = 0x40110100u | irq;
+mikasa_ncr_init_regs ();
+r = mikasa_ncr_scsi_init ();
+if (r != SCPE_OK)
+    return r;
+memset (mikasa_ncr_sense_key, 0, sizeof (mikasa_ncr_sense_key));
+memset (mikasa_ncr_sense_asc, 0, sizeof (mikasa_ncr_sense_asc));
+memset (mikasa_ncr_sense_ascq, 0, sizeof (mikasa_ncr_sense_ascq));
+return SCPE_OK;
+}
+
+t_uint64 alpha_ncr_config_read (uint32 offset, uint32 length)
+{
+uint32 reg = offset & ~3u;
+uint32 value;
+
+if (offset >= 0x80 && length < L_QUAD)
+    return mikasa_ncr_read_len (offset - 0x80, length);
+value = mikasa_ncr_conf_read_l (0, reg);
+if (length == L_QUAD)
+    return value | ((t_uint64) mikasa_ncr_conf_read_l (0, reg + 4) << 32);
+return (value >> ((offset & 3) * 8)) & (length == L_BYTE ? M8 : length == L_WORD ? M16 : M32);
+}
+
+void alpha_ncr_config_write (uint32 offset, t_uint64 value, uint32 length)
+{
+uint32 reg = offset & ~3u;
+
+if (offset >= 0x80 && length < L_QUAD) {
+    mikasa_ncr_write_len (offset - 0x80, value, length);
+    return;
+    }
+if (length < L_LONG) {
+    uint32 shift = (offset & 3) * 8;
+    uint32 mask = (length == L_BYTE ? M8 : M16) << shift;
+
+    value = mikasa_masked_update (mikasa_ncr_conf_read_l (0, reg), (uint32) value << shift, mask);
+    }
+mikasa_ncr_conf_write_l (0, reg, (uint32) value);
+if (length == L_QUAD)
+    mikasa_ncr_conf_write_l (0, reg + 4, (uint32) (value >> 32));
+}
+
+t_bool alpha_ncr_pci_read (uint32 addr, t_bool memory, t_uint64 *value, uint32 length)
+{
+uint32 reg;
+
+if (!(mikasa_ncr_cfg[1] & (memory ? 2 : 1)) ||
+    !mikasa_ncr_bar_reg (addr, memory ? 0x14 : 0x10, M32, &reg) ||
+    reg + (1u << length) > MIKASA_NCR_BAR_SIZE)
+    return FALSE;
+*value = mikasa_ncr_read_len (reg, length == L_QUAD ? L_LONG : length);
+if (length == L_QUAD)
+    *value |= (t_uint64) mikasa_ncr_read_l (reg + 4) << 32;
+return TRUE;
+}
+
+t_bool alpha_ncr_pci_write (uint32 addr, t_bool memory, t_uint64 value, uint32 length)
+{
+uint32 reg;
+
+if (!(mikasa_ncr_cfg[1] & (memory ? 2 : 1)) ||
+    !mikasa_ncr_bar_reg (addr, memory ? 0x14 : 0x10, M32, &reg) ||
+    reg + (1u << length) > MIKASA_NCR_BAR_SIZE)
+    return FALSE;
+mikasa_ncr_write_len (reg, value, length == L_QUAD ? L_LONG : length);
+if (length == L_QUAD)
+    mikasa_ncr_write_l (reg + 4, (uint32) (value >> 32));
+return TRUE;
 }
 
 static uint32 mikasa_pci_conf_read_l (uint32 cfg)
@@ -30543,6 +30634,9 @@ static t_bool mikasa_pci_dma_addr_to_pa (uint32 addr, t_uint64 *pa)
 {
 t_bool matched = FALSE;
 
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return es40_scsi_dma_pa (addr, pa);
+
 if (mikasa_pci_dma_window_pa (0, addr, pa, &matched))
     return TRUE;
 if (matched)
@@ -46983,19 +47077,9 @@ mikasa_eisa_cram_page = 0;
 mikasa_comanche_init_regs ();
 memset (mikasa_epic_reg, 0, sizeof (mikasa_epic_reg));
 mikasa_epic_reg[0] = MIKASA_EPIC_DCSR_REVISION;
-memset (mikasa_ncr_cfg, 0, sizeof (mikasa_ncr_cfg));
-mikasa_ncr_cfg[0x00 >> 2] = 0x00011000u;
-mikasa_ncr_cfg[0x04 >> 2] = 0x02000001u;
-mikasa_ncr_cfg[0x08 >> 2] = 0x01000001u;
-mikasa_ncr_cfg[0x10 >> 2] = 0x00000001u;
-mikasa_ncr_cfg[0x3C >> 2] = 0x4011010Cu;
-mikasa_ncr_init_regs ();
-r = mikasa_ncr_scsi_init ();
+r = alpha_ncr_reset (0x0C);
 if (r != SCPE_OK)
     return r;
-memset (mikasa_ncr_sense_key, 0, sizeof (mikasa_ncr_sense_key));
-memset (mikasa_ncr_sense_asc, 0, sizeof (mikasa_ncr_sense_asc));
-memset (mikasa_ncr_sense_ascq, 0, sizeof (mikasa_ncr_sense_ascq));
 memset (mikasa_tulip_cfg, 0, sizeof (mikasa_tulip_cfg));
 mikasa_tulip_cfg[0x00 >> 2] = 0x00021011u;
 mikasa_tulip_cfg[0x04 >> 2] = 0x02800001u;

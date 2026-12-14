@@ -31,6 +31,7 @@ extern DEVICE tlb_dev;
 extern DEVICE ev5pal_dev;
 extern DEVICE rom_dev;
 extern DEVICE m300x_dev;
+extern DEVICE es40_dev;
 extern DEVICE tcds_dev;
 extern DEVICE m300x_lance_dev;
 extern DEVICE mikasa_dev;
@@ -57,6 +58,7 @@ DEVICE *sim_devices[] = {
     &tlb_dev,
     &ev5pal_dev,
     &m300x_dev,
+    &es40_dev,
     &tcds_dev,
     &m300x_lance_dev,
     &mikasa_dev,

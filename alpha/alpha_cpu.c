@@ -144,10 +144,19 @@ enum {
     ALPHA_CPU_MIKASA_4_200,
     ALPHA_CPU_MIKASA_4_233,
     ALPHA_CPU_M300X,
-    ALPHA_CPU_M400
+    ALPHA_CPU_M400,
+    ALPHA_CPU_ES40_6_500
     };
 
 static const ALPHA_CPU_PROFILE cpu_profiles[] = {
+    [ALPHA_CPU_ES40_6_500] = {
+        .name = "AlphaServer ES40 6/500",
+        .architecture = "EV6/21264",
+        .platform = ALPHA_PLATFORM_ES40,
+        .implementation = IMPLV_EV6,
+        .architecture_mask = AMASK_BWX | AMASK_FIX | AMASK_MVI | AMASK_PRC,
+        .frequency_hz = 500000000
+        },
     [ALPHA_CPU_M400] = {
         .name = "DEC 3000 Model 400",
         .architecture = "EV4/21064 profile",
@@ -569,6 +578,8 @@ MTAB cpu_mod[] = {
       "{=ENABLE|DISABLE}", "Enable (or with =DISABLE disable) the x86-64 JIT" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOJIT", &cpu_set_jit, NULL,
       NULL, "Disable the JIT (only the decoded instruction cache)" },
+    { MTAB_XTD|MTAB_VDV, ALPHA_CPU_ES40_6_500, NULL, "ES40",
+      &cpu_set_model, NULL, NULL, "Select experimental AlphaServer ES40 6/500" },
     { MTAB_XTD|MTAB_VDV, ALPHA_CPU_M400, NULL, "DEC3000-M400",
       &cpu_set_model, NULL, NULL, "Select experimental DEC 3000 Model 400" },
     { MTAB_XTD|MTAB_VDV, ALPHA_CPU_M300X, NULL, "DEC3000-M300X",
@@ -5356,27 +5367,27 @@ while (reason == 0) {
 /* PAL hardware functions */
 
     case OP_PAL19:
-        reason = pal_19 (ir);
+        reason = (cpu_model == ALPHA_PLATFORM_ES40) ? ev6_hw_instruction (ir) : pal_19 (ir);
         intr_summ = pal_mode? 0: pal_eval_intr (1);                  /* eval interrupts */
         break;
 
     case OP_PAL1B:
-        reason = pal_1b (ir);
+        reason = (cpu_model == ALPHA_PLATFORM_ES40) ? ev6_hw_instruction (ir) : pal_1b (ir);
         intr_summ = pal_mode? 0: pal_eval_intr (1);                  /* eval interrupts */
         break;
 
     case OP_PAL1D:
-        reason = pal_1d (ir);
+        reason = (cpu_model == ALPHA_PLATFORM_ES40) ? ev6_hw_instruction (ir) : pal_1d (ir);
         intr_summ = pal_mode? 0: pal_eval_intr (1);                  /* eval interrupts */
         break;
 
     case OP_PAL1E:
-        reason = pal_1e (ir);
+        reason = (cpu_model == ALPHA_PLATFORM_ES40) ? ev6_hw_instruction (ir) : pal_1e (ir);
         intr_summ = pal_mode? 0: pal_eval_intr (1);                  /* eval interrupts */
         break;
 
     case OP_PAL1F:
-        reason = pal_1f (ir);
+        reason = (cpu_model == ALPHA_PLATFORM_ES40) ? ev6_hw_instruction (ir) : pal_1f (ir);
         intr_summ = pal_mode? 0: pal_eval_intr (1);                  /* eval interrupts */
         break;
 
@@ -5524,6 +5535,7 @@ static uint32 cpu_default_module (uint32 platform)
 switch (platform) {
     case ALPHA_PLATFORM_MIKASA: return ALPHA_CPU_MIKASA_4_266;
     case ALPHA_PLATFORM_M300X: return ALPHA_CPU_M300X;
+    case ALPHA_PLATFORM_ES40: return ALPHA_CPU_ES40_6_500;
     default: return ALPHA_CPU_500AU;
     }
 }
@@ -5544,8 +5556,8 @@ sim_vm_reg_update = &cpu_restore_model;
 R[31] = 0;
 FR[31] = 0;
 pal_mode = 1;
-/* EV4 keeps D-stream translation enabled even in PALmode. */
-dmapen = (cpu_model == ALPHA_PLATFORM_M300X);
+/* EV4 and EV6 keep D-stream translation enabled in PALmode. */
+dmapen = (cpu_model == ALPHA_PLATFORM_M300X || cpu_model == ALPHA_PLATFORM_ES40);
 fpen = 1;
 vax_flag = 0;
 lock_flag = 0;
@@ -5568,6 +5580,8 @@ switch (cpu_model) {
 
     case ALPHA_PLATFORM_M300X:
         return m300x_boot_firmware ();
+    case ALPHA_PLATFORM_ES40:
+        return es40_boot_firmware ();
     case ALPHA_PLATFORM_MIKASA:
         return mikasa_boot_rom (unitno);
 
@@ -5604,8 +5618,12 @@ if (val == ALPHA_CPU_M300X && MEMSIZE > (256u << 20))
     return sim_messagef (SCPE_ARG, "M300X supports at most 256 MB; reduce CPU memory first\n");
 cpu_module = (uint32) val;
 profile = &cpu_profiles[cpu_module];
-if (cpu_model == ALPHA_PLATFORM_M300X || profile->platform == ALPHA_PLATFORM_M300X)
-    dmapen = (profile->platform == ALPHA_PLATFORM_M300X);
+if (cpu_model == ALPHA_PLATFORM_M300X || profile->platform == ALPHA_PLATFORM_M300X ||
+    cpu_model == ALPHA_PLATFORM_ES40 || profile->platform == ALPHA_PLATFORM_ES40)
+    dmapen = (profile->platform == ALPHA_PLATFORM_M300X || profile->platform == ALPHA_PLATFORM_ES40);
+if (cpu_model != profile->platform &&
+    (cpu_model == ALPHA_PLATFORM_ES40 || profile->platform == ALPHA_PLATFORM_ES40))
+    tlb_ia (TLB_CI | TLB_CD | TLB_CA);
 cpu_model = profile->platform;
 impl_ver = profile->implementation;
 arch_mask = profile->architecture_mask;

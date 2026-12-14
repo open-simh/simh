@@ -24,6 +24,8 @@ add_simulator(alpha
         alpha_ev4_ipr.c
         alpha_ev4_pal.c
         alpha_ev5_pal.c
+        alpha_ev6_pal.c
+        alpha_es40.c
         alpha_ev5_tlb.c
         alpha_fpi.c
         alpha_fpv.c

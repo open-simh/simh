@@ -309,6 +309,8 @@ uint32 pal_eval_intr (uint32 flag)
 uint32 i, req = 0;
 uint32 lvl = flag? ev5_ipl: 0;
 
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return ev6_eval_intr (flag);
 if (flag && pal_mode) return 0;
 if (cpu_model == ALPHA_PLATFORM_M300X)
     return ev4_m300x_intr_summary ();

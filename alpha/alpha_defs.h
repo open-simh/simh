@@ -89,11 +89,31 @@
 #define ALPHA_PLATFORM_500AU        0
 #define ALPHA_PLATFORM_MIKASA       1
 #define ALPHA_PLATFORM_M300X        2
+#define ALPHA_PLATFORM_ES40         3
 
 extern uint32 cpu_model;
 t_stat m300x_boot_firmware (void);
 t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length);
 t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length);
+t_stat es40_boot_firmware (void);
+t_bool es40_read_io (t_uint64 pa, t_uint64 *value, uint32 length);
+t_bool es40_write_io (t_uint64 pa, t_uint64 value, uint32 length);
+t_uint64 es40_interrupt_flags (void);
+uint32 ev6_eval_intr (uint32 flag);
+t_stat ev6_interrupt (void);
+void es40_scsi_irq (t_bool asserted);
+t_bool es40_scsi_dma_pa (uint32 addr, t_uint64 *pa);
+t_stat alpha_ncr_reset (uint8 irq);
+t_uint64 alpha_ncr_config_read (uint32 offset, uint32 length);
+void alpha_ncr_config_write (uint32 offset, t_uint64 value, uint32 length);
+t_bool alpha_ncr_pci_read (uint32 addr, t_bool memory, t_uint64 *value, uint32 length);
+t_bool alpha_ncr_pci_write (uint32 addr, t_bool memory, t_uint64 value, uint32 length);
+void ev6_reset (t_uint64 pal_base);
+t_uint64 ev6_translate (t_uint64 va, uint32 acc, t_bool instruction, uint32 mode);
+t_stat ev6_hw_instruction (uint32 instruction);
+t_stat ev6_call_pal (uint32 function);
+t_stat ev6_exception (uint32 reason);
+t_stat ev6_trap (void);
 
 /* The PAL and MMU select the platform independently of the CPU module. */
 #define ALPHA_MODEL_500AU           ALPHA_PLATFORM_500AU

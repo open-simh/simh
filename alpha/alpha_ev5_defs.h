@@ -59,6 +59,7 @@
 
 /* 43b and 32b superpages - present in all implementations */
 
+#define SPEN_48                 0x4                    /* EV6 only */
 #define SPEN_43                 0x2
 #define SPEN_32                 0x1
 #define SP43_MASK               (EV5_PA_MASK)
@@ -94,6 +95,7 @@ extern t_uint64 itlb_gen, itlb_cgen, dtlb_gen;
 #define TRANS_I_NOCACHE         0
 #define TRANS_I_TLB             1
 #define TRANS_I_SPAGE           2
+#define TRANS_I_EV6             3
 
 /* Translation of the last instruction page fetched outside PAL mode */
 
