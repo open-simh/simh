@@ -15,11 +15,11 @@ after an event and chain blocks across instruction pages. Consecutive RAM
 accesses can share a page translation. Inline Mikasa stores still require
 the page to pass the platform's store checks.
 
-On these models, `SET CPU JIT=PAL` also translates common PALcode integer
-instructions and simple physical RAM loads. On DEC 3000 it also translates
-unlocked physical RAM stores. Processor-register operations, PAL returns,
-and accesses to device space use the existing interpreter. PAL translation
-is opt-in because it slowed OpenVMS DCL workloads in testing.
+On these models, `SET CPU JIT=PAL` also translates repeatedly taken PALcode
+loops that fit on one instruction page and use supported operations. These
+include common integer instructions, simple physical RAM loads, and unlocked
+physical RAM stores on DEC 3000. Processor-register operations, PAL returns,
+and accesses to device space use the existing interpreter.
 `SET CPU JIT=NOPAL` selects the standard JIT again.
 
 ## AlphaServer ES40

@@ -1633,6 +1633,13 @@ typedef struct {
 #define JIT_EV6_PAGES 256
 static JIT_EV6_FETCH jit_ev6_fetch[JIT_EV6_PAGES];
 
+#define JIT_PAL_LOOPS 256
+typedef struct {
+    t_uint64 target, branch;
+    uint32 visits;
+    } JIT_PAL_LOOP;
+static JIT_PAL_LOOP jit_pal_loop[JIT_PAL_LOOPS];
+
 enum { SL_OPR, SL_LDQ_U, SL_LDL, SL_LDQ, SL_LDL_L, SL_LDQ_L, SL_STL, SL_STQ,
     SL_STQ_U, SL_STL_C, SL_STQ_C, SL_NLU, SL_XFAR, SL_XABS, SL_BWX, SL_RAM_ADDRESS, SL_N };
 
@@ -1776,6 +1783,7 @@ static void jit_reset (void)
 uint32 i;
 
 memset (jit_ev6_fetch, 0, sizeof (jit_ev6_fetch));
+memset (jit_pal_loop, 0, sizeof (jit_pal_loop));
 for (i = 0; i < jit_ntab; i++) {
     free (jit_tab[i]);
     jit_tab[i] = NULL;
@@ -3631,6 +3639,38 @@ switch (I_GETOP (w)) {
     }
 }
 
+/* Try a legacy PAL loop only after observing its backward branch.
+   A loop containing an IPR operation or another unsupported instruction
+   would leave native code on every iteration. Leave such loops in the
+   interpreter. The translated block still checks its live instruction words. */
+static t_bool jit_pal_loop_ready (const uint8 *fmem, t_uint64 target, t_uint64 branch)
+{
+uint32 fo = VA_GETOFF (target), end = VA_GETOFF (branch), i, w;
+uint32 ppn = (uint32) (target >> VA_N_OFF);
+JIT_PAL_LOOP *loop = &jit_pal_loop[((target >> 2) ^ ppn) & (JIT_PAL_LOOPS - 1)];
+const JIT_PAGE *page = ppn < jit_ntab ? jit_tab[ppn] : NULL;
+
+if (branch < target || branch - target >= 4 * JIT_MAX_LEN ||
+    (branch >> VA_N_OFF) != ppn)
+    return FALSE;                                      /* an event may have changed PC */
+if (page && page->blk[fo >> 2])
+    return page->blk[fo >> 2]->len >= ((end - fo) >> 2) + 1;
+if (loop->target != target || loop->branch != branch) {
+    loop->target = target;
+    loop->branch = branch;
+    loop->visits = 0;
+    }
+if (++loop->visits < JIT_HOT)
+    return FALSE;
+loop->visits = 0;
+for (i = fo; i <= end; i += 4) {
+    memcpy (&w, fmem + i, sizeof (w));
+    if (!jit_can (w) || (i != end && jit_last (w)))
+        return FALSE;
+    }
+return TRUE;
+}
+
 /* Translate the run that starts at offset fo of the page at fmem (pg is
    its translation page), whose first instruction has fast loop handler h.
    NULL if there is nothing to translate or no room (then
@@ -4252,6 +4292,17 @@ fast3_exit_slow:                                     /* run it below */
 /* Keep a copy of the fast loop dispatch at the end of every instruction
    (see the fast loop below): do not let GCC merge them. */
 
+#if defined (ALPHA_JIT)
+#define PAL_LOOP_BACKEDGE() do { \
+    if (pal_mode && cpu_legacy_pal_jit && !es40_fast && \
+        PC <= inst_pc && (inst_pc - PC) < 4 * JIT_MAX_LEN && \
+        (PC >> VA_N_OFF) == (inst_pc >> VA_N_OFF)) \
+        pal_backedge = inst_pc; \
+    } while (0)
+#else
+#define PAL_LOOP_BACKEDGE() do { } while (0)
+#endif
+
 #if defined (__GNUC__) && !defined (__clang__)
 __attribute__ ((optimize ("no-crossjumping")))
 #endif
@@ -4266,6 +4317,7 @@ t_bool stop_check;                                      /* astop or breakpoints 
 t_bool fast_loop_ok;                                    /* fast loop allowed */
 t_bool trace_jmp_post = FALSE;
 t_bool trace_postinit = FALSE, trace_alloc = FALSE;
+t_uint64 pal_backedge;
 
 tlb_order_dirty ();                                     /* SCP may have changed TLB entries */
 alpha_getenv_flush ();
@@ -4293,6 +4345,7 @@ if (abortval != 0) {                                    /* exception? */
     reason = pal_proc_excp (abortval);                  /* pal processing */
     }
 else reason = 0;
+pal_backedge = M64;
 tlb_set_cm (-1);                                        /* resync cm */
 itlb_gen++;                                             /* console may have changed TLBs */
 itlb_cgen++;
@@ -4381,7 +4434,8 @@ while (reason == 0) {
 #if defined (__GNUC__) && defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     if (alpha_fast_cache && fast_loop_ok && (intr_summ == 0) &&
         FAST_MMU_OK && dmapen &&
-        (pal_mode ? (cpu_jit && (es40_fast || cpu_legacy_pal_jit) && PC < MEMSIZE) :
+        (pal_mode ? (cpu_jit && PC < MEMSIZE &&
+         (es40_fast || (cpu_legacy_pal_jit && pal_backedge != M64))) :
          (es40_fast || (PC >> VA_N_OFF) == ifc_fast_vpage))) {
 
 /* Integer operate functions the loop runs, by group (not the /V ones,
@@ -4438,6 +4492,7 @@ while (reason == 0) {
         JIT_PAGE *fjpage = NULL;                        /* translations, or NULL */
         JIT_BLK *fjb;
         uint32 fjk, fjn;
+        t_bool pal_probe = FALSE;
 
         if (jit_flush_pending)                          /* code buffer full */
             fdec_free_all ();
@@ -4450,6 +4505,11 @@ while (reason == 0) {
             fvpage = fpc >> VA_N_OFF;
             fmoff = (uintptr_t) fvpage << VA_N_OFF;
             fmem = is_mikasa ? mikasa_pal_fetch_page (fmoff) : (const uint8 *) M + fmoff;
+#if defined (ALPHA_JIT)
+            if (!es40_fast && (!fmem || !jit_pal_loop_ready (fmem, fpc, pal_backedge)))
+                goto fast_exit_slow;
+#endif
+            pal_backedge = M64;
             }
         /* After an event or HW_RET the first EV6 instruction may already
            cross a page. Use the usual checked fetch immediately, otherwise
@@ -4469,6 +4529,14 @@ while (reason == 0) {
 #if defined (ALPHA_JIT)
         if (cpu_jit)
             fjpage = jit_page_get ((uint32) (fmoff >> VA_N_OFF));
+        if (pal_mode && !es40_fast && fjpage) {
+            uint32 slot = VA_GETOFF (fpc) >> 2;
+
+            if (!fjpage->blk[slot]) {
+                fjpage->cnt[slot] = JIT_HOT - 1;
+                pal_probe = TRUE;
+                }
+            }
 #endif
 
 #define FAST_NEXT       if (fint <= 0) goto fast_exit_top; \
@@ -4657,6 +4725,7 @@ while (reason == 0) {
 
 #if defined (ALPHA_JIT)
     fast_jit_count:                                     /* fe: run start, no code */
+        pal_probe = FALSE;
         if (++fjpage->cnt[fo >> 2] < JIT_HOT)
             goto *fe->h;
         fjpage->cnt[fo >> 2] = 0;
@@ -4874,6 +4943,10 @@ while (reason == 0) {
             break;
             }
         fe->h = fh;
+#if defined (ALPHA_JIT)
+        if (pal_probe)
+            goto fast_jit_count;
+#endif
         goto *fh;
 
     fast_store_done:                                    /* after the call */
@@ -4987,6 +5060,7 @@ while (reason == 0) {
         }
 #endif
 
+    pal_backedge = M64;
     sim_interval = sim_interval - 1;                    /* count instr */
     alpha_pcc_fx.q += alpha_pcc_add;                    /* PCC; fraction carries */
     inst_pc = PC & M64;
@@ -5308,6 +5382,7 @@ while (reason == 0) {
         if (ra != 31) R[ra] = PC & ~((t_uint64) 3);     /* save PC */
         dsp = I_GETBDSP (ir);
         PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;       /* branch */
+        PAL_LOOP_BACKEDGE ();
         break;
 
     case OP_FBEQ:                                       /* FBEQ */
@@ -5373,6 +5448,7 @@ while (reason == 0) {
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
+            PAL_LOOP_BACKEDGE ();
             }
         break;
 
@@ -5385,6 +5461,7 @@ while (reason == 0) {
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
+            PAL_LOOP_BACKEDGE ();
             }
         break;
 
@@ -5393,6 +5470,7 @@ while (reason == 0) {
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
+            PAL_LOOP_BACKEDGE ();
             }
         break;
 
@@ -5401,6 +5479,7 @@ while (reason == 0) {
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
+            PAL_LOOP_BACKEDGE ();
             }
         break;
 
@@ -5413,6 +5492,7 @@ while (reason == 0) {
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
+            PAL_LOOP_BACKEDGE ();
             }
         break;
 
@@ -5444,6 +5524,7 @@ while (reason == 0) {
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
+            PAL_LOOP_BACKEDGE ();
             }
         break;
 
@@ -5452,6 +5533,7 @@ while (reason == 0) {
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
+            PAL_LOOP_BACKEDGE ();
             }
         break;
 
@@ -5460,6 +5542,7 @@ while (reason == 0) {
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
+            PAL_LOOP_BACKEDGE ();
             }
         break;
 
@@ -5953,6 +6036,8 @@ pc_align = ((uint32) PC) & 3;                           /* separate PC<1:0> */
 PC = PC & 0xFFFFFFFFFFFFFFFC;
 return reason;
 }
+
+#undef PAL_LOOP_BACKEDGE
 
 /* getenv of the trace switches in the PAL and MMU code (those files map
    getenv to this) is asked millions of times a second: the answer for a name
