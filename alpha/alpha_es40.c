@@ -107,6 +107,7 @@ static uint8 es40_cmos[128] = { [ES40_RTC_A] = 0x26, [ES40_RTC_B] = ES40_RTC_24H
 static uint8 es40_cmos_selector;
 static time_t es40_rtc_offset, es40_rtc_last_second;
 static t_uint64 es40_rtc_last_period;
+static double es40_rtc_deadline;
 static const uint8 es40_rtc_calendar[] = { 0, 2, 4, 6, 7, 8, 9 };
 static struct {
     uint8 rbr, dll, dlm, ier, lcr, mcr, scr;
@@ -158,12 +159,26 @@ uint32 rate = es40_rtc_rate ();
 
 if (cpu_model == ALPHA_PLATFORM_ES40 && rate &&
     (es40_cmos[ES40_RTC_B] & (ES40_RTC_SQWE | ES40_RTC_PIE))) {
-    /* SRM enables the RTC square-wave output for the interval timer. The
-       Cchip holds CPU0 IRQ2 until PALcode clears MISC[ITINTR0]. */
-    es40_cmos[ES40_RTC_C] |= ES40_RTC_PF;
-    if (es40_cmos[ES40_RTC_B] & ES40_RTC_SQWE)
-        es40_interval_pending = TRUE;
-    return sim_activate_after_d (uptr, 1000000.0 / rate);
+    double period = 1.0 / rate;
+    double now = sim_timer_running_time ();
+    double delay;
+
+    /* SIMH estimates the instruction count until the next edge. Keep the
+       oscillator phase when CPU throughput changes, and retry early events
+       without asserting IRQ2. Rebase after a host clock step or suspend. */
+    if (sim_step || !es40_rtc_deadline || now < es40_rtc_deadline - period - 0.001 ||
+        now - es40_rtc_deadline > 2.0)
+        es40_rtc_deadline = now;
+    if (now >= es40_rtc_deadline) {
+        /* The Cchip holds CPU0 IRQ2 until PALcode clears MISC[ITINTR0]. */
+        es40_cmos[ES40_RTC_C] |= ES40_RTC_PF;
+        if (es40_cmos[ES40_RTC_B] & ES40_RTC_SQWE)
+            es40_interval_pending = TRUE;
+        es40_rtc_deadline += period;
+        }
+    /* Leave instructions for PALcode between overdue edges. */
+    delay = es40_rtc_deadline - now;
+    return sim_activate_after_d (uptr, 1000000.0 * (delay < period / 16 ? period / 16 : delay));
     }
 return SCPE_OK;
 }
@@ -173,9 +188,13 @@ static void es40_rtc_schedule (void)
 uint32 rate = es40_rtc_rate ();
 
 sim_cancel (&es40_units[0]);
+es40_rtc_deadline = 0;
 if (cpu_model == ALPHA_PLATFORM_ES40 && rate &&
-    (es40_cmos[ES40_RTC_B] & (ES40_RTC_SQWE | ES40_RTC_PIE)))
+    (es40_cmos[ES40_RTC_B] & (ES40_RTC_SQWE | ES40_RTC_PIE))) {
+    if (sim_is_running)
+        es40_rtc_deadline = sim_timer_running_time () + 1.0 / rate;
     sim_activate_after_d (&es40_units[0], 1000000.0 / rate);
+    }
 }
 
 t_uint64 es40_interrupt_flags (void)

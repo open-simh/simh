@@ -1602,6 +1602,13 @@ if (clock_gettime (CLOCK_MONOTONIC, &now) == 0)
 return sim_timenow_double ();
 }
 
+/* For device deadlines during execution. Differences are in seconds,
+   excluding the time spent at the simulator prompt between runs. */
+double sim_timer_running_time (void)
+{
+return sim_idle_timestamp () - sim_time_at_sim_prompt;
+}
+
 /* Return the number of instruction intervals advanced, stopping at the first
    scheduled event. A processor with a free-running cycle counter can account
    for these intervals even though it retired no instructions during the wait. */

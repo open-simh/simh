@@ -109,6 +109,7 @@ void alpha_ncr_config_write (uint32 offset, t_uint64 value, uint32 length);
 t_bool alpha_ncr_pci_read (uint32 addr, t_bool memory, t_uint64 *value, uint32 length);
 t_bool alpha_ncr_pci_write (uint32 addr, t_bool memory, t_uint64 value, uint32 length);
 void ev6_reset (t_uint64 pal_base);
+void ev6_pcc_sync (t_bool restart);
 t_bool ev6_ram_page (t_uint64 va, uint32 acc, t_uint64 *pa, uint32 *rights);
 t_uint64 ev6_translate (t_uint64 va, uint32 acc, t_bool instruction, uint32 mode);
 t_stat ev6_hw_instruction (uint32 instruction);
@@ -141,7 +142,7 @@ extern ALPHA_PCC_FX alpha_pcc_fx;
 #define PCC_L                   (alpha_pcc_fx.w.l)
 
 /* Amount added to alpha_pcc_fx.q at each instruction: 0 if the PCC is
-   disabled.  alpha_pcc_update_add recomputes it; call it after every change
+   disabled or driven by host time.  Recompute it after every change
    of pcc_enb, mikasa_pcc_step, mikasa_scc_scale or cpu_model. */
 
 extern t_uint64 alpha_pcc_add;

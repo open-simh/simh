@@ -1213,12 +1213,12 @@ return res;
 /* PCC increment per instruction (see alpha_defs.h).  The same as the
    original in-line code: Mikasa adds mikasa_pcc_step to the fixed-point
    word if set, otherwise SCCSCALE (at least 1) cycles; other models add 1
-   cycle.  Adding n << 32 to the word adds n to PCC_L modulo 2^32 and
-   leaves the fraction unchanged. */
+   cycle.  EV6 samples the running clock instead except when stepping.
+   Adding n << 32 preserves the fractional part of the word. */
 
 void alpha_pcc_update_add (void)
 {
-if (!pcc_enb)
+if (!pcc_enb || (cpu_model == ALPHA_PLATFORM_ES40 && !sim_step))
     alpha_pcc_add = 0;
 else if (cpu_model == ALPHA_PLATFORM_MIKASA) {
     if (mikasa_pcc_step)
@@ -4043,9 +4043,13 @@ if (cpu_model == ALPHA_PLATFORM_MIKASA) {
     }
 mikasa_mmu_update_quiet ();                             /* cpu_model may change */
 PC = PC | pc_align;                                     /* put PC together */
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    ev6_pcc_sync (TRUE);
 abortval = setjmp (save_env);                           /* set abort hdlr */
 if (abortval != 0) {                                    /* exception? */
     if (abortval < 0) {                                 /* SCP stop? */
+        if (cpu_model == ALPHA_PLATFORM_ES40)
+            ev6_pcc_sync (FALSE);
         PCC_L = PCC_L & M32;
         pcq_r->qptr = pcq_p;                            /* update pc q ptr */
         pc_align = ((uint32) PC) & 3;                   /* separate PC<1:0> */
@@ -5452,6 +5456,8 @@ while (reason == 0) {
         switch (fnc) {                                  /* case on function */
 
         case 0xC000:                                    /* RPCC */
+            if (cpu_model == ALPHA_PLATFORM_ES40)
+                ev6_pcc_sync (FALSE);
             PCC_L = PCC_L & M32;
             if (ra != 31) R[ra] = (((t_uint64) pcc_h) << 32) | ((t_uint64) PCC_L);
             break;
@@ -5690,6 +5696,8 @@ while (reason == 0) {
             reason, (unsigned long long) R[26],
             (unsigned long long) R[29], (unsigned long long) SP);
     }                                                   /* end while */
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    ev6_pcc_sync (FALSE);
 PCC_L = PCC_L & M32;
 pcq_r->qptr = pcq_p;                                    /* update pc q ptr */
 pc_align = ((uint32) PC) & 3;                           /* separate PC<1:0> */

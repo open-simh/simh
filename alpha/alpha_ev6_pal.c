@@ -245,6 +245,26 @@ pal_mode = mode;
 dmapen = 1;                                            /* PALmode bypasses only the ITB */
 }
 
+/* The EV6 cycle counter and the RTC run independently of instruction
+   throughput. Sample the low half on reads and simulator stops, and
+   establish a new origin on CC_CTL writes and simulator restarts. */
+void ev6_pcc_sync (t_bool restart)
+{
+static double start;
+static uint32 base;
+double now;
+
+if (!pcc_enb || sim_step)
+    return;
+now = sim_timer_running_time ();
+if (restart || now < start) {
+    base = PCC_L;
+    start = now;
+    }
+else
+    PCC_L = base + (uint32) (t_uint64) ((now - start) * alpha_cpu_get_profile ()->frequency_hz);
+}
+
 void ev6_reset (t_uint64 pal_base)
 {
 memset (ev6_shadow, 0, sizeof (ev6_shadow));
@@ -352,7 +372,10 @@ switch (index) {
     case EV6_MM_STAT:  *value = ev6_mm_stat; break;
     case EV6_DC_STAT:  *value = ev6_dc_stat; break;
     case EV6_C_DATA:   *value = ev6_c_data; break;
-    case EV6_CC:       *value = ((t_uint64) pcc_h << 32) | PCC_L; break;
+    case EV6_CC:
+        ev6_pcc_sync (FALSE);
+        *value = ((t_uint64) pcc_h << 32) | PCC_L;
+        break;
     case EV6_VA:       *value = ev6_va; break;
     case EV6_VA_FORM:
         *value = ev6_va_form (ev6_va, ev6_va_ctl, ev6_d_va48, (ev6_va_ctl >> 2) & 1);
@@ -455,6 +478,7 @@ switch (index) {
     case EV6_CC_CTL:
         PCC_L = (uint32) value & ~15u;
         pcc_enb = (uint32) (value >> 32) & 1;
+        ev6_pcc_sync (TRUE);
         alpha_pcc_update_add ();
         break;
     case EV6_HW_INT_CLR:                              /* No external interrupt sources yet */
