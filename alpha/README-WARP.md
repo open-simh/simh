@@ -1,6 +1,6 @@
 # Simh-Alpha_Warp
 
-Warp adds a fast interpreter and an optional x86-64 JIT to the AlphaServer 1000 4/266 (Mikasa) and DEC 3000 Model 300X simulators.
+Warp adds a fast interpreter and an optional x86-64 JIT to the AlphaServer 1000 4/266 (Mikasa), DEC 3000 and experimental AlphaServer ES40 6/500 simulators.
 
 ## Running the simulator
 
@@ -9,6 +9,33 @@ Warp adds a fast interpreter and an optional x86-64 JIT to the AlphaServer 1000 
 3. Start the selected machine with `BIN/alpha AS1000.ini` or `BIN/alpha DEC3000.ini`.
 
 The examples enable the JIT with `set cpu jit` after model selection. The simulator defaults to the interpreter. Warp was developed with GCC on x86-64 Linux. Select `set cpu nojit` when running on a host without native JIT support. Use `show cpu jit` to check the current setting. The DEC 3000 guest clock follows host time by default. To reproduce instruction-based timing, run `ALPHA_M300X_FIXED=1 BIN/alpha DEC3000.ini`.
+
+## AlphaServer ES40
+
+Select the processor before enabling acceleration. Add these commands before
+the firmware and disk setup in your SIMH command file.
+
+```text
+set cpu es40
+set cpu 512m
+set cpu jit
+```
+
+JIT enables the decoded instruction cache automatically. Use `SET CPU NOJIT`
+to keep the cache alone or `SET CPU CACHE=DISABLE` to turn both off.
+`SHOW CPU JIT` reports the number of blocks and instructions compiled.
+Breakpoints, instruction history and debug output suspend accelerated execution.
+
+The EV6 translator checks the current address space and access rights before
+mapping a RAM page. PALcode, device accesses and faults use the interpreter.
+To compare execution modes on a supported host, run the same regression in
+each mode.
+
+```sh
+BIN/alpha alpha/tests/es40-cache.ini PLAIN
+BIN/alpha alpha/tests/es40-cache.ini CACHE
+BIN/alpha alpha/tests/es40-cache.ini JIT
+```
 
 ## Performance
 
