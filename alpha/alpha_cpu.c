@@ -1275,6 +1275,7 @@ else alpha_pcc_add = ((t_uint64) 1) << 32;
 
 static t_bool alpha_fast_cache = FALSE;
 static t_bool cpu_jit = FALSE;                          /* SET CPU JIT */
+static t_bool cpu_legacy_pal_jit = FALSE;               /* SET CPU JIT=PAL */
 
 /* Detailed statistics of the JIT (ALPHA_JIT_STATS, for the development of
    the JIT only: they cost time): the extra lines of SHOW CPU JIT, and
@@ -1633,7 +1634,7 @@ typedef struct {
 static JIT_EV6_FETCH jit_ev6_fetch[JIT_EV6_PAGES];
 
 enum { SL_OPR, SL_LDQ_U, SL_LDL, SL_LDQ, SL_LDL_L, SL_LDQ_L, SL_STL, SL_STQ,
-    SL_STQ_U, SL_STL_C, SL_STQ_C, SL_NLU, SL_XFAR, SL_XABS, SL_BWX, SL_EV6_PAGE, SL_N };
+    SL_STQ_U, SL_STL_C, SL_STQ_C, SL_NLU, SL_XFAR, SL_XABS, SL_BWX, SL_RAM_ADDRESS, SL_N };
 
 static uint8 *jit_code = NULL;                          /* the code buffer */
 static uint8 *jit_hot = NULL, *jit_cold = NULL;         /* next free byte */
@@ -1925,12 +1926,14 @@ jit_legacy_row_fill (ea);
 return TRUE;
 }
 
-/* Refill a missing EV6 RAM row without executing a guest instruction. */
-static uint8 *jit_ev6_page (t_uint64 ea, uint32 store)
+/* Resolve a group address only when the entire page is RAM. */
+static uint8 *jit_ram_address (t_uint64 ea, uint32 store)
 {
 t_uint64 pa;
 
 if (!jit_dpa (ea, store ? cm_wacc : cm_racc, &pa))
+    return NULL;
+if (!es40_fast && (store || !ADDR_IS_MEM (pa | VA_M_OFF)))
     return NULL;
 return (uint8 *) M + pa;
 }
@@ -2240,7 +2243,7 @@ JIT_XRET nx = { NULL, NULL };
 
 /* PAL instruction addresses are physical. A page crossing must never
    populate or use a virtual instruction cache entry. */
-if (((int32) rem <= 0) || pal_mode || (!es40_fast && !mikasa_boot_fetch_plain) || jit_flush_pending) {
+if (((int32) rem <= 0) || pal_mode || (!es40_fast && !m300x_fast && !mikasa_boot_fetch_plain) || jit_flush_pending) {
     JIT_STAT (jit_st_xf[3]++);
     return nx;
     }
@@ -2282,7 +2285,7 @@ static JIT_XRET jit_xfer_abs (uint32 rem)
 return jit_xfer (jit_st.abs, rem);
 }
 
-/* Operate functions from FAST_*_FNCS and non-trapping EV6 multiplies. */
+/* Operate functions from FAST_*_FNCS and non-trapping multiplies. */
 
 static t_bool jit_opr_ok (uint32 op, uint32 fnc)
 {
@@ -2315,10 +2318,17 @@ static t_bool jit_can (uint32 w)
 uint32 op = I_GETOP (w);
 
 switch (op) {
-    case OP_PAL1B: case OP_PAL1F:                       /* physical HW_LD/ST without locks */
-        return es40_fast && pal_mode && !(w & 0xE000);
+    case OP_PAL1B: case OP_PAL1F:
+        if (!pal_mode)
+            return FALSE;
+        if (es40_fast)
+            return !(w & 0xE000);
+        if (cpu_model == ALPHA_PLATFORM_M300X)
+            return (w & 0xE000) == 0x8000;               /* EV4 physical, unlocked */
+        return mikasa_mmu_fast && op == OP_PAL1B &&
+            !(w & (HW_LD_V | HW_LD_ALT | HW_LD_WCH | HW_LD_PTE | HW_LD_LCK));
     case OP_IMUL:                                       /* /V variants may trap */
-        return es40_fast && jit_opr_ok (op, I_GETIFNC (w));
+        return jit_opr_ok (op, I_GETIFNC (w));
     case OP_IALU: case OP_ILOG: case OP_ISHFT:
         return jit_opr_ok (op, I_GETIFNC (w));
     case OP_LDA: case OP_LDAH: case OP_LDQ_U: case OP_LDL: case OP_LDQ:
@@ -2421,6 +2431,7 @@ return TRUE;
 static unsigned char *jit_xw[8];                        /* exits by reason */
 static unsigned char *jit_refill = NULL;                /* mini TLB refill */
 static unsigned char *jit_rd8, *jit_rd4, *jit_wr8, *jit_wr4;
+static unsigned char *jit_rd_address, *jit_wr_address;
 
 /* The data mini TLB refill and replacement pointer rule of
    fast_dpa_mapped on a mini TLB miss that the data search cache answers
@@ -2461,10 +2472,11 @@ x_ret ();
    address is aligned, the page is in the rows with the right to read or
    write and, for a write, quiet for mikasa_mem_write), they refill the
    mini TLB as fast_dpa_mapped does when it misses, do the access and return
-   with CF = 0 and rax = the data read (or the host address stored to).
+   with CF = 0 and rax = the data read (or the host address for a store
+   or a zero-size access).
    Else CF = 1 and rax, r8 are as they were: the caller goes the slow way. */
 
-static unsigned char *jit_emit_mem (t_bool store, uint32 align, t_bool is4)
+static unsigned char *jit_emit_mem (t_bool store, uint32 align, uint32 size)
 {
 unsigned char *entry = jp, *f1 = NULL, *f2, *ok, *fail;
 
@@ -2484,9 +2496,10 @@ ok = x_jcc8 (XC_E);
 x_call_to (jit_refill);
 x_patch8 (ok, jp);
 x_op_m (1, 0x03, X_RAX, X_R15, X_RCX, 0, 16);           /* add rax, bias */
-if (!store)
-    x_op_m (1, is4? 0x63: 0x8B, X_RAX, X_RAX, X_NOIDX, 0, 0);
-else x_op_m (is4? 0: 1, 0x89, X_R8, X_RAX, X_NOIDX, 0, 0);
+if (size && store)
+    x_op_m (size == 8, 0x89, X_R8, X_RAX, X_NOIDX, 0, 0);
+else if (size)
+    x_op_m (1, size == 4 ? 0x63 : 0x8B, X_RAX, X_RAX, X_NOIDX, 0, 0);
 x1 (0xF8);                                              /* clc */
 x_ret ();
 fail = jp;
@@ -2502,7 +2515,7 @@ static void jit_emit_shared (void)
 {
 uint32 i;
 
-jit_slot[SL_EV6_PAGE] = (void *) jit_ev6_page;
+jit_slot[SL_RAM_ADDRESS] = (void *) jit_ram_address;
 jit_slot[SL_BWX] = (void *) jit_bwx;
 jit_slot[SL_OPR] = (void *) jit_opr;
 jit_slot[SL_LDQ_U] = (void *) jit_ldq_u;
@@ -2573,16 +2586,22 @@ while ((uintptr_t) jp & 15)
 jit_emit_refill ();
 while ((uintptr_t) jp & 15)
     x1 (0xCC);
-jit_rd8 = jit_emit_mem (FALSE, 7, FALSE);
+jit_rd8 = jit_emit_mem (FALSE, 7, 8);
 while ((uintptr_t) jp & 15)
     x1 (0xCC);
-jit_rd4 = jit_emit_mem (FALSE, 3, TRUE);
+jit_rd4 = jit_emit_mem (FALSE, 3, 4);
 while ((uintptr_t) jp & 15)
     x1 (0xCC);
-jit_wr8 = jit_emit_mem (TRUE, 7, FALSE);
+jit_wr8 = jit_emit_mem (TRUE, 7, 8);
 while ((uintptr_t) jp & 15)
     x1 (0xCC);
-jit_wr4 = jit_emit_mem (TRUE, 3, TRUE);
+jit_wr4 = jit_emit_mem (TRUE, 3, 4);
+while ((uintptr_t) jp & 15)
+    x1 (0xCC);
+jit_rd_address = jit_emit_mem (FALSE, 0, 0);
+while ((uintptr_t) jp & 15)
+    x1 (0xCC);
+jit_wr_address = jit_emit_mem (TRUE, 0, 0);
 if ((size_t) (jp - jit_code) > JIT_SHARED_SIZE) {
     fprintf (stderr, "JIT: shared code too big\n");
     abort ();
@@ -2661,7 +2680,7 @@ return jit_tab[ppn];
    + 128 (the run's words at [r13 + disp8]), r14 = &d_mini_tlb (the globals
    it reaches are at [r14 + disp32]) and r15 = the data cache rows (jit_st
    is just before them). RAX may carry a result to the next instruction,
-   and RDI holds the host address during a group of EV6 loads or stores.
+   and RDI holds the host address during a group of loads or stores.
    The remaining caller-saved registers are scratch. The code a
    run only needs now and then (leaving it, the helpers) is made in the cold
    part of the buffer, so that the code that does run stays together.  r12
@@ -2672,7 +2691,7 @@ static unsigned char *jcold_save;
 static void cold_begin (void) { jcold_save = jp; jp = jit_cold; }
 static void cold_end (void) { jit_cold = jp; jp = jcold_save; }
 
-/* Track RAX only within a straight-line EV6 block. Results are still
+/* Track RAX only within a straight-line block. Results are still
    written through to R so every helper, exit and fault sees precise state.
    The next instruction can reuse the value and, for comparisons, flags. */
 #define J_NO_REG 32
@@ -3127,10 +3146,10 @@ static void j_check (JIT_BLK *b, uint32 fo, uint32 s, uint32 e)
 unsigned char *stale = jc_exit_before (b, fo, s, JIT_STALE, TRUE);
 uint32 n = e - s + 1, j, c, st, nc;
 
-/* For long EV6 stretches check eight words per vector. Overlap the
+/* For long stretches check eight words per vector. Overlap the
    last vector with its predecessor to stay within the checked range.
    The signed disp8 from R13 addresses all 64 words in a run. */
-if (es40_fast && jit_avx2 && n >= 8) {
+if (jit_avx2 && n >= 8) {
     for (j = s; j <= e; j += 8) {
         uint32 more = j != s;
         uint8 *pool = jit_cold;
@@ -3306,17 +3325,22 @@ else if (size < 4)
 else x_op_m (1, size == 4 ? 0x63 : 0x8B, X_RAX, X_RAX, X_NOIDX, 0, 0);
 }
 
-/* Consecutive EV6 loads or stores may share a checked RAM translation.
+static void j_load (JIT_BLK *b, uint32 fo, uint32 i, uint32 w);
+static void j_store (JIT_BLK *b, uint32 fo, uint32 i, uint32 w);
+
+/* Consecutive loads or stores may share a checked RAM translation.
    Use the lowest displacement for the page test, but execute in program
-   order. All displacements have the same low bits. A page crossing or
-   alignment fault returns to the first instruction with no side effects. */
-static uint32 j_ev6_group (JIT_BLK *b, uint32 fo, uint32 i)
+   order. All displacements have the same low bits. A legacy group that
+   crosses a page uses ordinary translated accesses. Faults retain the
+   same instruction boundary as an individual access. Legacy stores share
+   a translation only while the cached page is eligible for inline stores. */
+static uint32 j_memory_group (JIT_BLK *b, uint32 fo, uint32 i)
 {
 uint32 w = b->w[i], op = I_GETOP (w), rb = I_GETRB (w), end, j;
 t_bool store = op == OP_STL || op == OP_STQ;
 uint32 size = (op == OP_STL || op == OP_LDL) ? 4 : 8;
 int32 low = (int32) SEXT_MDSP (I_GETMDSP (w)), high = low;
-unsigned char *slow, *hit;
+unsigned char *slow, *hit, *cross = NULL, *store_miss = NULL;
 
 if (!(jit_flags & (store ? JF_ST : JF_LD)))
     return i;
@@ -3346,18 +3370,31 @@ if (high != low) {
     x_mov_rr (0, X_RCX, X_RAX);
     x_alu_ri (0, XA_AND, X_RCX, VA_M_OFF);
     x_alu_ri (0, XA_CMP, X_RCX, VA_M_OFF - (high - low));
-    x_jcc_to (XC_A, slow);
+    if (es40_fast)
+        x_jcc_to (XC_A, slow);
+    else cross = x_jcc32 (XC_A);
     }
-j_ev6_address (store, size, slow, jit_cold);
-hit = jp;
-cold_begin ();
-x_mov_rr (1, X_RDI, X_RAX);
-x_mov_ri32 (X_RSI, store);
-x_call_slot (&jit_slot[SL_EV6_PAGE]);
-JB3 (0x48, 0x85, 0xC0);                                 /* test rax, rax */
-x_jcc_to (XC_E, slow);
-x_jmp_to (hit);
-cold_end ();
+if (es40_fast)
+    j_ev6_address (store, size, slow, jit_cold);
+else {
+    JB2 (0xA8, size - 1);                               /* test al, alignment mask */
+    x_jcc_to (XC_NE, slow);
+    x_call_to (store ? jit_wr_address : jit_rd_address);
+    if (store)
+        store_miss = x_jcc32 (XC_B);
+    else x_jcc_to (XC_B, jit_cold);
+    }
+if (!store_miss) {
+    hit = jp;
+    cold_begin ();
+    x_mov_rr (1, X_RDI, X_RAX);
+    x_mov_ri32 (X_RSI, store);
+    x_call_slot (&jit_slot[SL_RAM_ADDRESS]);
+    JB3 (0x48, 0x85, 0xC0);                             /* test rax, rax */
+    x_jcc_to (XC_E, slow);
+    x_jmp_to (hit);
+    cold_end ();
+    }
 x_mov_rr (1, X_RDI, X_RAX);
 for (j = i; j < end; j++) {
     uint32 ra = I_GETRA (b->w[j]);
@@ -3374,18 +3411,40 @@ for (j = i; j < end; j++) {
         xs (X_RAX, ra);
         }
     }
+if (cross || store_miss) {
+    unsigned char *done = x_jmp32 ();
+
+    if (cross)
+        x_patch32 (cross, jp);
+    if (store_miss)
+        x_patch32 (store_miss, jp);
+    j_prev_reg = J_NO_REG;                              /* the range check used RAX */
+    for (j = i; j < end; j++) {
+        if (store) {
+            if (j != i)
+                j_check (b, fo, j, j);
+            j_store (b, fo, j, b->w[j]);
+            }
+        else {
+            j_load (b, fo, j, b->w[j]);
+            j_prev_reg = j_out_reg;
+            }
+        }
+    x_patch32 (done, jp);
+    }
 return end - 1;
 }
 
-/* Only EV6 type 0 accesses are eligible. HW_LD/ST align down. The
-   same physical code can also be mapped outside PALmode, so check the
-   current limit before every access. Leave I/O, high address bits and
-   privilege checks to ev6_hw_instruction with the instruction unexecuted. */
-static void j_ev6_physical (JIT_BLK *b, uint32 fo, uint32 i, uint32 w)
+/* Only plain, unlocked RAM transfers are eligible. The same code may
+   be mapped outside PALmode, where the runtime limit is zero. Return
+   before executing the instruction for privilege checks or device I/O. */
+static void j_pal_physical (JIT_BLK *b, uint32 fo, uint32 i, uint32 w)
 {
 uint32 ra = I_GETRA (w);
 t_bool quad = (w & 0x1000) != 0;
-int32 disp = (int32) ((w & 0xFFF) ^ 0x800) - 0x800;
+int32 disp = es40_fast || cpu_model == ALPHA_PLATFORM_M300X
+    ? (int32) ((w & 0xFFF) ^ 0x800) - 0x800
+    : (int32) SEXT_HW_LD_DSP (HW_LD_GETDSP (w));
 
 j_ea (I_GETRB (w), disp);
 x_alu_ri (1, XA_AND, X_RAX, quad ? -8 : -4);
@@ -3477,14 +3536,11 @@ x_mov_rr (1, X_RDI, X_RAX);
 x_mov_ri32 (X_RSI, ra);
 x_call_slot (slot);
 JB2 (0x85, 0xC0);                                       /* test eax, eax */
-if (es40_fast) {
-    /* Successful helper calls wrote R[ra] and returned a status in EAX. */
-    jc = x_jcc32 (XC_E);
-    x_op_m (1, 0x8B, X_RAX, X_RBX, X_NOIDX, 0, RD (ra));
-    x_jmp_to (back);
-    x_patch32 (jc, jp);
-    }
-else x_jcc_to (XC_NE, back);
+/* Keep the result available for the next instruction on both paths. */
+jc = x_jcc32 (XC_E);
+x_op_m (1, 0x8B, X_RAX, X_RBX, X_NOIDX, 0, RD (ra));
+x_jmp_to (back);
+x_patch32 (jc, jp);
 j_slow (b, fo, i);
 cold_end ();
 }
@@ -3630,7 +3686,7 @@ cold_end ();
 x_jcc_to (XC_L, budget);
 
 for (i = 0; i < len; i++) {                             /* the instructions */
-    j_prev_reg = es40_fast && i != 0 ? j_out_reg : J_NO_REG;
+    j_prev_reg = i != 0 ? j_out_reg : J_NO_REG;
     j_prev_cc = j_out_cc;
     j_out_reg = J_NO_REG;
     j_out_cc = 0;
@@ -3644,9 +3700,9 @@ for (i = 0; i < len; i++) {                             /* the instructions */
         j_prev_reg = J_NO_REG;                          /* j_check may clobber RAX */
         j_check (b, fo, i, e);
         }
-    if (es40_fast && i + 1 < len && (I_GETOP (w) == OP_LDL || I_GETOP (w) == OP_LDQ ||
+    if (i + 1 < len && (I_GETOP (w) == OP_LDL || I_GETOP (w) == OP_LDQ ||
         I_GETOP (w) == OP_STL || I_GETOP (w) == OP_STQ)) {
-        uint32 last = j_ev6_group (b, fo, i);
+        uint32 last = j_memory_group (b, fo, i);
 
         if (last != i) {
             i = last;
@@ -3688,7 +3744,7 @@ for (i = 0; i < len; i++) {                             /* the instructions */
         break;
 
     case OP_PAL1B: case OP_PAL1F:
-        j_ev6_physical (b, fo, i, w);
+        j_pal_physical (b, fo, i, w);
         break;
 
     case OP_LDQ_U: case OP_LDL: case OP_LDQ: case OP_LDL_L: case OP_LDQ_L:
@@ -3777,7 +3833,7 @@ if (jit_last (b->w[len - 1]))                           /* it left already */
     ;
 else if (t <= (VA_M_OFF & ~3))
     j_chain (pg, b, fo, len, TRUE, b->w[len - 1], t, JIT_NEXT_SEQ);
-else if (es40_fast) {
+else if (!pal_mode && (es40_fast || m300x_fast || mikasa_boot_fetch_plain)) {
     /* Fall through the page boundary without recording a taken branch.
        The target fetch still observes the ITB and event deadline. */
     x_mov_mi (0, X_R15, X_NOIDX, 0, JS (ir), b->w[len - 1]);
@@ -3795,7 +3851,7 @@ return b;
 
 #endif                                                  /* ALPHA_JIT */
 
-/* SET CPU JIT, SET CPU JIT=ENABLE|DISABLE, SET CPU NOJIT */
+/* SET CPU JIT=ENABLE|DISABLE|PAL|NOPAL, SET CPU NOJIT */
 
 static t_bool jit_opt (const char *s, const char *a)    /* s is a, any case */
 {
@@ -3806,7 +3862,7 @@ return (*s == 0) && (*a == 0);
 
 t_stat cpu_set_jit (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
-t_bool on = (val != 0);
+t_bool on = (val != 0), legacy_pal = cpu_legacy_pal_jit;
 
 if ((cptr != NULL) && *cptr) {
     if (val == 0)
@@ -3814,6 +3870,10 @@ if ((cptr != NULL) && *cptr) {
     if (jit_opt (cptr, "ENABLE") || jit_opt (cptr, "ENABLED") ||
         jit_opt (cptr, "ON"))
         on = TRUE;
+    else if (jit_opt (cptr, "PAL") || jit_opt (cptr, "NOPAL")) {
+        on = TRUE;
+        legacy_pal = jit_opt (cptr, "PAL");
+        }
     else if (jit_opt (cptr, "DISABLE") || jit_opt (cptr, "DISABLED") ||
         jit_opt (cptr, "OFF"))
         on = FALSE;
@@ -3828,8 +3888,9 @@ if (on)
 #endif
 if (on)
     alpha_fast_cache = TRUE;
-if (on != cpu_jit) {
+if (on != cpu_jit || legacy_pal != cpu_legacy_pal_jit) {
     cpu_jit = on;
+    cpu_legacy_pal_jit = legacy_pal;
     fdec_free_all ();                                   /* drop translations */
     }
 return SCPE_OK;
@@ -3846,6 +3907,8 @@ if (cpu_jit) {
     fprintf (st, ": %u runs, %u instructions, code %u KB hot %u KB cold, %u flushes, %.1f bytes per instruction hot %.1f cold",
         jit_st_runs, jit_st_ins, (uint32) (hb >> 10), (uint32) (cb >> 10), jit_st_flush,
         jit_st_ins? ((double) hb) / jit_st_ins: 0.0, jit_st_ins? ((double) cb) / jit_st_ins: 0.0);
+    if (cpu_model == ALPHA_MODEL_MIKASA_4_266 || cpu_model == ALPHA_PLATFORM_M300X)
+        fprintf (st, ", PALcode %s", cpu_legacy_pal_jit ? "enabled" : "disabled");
 #if defined (ALPHA_JIT_STATS)
     fprintf (st, "\nJITENT %llu entries, %llu instr; exits seq %llu taken %llu far %llu slow %llu stale %llu store %llu abs %llu",
         (unsigned long long) jit_st_ent, (unsigned long long) jit_st_k,
@@ -4294,7 +4357,7 @@ while (reason == 0) {
    PC, the event counter and the PCC in registers.  It is entered only in
    the state where the loop head above has nothing to do for them: no
    pending interrupt, trace, debug, breakpoint or pre-instruction hook.
-   EV6 PALcode uses physical instruction pages with mapped data accesses.
+   PALcode uses physical instruction pages with mapped data accesses.
    Other execution uses the fast fetch page or a checked EV6 transfer.
    The platform must allow fast MMU access and have data mapping enabled.
    The loop keeps dtlb_spage, cm_racc and cm_wacc in registers.
@@ -4318,7 +4381,7 @@ while (reason == 0) {
 #if defined (__GNUC__) && defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     if (alpha_fast_cache && fast_loop_ok && (intr_summ == 0) &&
         FAST_MMU_OK && dmapen &&
-        (pal_mode ? (es40_fast && cpu_jit && PC < MEMSIZE) :
+        (pal_mode ? (cpu_jit && (es40_fast || cpu_legacy_pal_jit) && PC < MEMSIZE) :
          (es40_fast || (PC >> VA_N_OFF) == ifc_fast_vpage))) {
 
 /* Integer operate functions the loop runs, by group (not the /V ones,
@@ -4381,12 +4444,12 @@ while (reason == 0) {
         jit_ep_ok = FALSE;                              /* a run of the fast loop */
 #endif
 
-        /* EV6 has already switched the shadow registers in R. Keep
-           physical instruction fetches independent of the ITB cache. */
+        /* PAL entry has already selected the active registers in R.
+           Mikasa can fetch a physical page from a firmware shadow. */
         if (pal_mode) {
             fvpage = fpc >> VA_N_OFF;
             fmoff = (uintptr_t) fvpage << VA_N_OFF;
-            fmem = (const uint8 *) M + fmoff;
+            fmem = is_mikasa ? mikasa_pal_fetch_page (fmoff) : (const uint8 *) M + fmoff;
             }
         /* After an event or HW_RET the first EV6 instruction may already
            cross a page. Use the usual checked fetch immediately, otherwise
@@ -4396,7 +4459,7 @@ while (reason == 0) {
                 goto fast_exit_top;
             goto fast_newpage;
             }
-        if ((fmem == NULL) || ((uintptr_t) fmem < (uintptr_t) M) ||
+        if ((fmem == NULL) || (!pal_mode && (uintptr_t) fmem < (uintptr_t) M) ||
             (fmoff & VA_M_OFF) || ((fmoff >> VA_N_OFF) >= fdec_ntab))
             goto fast_exit_slow;                        /* not a memory page */
         fdec = fdec_tab[fmoff >> VA_N_OFF];
@@ -4466,11 +4529,9 @@ while (reason == 0) {
 #define FAST_LIT_r      0                               /* register operand */
 #define FAST_LIT_l      1                               /* literal operand */
 
-        /* On EV6, resume a translated run directly after an event or
-           PAL transition. Its entry checks the event budget and code. */
-        if (es40_fast) {
-            FAST_JIT_PROBE;
-            }
+        /* Resume translated code after an event or PAL transition.
+           The block checks its words and the remaining event budget. */
+        FAST_JIT_PROBE;
         FAST_NEXT_H;                                    /* counts run starts (JIT) */
 
         FAST_IALU_FNCS (FAST_OPR, ialu, r)
@@ -4844,7 +4905,7 @@ while (reason == 0) {
            the fast loop does the same fetch and goes on with the page.  An
            exception in it leaves the state the main loop has when ReadI
            runs: the instruction counted, ir not fetched yet. */
-        if (!mikasa_boot_fetch_plain && !es40_fast)
+        if (!mikasa_boot_fetch_plain && !m300x_fast && !es40_fast)
             goto fast_exit_slow;
 #if defined (ALPHA_JIT)
         if (jit_flush_pending)                          /* the entry frees all */

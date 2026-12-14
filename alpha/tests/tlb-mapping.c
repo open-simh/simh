@@ -35,6 +35,10 @@ int Fprintf (FILE *stream, const char *fmt, ...)
     return count;
 }
 extern t_stat tlb_reset (DEVICE *);
+extern t_bool dtlb_peek (uint32 vpn, uint32 *pte, uint32 *pfn, uint32 *idx);
+extern t_bool dtlb_jit_refill (uint32 vpn, uint32 acc);
+extern uint32 dtlb_nlu;
+extern TLBENT d_mini_tlb;
 
 static void check_mapping (TLBENT *(*load)(uint32, t_uint64),
     TLBENT *(*lookup)(uint32), void (*set_asn)(uint32), uint32 side)
@@ -113,6 +117,29 @@ static void check_refill_after_deposit (void)
     assert (dtlb_lookup (2) && dtlb_lookup (3) && dtlb_lookup (6));
 }
 
+static void check_cached_jit_refill (void)
+{
+    uint32 pte, pfn, idx, next;
+    t_uint64 mapping = ((t_uint64) 0x180 << PTE_V_PFN) | PTE_V | PTE_KRE |
+        (1u << PTE_V_GH);
+
+    tlb_reset (NULL);
+    dtlb_set_asn (3);
+    dtlb_load (0x40, mapping);
+    dtlb_load (0x50, PTE_V | PTE_KRE);
+    assert (dtlb_lookup (0x43)->pfn == 0x183);
+    assert (dtlb_lookup (0x50));
+    next = dtlb_nlu;
+    assert (dtlb_peek (0x43, &pte, &pfn, &idx) && pfn == 0x183 && idx == 0);
+    assert (!dtlb_jit_refill (0x43, ACC_W (MODE_K)));
+    assert (dtlb_nlu == next && d_mini_tlb.tag == 0x50);
+    assert (dtlb_jit_refill (0x43, ACC_R (MODE_K)));
+    assert (d_mini_tlb.tag == 0x43 && d_mini_tlb.pfn == 0x183);
+    tlb_is ((t_uint64) 0x47 << VA_N_OFF, TLB_CD);
+    assert (!dtlb_peek (0x43, &pte, &pfn, &idx));
+    assert (!dtlb_jit_refill (0x43, ACC_R (MODE_K)));
+}
+
 int main (void)
 {
     cpu_model = ALPHA_MODEL_MIKASA_4_266;
@@ -121,7 +148,9 @@ int main (void)
     assert (alpha_sp43_address (0xFFFFFCFF12345678ULL) == 0xFF12345678ULL);
     check_mapping (itlb_load, itlb_lookup, itlb_set_asn, TLB_CI);
     check_mapping (dtlb_load, dtlb_lookup, dtlb_set_asn, TLB_CD);
+    check_cached_jit_refill ();
     cpu_model = ALPHA_MODEL_MIKASA_4_266;
+    check_cached_jit_refill ();
     check_dtb_retry ();
     check_dtb_victim (FALSE);
     check_dtb_victim (TRUE);

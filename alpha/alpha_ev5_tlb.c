@@ -474,113 +474,114 @@ return NULL;
 t_uint64 dtlb_gen = 1;
 DTLB_VCACHE dvc[DVC_SIZE];
 
-/* The side effects of a search hit on entry p: the search cache, the mini
-   TLB and the replacement pointer. */
-
-static inline void dtlb_hit (int32 p, uint32 vpn)
+/* The VPN cache stores the result of the ordered search, including the
+   resolved PFN of a granularity-hint mapping and its replacement slot. */
+static DTLB_VCACHE *dtlb_cached (uint32 vpn)
 {
-uint32 delta = (vpn - dtlb[p].tag) & dtlb[p].gh_mask;
 DTLB_VCACHE *c = &dvc[vpn & (DVC_SIZE - 1)];
 
-c->gen = dtlb_gen;                                      /* remember the hit */
-c->vpn = vpn;
-c->asn = dtlb_asn;
-c->pte = dtlb[p].pte;
-c->pfn = dtlb[p].pfn + delta;
-c->idx = dtlb[p].idx;
-d_mini_tlb.tag = vpn;
-d_mini_tlb.pte = dtlb[p].pte;
-d_mini_tlb.pfn = dtlb[p].pfn + delta;
+return c->gen == dtlb_gen && c->vpn == vpn && c->asn == dtlb_asn ? c : NULL;
+}
+
+static void dtlb_use (const DTLB_VCACHE *c)
+{
+d_mini_tlb.tag = c->vpn;
+d_mini_tlb.pte = c->pte;
+d_mini_tlb.pfn = c->pfn;
 d_mini_tlb.gh_mask = 0;
 /* A Mikasa hit protects the selected victim. Rewinding the
    replacement pointer on unrelated hits can evict the same slot
    on every retry of a multi-page PAL operation. */
 if (cpu_model != ALPHA_MODEL_MIKASA_4_266 ||
-    (dtlb_nlu == dtlb[p].idx &&
-     !(ev4_state.abox_ipr_raw[14] & EV4_ABOX_DTB_RR))) {
-    dtlb_nlu = (dtlb[p].idx + 1) % DTLB_SIZE;
+    (dtlb_nlu == c->idx &&
+     !(ev4_state.abox_ipr_raw[14] & EV4_ABOX_DTB_RR)))
+    dtlb_nlu = (c->idx + 1) % DTLB_SIZE;
+}
+
+static int32 dtlb_find (uint32 vpn)
+{
+int32 lo = 0, hi = DTLB_SIZE - 1;
+
+do {
+    int32 p = (lo + hi) >> 1;
+    const TLBENT *entry = &dtlb[p];
+
+    if (dtlb_asn == entry->asn && ((vpn ^ entry->tag) & ~(uint32) entry->gh_mask) == 0)
+        return p;
+    if (dtlb_asn < entry->asn || (dtlb_asn == entry->asn && vpn < entry->tag))
+        hi = p - 1;
+    else lo = p + 1;
     }
+while (lo <= hi);
+return -1;
+}
+
+static DTLB_VCACHE *dtlb_remember (uint32 vpn, const TLBENT *entry)
+{
+DTLB_VCACHE *c = &dvc[vpn & (DVC_SIZE - 1)];
+
+c->gen = dtlb_gen;
+c->vpn = vpn;
+c->asn = dtlb_asn;
+c->pte = entry->pte;
+c->pfn = entry->pfn + ((vpn - entry->tag) & entry->gh_mask);
+c->idx = entry->idx;
+return c;
 }
 
 static TLBENT *dtlb_search (uint32 vpn)
 {
-int32 p, hi, lo;
+DTLB_VCACHE *c = dtlb_cached (vpn);
 
-lo = 0;                                                 /* initial bounds */
-hi = DTLB_SIZE - 1;
-do {
-    p = (lo + hi) >> 1;                                 /* probe */
-    if ((dtlb_asn == dtlb[p].asn) && 
-        (((vpn ^ dtlb[p].tag) &
-         ~((uint32) dtlb[p].gh_mask)) == 0)) {          /* match to TLB? */
-        dtlb_hit (p, vpn);
-        return &d_mini_tlb;
-        }
-    if ((dtlb_asn < dtlb[p].asn) ||
-        ((dtlb_asn == dtlb[p].asn) && (vpn < dtlb[p].tag)))
-        hi = p - 1;                                     /* go down? p is upper */
-    else lo = p + 1;                                    /* go up? p is lower */
+if (!c) {
+    int32 p = dtlb_find (vpn);
+
+    if (p < 0)
+        return NULL;
+    c = dtlb_remember (vpn, &dtlb[p]);
     }
-while (lo <= hi);
-return NULL;
+dtlb_use (c);
+return &d_mini_tlb;
 }
 
-/* dtlb_search without side effects, for the JIT: the entry it would find
-   for vpn (with the current ASN) as the values dvc and the mini TLB would
-   hold after the hit.  FALSE if the search would miss. */
+/* Return the same mapping without changing the mini TLB or replacement slot. */
 t_bool dtlb_peek (uint32 vpn, uint32 *pte, uint32 *pfn, uint32 *idx)
 {
-int32 p, hi, lo;
+const DTLB_VCACHE *c = dtlb_cached (vpn);
 
-lo = 0;
-hi = DTLB_SIZE - 1;
-do {
-    p = (lo + hi) >> 1;
-    if ((dtlb_asn == dtlb[p].asn) &&
-        (((vpn ^ dtlb[p].tag) & ~((uint32) dtlb[p].gh_mask)) == 0)) {
-        uint32 delta = (vpn - dtlb[p].tag) & dtlb[p].gh_mask;
-
-        *pte = dtlb[p].pte;
-        *pfn = dtlb[p].pfn + delta;
-        *idx = dtlb[p].idx;
-        return TRUE;
-        }
-    if ((dtlb_asn < dtlb[p].asn) ||
-        ((dtlb_asn == dtlb[p].asn) && (vpn < dtlb[p].tag)))
-        hi = p - 1;
-    else lo = p + 1;
+if (c) {
+    *pte = c->pte;
+    *pfn = c->pfn;
+    *idx = c->idx;
     }
-while (lo <= hi);
-return FALSE;
+else {
+    int32 p = dtlb_find (vpn);
+
+    if (p < 0)
+        return FALSE;
+    *pte = dtlb[p].pte;
+    *pfn = dtlb[p].pfn + ((vpn - dtlb[p].tag) & dtlb[p].gh_mask);
+    *idx = dtlb[p].idx;
+    }
+return TRUE;
 }
 
-/* For the JIT: the dtlb_search hit when vpn is not the mini TLB page and
-   the entry allows acc (no exception follows): the same search, the same
-   changes.  FALSE, with nothing changed, if the search misses or the
-   entry does not allow acc. */
-
+/* A denied or missing mapping must leave even the replacement slot alone. */
 t_bool dtlb_jit_refill (uint32 vpn, uint32 acc)
 {
-int32 p, hi, lo;
+DTLB_VCACHE *c = dtlb_cached (vpn);
 
-lo = 0;
-hi = DTLB_SIZE - 1;
-do {
-    p = (lo + hi) >> 1;
-    if ((dtlb_asn == dtlb[p].asn) &&
-        (((vpn ^ dtlb[p].tag) & ~((uint32) dtlb[p].gh_mask)) == 0)) {
-        if (acc & ~dtlb[p].pte)
-            return FALSE;
-        dtlb_hit (p, vpn);
-        return TRUE;
-        }
-    if ((dtlb_asn < dtlb[p].asn) ||
-        ((dtlb_asn == dtlb[p].asn) && (vpn < dtlb[p].tag)))
-        hi = p - 1;
-    else lo = p + 1;
+if (!c) {
+    int32 p = dtlb_find (vpn);
+
+    if (p < 0 || (acc & ~dtlb[p].pte))
+        return FALSE;
+    c = dtlb_remember (vpn, &dtlb[p]);
     }
-while (lo <= hi);
-return FALSE;
+else if (acc & ~c->pte)
+    return FALSE;
+dtlb_use (c);
+return TRUE;
 }
 
 /* Set when something other than a refill changed an entry key (invalidate,

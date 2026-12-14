@@ -10,6 +10,18 @@ Warp adds a fast interpreter and an optional x86-64 JIT to the AlphaServer 1000 
 
 The examples enable the JIT with `set cpu jit` after model selection. The simulator defaults to the interpreter. Warp was developed with GCC on x86-64 Linux. Select `set cpu nojit` when running on a host without native JIT support. Use `show cpu jit` to check the current setting. The DEC 3000 guest clock follows host time by default. To reproduce instruction-based timing, run `ALPHA_M300X_FIXED=1 BIN/alpha DEC3000.ini`.
 
+The AlphaServer 1000 4/266 and DEC 3000 JIT can resume translated blocks
+after an event and chain blocks across instruction pages. Consecutive RAM
+accesses can share a page translation. Inline Mikasa stores still require
+the page to pass the platform's store checks.
+
+On these models, `SET CPU JIT=PAL` also translates common PALcode integer
+instructions and simple physical RAM loads. On DEC 3000 it also translates
+unlocked physical RAM stores. Processor-register operations, PAL returns,
+and accesses to device space use the existing interpreter. PAL translation
+is opt-in because it slowed OpenVMS DCL workloads in testing.
+`SET CPU JIT=NOPAL` selects the standard JIT again.
+
 ## AlphaServer ES40
 
 Select the processor before enabling acceleration. Add these commands before

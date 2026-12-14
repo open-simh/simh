@@ -18359,6 +18359,26 @@ return mikasa_read_fetch_segment (mikasa_rom_fetch_buf, mikasa_rom_fetch_pa,
     mikasa_rom_fetch_size, pa, insn);
 }
 
+/* A translated block may only fetch from a contiguous view of the page.
+   Let ReadI handle a pending capture or a page split between sources. */
+const uint8 *mikasa_pal_fetch_page (t_uint64 page)
+{
+t_uint64 end = page + VA_M_OFF + 1;
+
+if (mikasa_pal_fetch_pending && mikasa_pal_fetch_pa < end &&
+    page < mikasa_pal_fetch_pa + MIKASA_PAL_ROM_SHADOW_SIZE)
+    return NULL;
+if (mikasa_pal_fetch_buf && mikasa_pal_fetch_pa < end &&
+    page < mikasa_pal_fetch_pa + mikasa_pal_fetch_size)
+    return page >= mikasa_pal_fetch_pa && end <= mikasa_pal_fetch_pa + mikasa_pal_fetch_size
+        ? mikasa_pal_fetch_buf + (size_t) (page - mikasa_pal_fetch_pa) : NULL;
+if (mikasa_rom_fetch_buf && mikasa_rom_fetch_pa < end &&
+    page < mikasa_rom_fetch_pa + mikasa_rom_fetch_size)
+    return page >= mikasa_rom_fetch_pa && end <= mikasa_rom_fetch_pa + mikasa_rom_fetch_size
+        ? mikasa_rom_fetch_buf + (size_t) (page - mikasa_rom_fetch_pa) : NULL;
+return (const uint8 *) M + page;
+}
+
 static t_stat mikasa_capture_fetch_segment (uint8 **buf, t_uint64 *base,
     t_uint64 *size, t_uint64 pa, t_uint64 bytes)
 {
