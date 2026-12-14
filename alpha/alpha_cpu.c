@@ -1621,7 +1621,7 @@ typedef struct {
     } JIT_PAGE;
 
 enum { SL_OPR, SL_LDQ_U, SL_LDL, SL_LDQ, SL_LDL_L, SL_LDQ_L, SL_STL, SL_STQ,
-    SL_STQ_U, SL_STL_C, SL_STQ_C, SL_NLU, SL_XFAR, SL_XABS, SL_N };
+    SL_STQ_U, SL_STL_C, SL_STQ_C, SL_NLU, SL_XFAR, SL_XABS, SL_BWX, SL_N };
 
 static uint8 *jit_code = NULL;                          /* the code buffer */
 static uint8 *jit_hot = NULL, *jit_cold = NULL;         /* next free byte */
@@ -1954,6 +1954,26 @@ JIT_STAT (jit_st_cold[0]++);
 return 1;
 }
 
+/* EV6 byte and word accesses use the same permission checks as longwords.
+   Leave device references and unaligned words to the interpreter. */
+static uint32 jit_bwx (t_uint64 ea, uint32 w)
+{
+uint32 op = I_GETOP (w), ra = I_GETRA (w);
+t_bool store = op == OP_STB || op == OP_STW;
+t_bool word = op == OP_LDWU || op == OP_STW;
+t_uint64 pa, mask = word ? M16 : M8;
+uint32 shift;
+
+if ((word && (ea & 1)) || !jit_dpa (ea, store ? cm_wacc : cm_racc, &pa))
+    return 0;
+shift = (uint32) (pa & 7) * 8;
+if (store)
+    M[pa >> 3] = (M[pa >> 3] & ~(mask << shift)) | ((R[ra] & mask) << shift);
+else R[ra] = (M[pa >> 3] >> shift) & mask;
+JIT_STAT (jit_st_cold[store ? 1 : 0]++);
+return 1;
+}
+
 /* Stores (fast_stl, fast_stq, fast_stq_u): n instructions of the run are
    done with this one, rem is the event counter of the chain (r12) before
    them, off is the page offset after it, w its word.  The state is written
@@ -2218,6 +2238,8 @@ switch (op) {
         return jit_opr_ok (op, I_GETIFNC (w));
     case OP_LDA: case OP_LDAH: case OP_LDQ_U: case OP_LDL: case OP_LDQ:
         return TRUE;
+    case OP_LDBU: case OP_LDWU: case OP_STB: case OP_STW:
+        return es40_fast && (arch_mask & AMASK_BWX);
     case OP_BLBC: return w != VMS_IDLE_BLBC;
     case OP_BEQ:  return w != VMS_IDLE_BEQ;
     case OP_BLT: case OP_BLE:
@@ -2262,6 +2284,7 @@ switch (I_GETOP (w)) {
 static t_bool jit_isstore (uint32 w)
 {
 switch (I_GETOP (w)) {
+    case OP_STB: case OP_STW:
     case OP_STL: case OP_STQ: case OP_STQ_U:
     case OP_STL_C: case OP_STQ_C:
         return TRUE;
@@ -2393,6 +2416,7 @@ static void jit_emit_shared (void)
 {
 uint32 i;
 
+jit_slot[SL_BWX] = (void *) jit_bwx;
 jit_slot[SL_OPR] = (void *) jit_opr;
 jit_slot[SL_LDQ_U] = (void *) jit_ldq_u;
 jit_slot[SL_LDL] = (void *) jit_ldl;
@@ -3115,9 +3139,39 @@ x_shift_ri (0, 4, X_RCX, 6);
 x_op_m (1, 0x3B, X_RDX, X_R15, X_RCX, 0, store ? 8 : 0);
 x_jcc_to (XC_NE, miss);
 x_op_m (1, 0x03, X_RAX, X_R15, X_RCX, 0, 16);
-if (store)
-    x_op_m (size == 8, 0x89, X_R8, X_RAX, X_NOIDX, 0, 0);
+if (store) {
+    if (size == 2)
+        x1 (0x66);                                      /* operand size override */
+    x_op_m (size == 8, size == 1 ? 0x88 : 0x89, X_R8, X_RAX, X_NOIDX, 0, 0);
+    }
+else if (size < 4)
+    x_op2_m (0, size == 1 ? 0xB6 : 0xB7, X_RAX, X_RAX, X_NOIDX, 0, 0);
 else x_op_m (1, size == 4 ? 0x63 : 0x8B, X_RAX, X_RAX, X_NOIDX, 0, 0);
+}
+
+static void j_bwx (JIT_BLK *b, uint32 fo, uint32 i, uint32 w)
+{
+uint32 op = I_GETOP (w), ra = I_GETRA (w);
+t_bool store = op == OP_STB || op == OP_STW;
+unsigned char *back;
+
+if (!store && ra == 31)
+    return;
+j_ea (I_GETRB (w), (int32) SEXT_MDSP (I_GETMDSP (w)));
+if (store)
+    xl (X_R8, ra);
+j_ev6_memory (store, (op == OP_STW || op == OP_LDWU) ? 2 : 1, jit_cold);
+if (!store)
+    xs (X_RAX, ra);
+back = jp;
+cold_begin ();
+x_mov_rr (1, X_RDI, X_RAX);
+x_mov_ri32 (X_RSI, w);
+x_call_slot (&jit_slot[SL_BWX]);
+JB2 (0x85, 0xC0);
+x_jcc_to (XC_NE, back);
+j_slow (b, fo, i);
+cold_end ();
 }
 
 /* LDQ_U, LDL, LDQ (rd8, rd4 routines, helper behind them) and LDL_L,
@@ -3335,6 +3389,10 @@ for (i = 0; i < len; i++) {                             /* the instructions */
         }
 
     case OP_MISC:                                       /* barrier: nothing */
+        break;
+
+    case OP_LDBU: case OP_LDWU: case OP_STB: case OP_STW:
+        j_bwx (b, fo, i, w);
         break;
 
     case OP_LDQ_U: case OP_LDL: case OP_LDQ: case OP_LDL_L: case OP_LDQ_L:
