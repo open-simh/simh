@@ -1435,6 +1435,7 @@ typedef struct {
 static FAST_DEC **fdec_tab = NULL;                      /* by physical page */
 static uint32 fdec_ntab = 0;
 static uint32 fdec_used = 0;
+static uint32 fdec_model;                              /* generated memory operations depend on the CPU */
 static const t_uint64 *fdec_m = NULL;                   /* M of fdec_tab */
 
 static void fdec_free_all (void)
@@ -1468,12 +1469,13 @@ static void fdec_check_mem (void)
 {
 uint32 n = (uint32) (((t_uint64) MEMSIZE) >> VA_N_OFF);
 
-if ((fdec_m == M) && (fdec_ntab == n) && ((fdec_tab != NULL) || (n == 0)))
+if ((fdec_model == cpu_model) && (fdec_m == M) && (fdec_ntab == n) && ((fdec_tab != NULL) || (n == 0)))
     return;
 fdec_free_all ();
 free (fdec_tab);
 fdec_tab = NULL;
 fdec_ntab = 0;
+fdec_model = cpu_model;
 fdec_m = M;
 if ((M == NULL) || (n == 0))
     return;
@@ -1650,7 +1652,7 @@ typedef struct {
 static JIT_EPOCH jit_ep;
 static t_bool jit_ep_valid = FALSE;
 static t_bool jit_ep_ok = FALSE;                        /* jit_ep is the epoch of this run of the fast loop */
-static t_bool jit_dc_ok = FALSE;                        /* rows allowed (Mikasa) */
+static t_bool jit_dc_ok = FALSE;                        /* rows allowed */
 static uint8 jit_dirty[JIT_NROWS];                      /* rows made since the flush */
 static uint32 jit_ndirty = 0;
 
@@ -1676,14 +1678,14 @@ static void jit_epoch_now (JIT_EPOCH *e, uint32 spage, uint32 racc, uint32 wacc)
 {
 t_uint64 qlo = 0, qhi = 0;
 
-e->dcok = ((cpu_model == ALPHA_MODEL_MIKASA_4_266) ||
+e->dcok = es40_fast || (((cpu_model == ALPHA_MODEL_MIKASA_4_266) ||
     (cpu_model == ALPHA_PLATFORM_M300X)) &&
     (d_mini_tlb.asn == 0) && (d_mini_tlb.idx == 0) &&
-    (d_mini_tlb.gh_mask == 0);
+    (d_mini_tlb.gh_mask == 0));
 e->qgen = 0;
 if (!e->dcok)
     e->qmode = 0;
-else if (cpu_model == ALPHA_PLATFORM_M300X)             /* no store hooks: all quiet */
+else if (es40_fast || cpu_model == ALPHA_PLATFORM_M300X) /* no store hooks */
     e->qmode = 1;
 else e->qmode = mikasa_store_quiet_state (spage, &qlo, &qhi, &e->qgen);
 e->qlo = qlo;
@@ -1777,7 +1779,7 @@ jit_rows_flush ();
    (the data mini TLB has it).  The row says what dtlb_peek finds, only if
    that agrees with the mini TLB. */
 
-static void jit_row_fill (t_uint64 ea)
+static void jit_legacy_row_fill (t_uint64 ea)
 {
 uint32 vpn = VA_GETVPN (ea), pte, pfn, idx, ri = (uint32) ((ea >> VA_N_OFF) & (JIT_NROWS - 1));
 t_uint64 pa_page;
@@ -1865,8 +1867,28 @@ static t_bool jit_dpa (t_uint64 ea, uint32 acc, t_uint64 *pa)
 {
 uint32 vpn, sx;
 
-if (fast_dpa_mapped (ea, acc, dtlb_spage, pa))
+if (es40_fast) {
+    t_uint64 page = ea >> VA_N_OFF;
+    uint32 ri = (uint32) page & (JIT_NROWS - 1), rights;
+    JIT_ROW *row = &jit_ctx.row[ri];
+
+    if (!ev6_ram_page (ea, acc, pa, &rights))
+        return FALSE;
+    /* EV6 has no visible mini TLB replacement pointer. The DTB generation
+       covers both data pipes, ASN, address width and superpage enables. */
+    if (jit_ndirty == JIT_NROWS)
+        jit_rows_flush ();
+    jit_dirty[jit_ndirty++] = (uint8) ri;
+    row->rtag = !(cm_racc & ~rights) && (jit_flags & JF_LD) ? page : M64;
+    row->wtag = !(cm_wacc & ~rights) && (jit_flags & JF_ST) ? page : M64;
+    row->bias = (t_uint64) (uintptr_t) M + *pa - ea;
+    JIT_STAT (jit_st_cold[2]++);
     return TRUE;
+    }
+if (fast_dpa_mapped (ea, acc, dtlb_spage, pa)) {
+    jit_legacy_row_fill (ea);
+    return TRUE;
+    }
 vpn = VA_GETVPN (ea);
 sx = VA_GETSEXT (ea);
 if ((vpn == d_mini_tlb.tag) ||                          /* access, not memory */
@@ -1875,7 +1897,10 @@ if ((vpn == d_mini_tlb.tag) ||                          /* access, not memory */
     ((dtlb_spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)) ||
     !dtlb_jit_refill (vpn, acc))
     return FALSE;
-return fast_dpa_mapped (ea, acc, dtlb_spage, pa);
+if (!fast_dpa_mapped (ea, acc, dtlb_spage, pa))
+    return FALSE;
+jit_legacy_row_fill (ea);
+return TRUE;
 }
 
 static uint32 jit_ldq_u (t_uint64 ea, uint32 ra)        /* fast_ldq_u */
@@ -1887,7 +1912,6 @@ if (!jit_dpa (ea, cm_racc, &pa)) {
     JIT_STAT (jit_ld_why (ea));
     return 0;
     }
-jit_row_fill (ea);
 R[ra] = M[pa >> 3];
 JIT_STAT (jit_st_cold[0]++);
 return 1;
@@ -1906,7 +1930,6 @@ if (!jit_dpa (ea, cm_racc, &pa)) {
     JIT_STAT (jit_ld_why (ea));
     return 0;
     }
-jit_row_fill (ea);
 dat = (pa & 4)? ((M[pa >> 3] >> 32) & M32): (M[pa >> 3] & M32);
 R[ra] = SEXT_L_Q (dat);
 JIT_STAT (jit_st_cold[0]++);
@@ -1926,7 +1949,6 @@ if (!jit_dpa (ea, cm_racc, &pa)) {
     JIT_STAT (jit_ld_why (ea));
     return 0;
     }
-jit_row_fill (ea);
 R[ra] = M[pa >> 3];
 JIT_STAT (jit_st_cold[0]++);
 return 1;
@@ -1976,7 +1998,6 @@ t_uint64 pa, dat;
 ea = ea & M64;
 if ((ea & 3) || !jit_dpa (ea, cm_wacc, &pa))
     return 0;
-jit_row_fill (ea);
 dat = R[ra] & M32;
 if (pa & 4) M[pa >> 3] = (M[pa >> 3] & M32) | (dat << 32);
 else M[pa >> 3] = (M[pa >> 3] & ~((t_uint64) M32)) | dat;
@@ -1992,7 +2013,6 @@ t_uint64 pa, dat;
 ea = ea & M64;
 if ((ea & 7) || !jit_dpa (ea, cm_wacc, &pa))
     return 0;
-jit_row_fill (ea);
 dat = R[ra];
 M[pa >> 3] = dat;
 JIT_STAT (jit_st_cold[1]++);
@@ -2007,7 +2027,6 @@ t_uint64 pa, dat;
 ea = (ea & M64) & ~7;
 if (!jit_dpa (ea, cm_wacc, &pa))
     return 0;
-jit_row_fill (ea);
 dat = R[ra];
 M[pa >> 3] = dat;
 JIT_STAT (jit_st_cold[1]++);
@@ -2101,14 +2120,14 @@ uint32 ppn, np_ir;
 JIT_PAGE *pg;
 const uint8 *ent;
 
-if ((fint <= 0) || !mikasa_boot_fetch_plain || jit_flush_pending) {
+if ((fint <= 0) || (!es40_fast && !mikasa_boot_fetch_plain) || jit_flush_pending) {
     JIT_STAT (jit_st_xf[3]++);
     return nx;
     }
 if (IFC_HIT (target) && (ifc.mem != NULL)) {
     JIT_STAT (jit_st_xf[4]++);
     }
-else if (itlb_xfer_page (target)) {
+else if (!es40_fast && itlb_xfer_page (target)) {
     JIT_STAT (jit_st_xf[5]++);
     }
 else {
@@ -3081,6 +3100,26 @@ static void j_slow (JIT_BLK *b, uint32 fo, uint32 i)
 j_exit (i, fo + 4 * i, i != 0, (i != 0)? b->w[i - 1]: 0, FALSE, 0, JIT_SLOW);
 }
 
+/* EV6 uses a full-width page key. Only validated RAM pages get a tag.
+   Leave the effective address intact on a miss for the cold helper. */
+static void j_ev6_memory (t_bool store, uint32 size, unsigned char *miss)
+{
+if (size > 1) {
+    JB2 (0xA8, size - 1);                               /* test al, alignment mask */
+    x_jcc_to (XC_NE, miss);
+    }
+x_mov_rr (1, X_RDX, X_RAX);
+x_shift_ri (1, 5, X_RDX, VA_N_OFF);
+JB3 (0x0F, 0xB6, 0xCA);                                 /* movzx ecx, dl */
+x_shift_ri (0, 4, X_RCX, 6);
+x_op_m (1, 0x3B, X_RDX, X_R15, X_RCX, 0, store ? 8 : 0);
+x_jcc_to (XC_NE, miss);
+x_op_m (1, 0x03, X_RAX, X_R15, X_RCX, 0, 16);
+if (store)
+    x_op_m (size == 8, 0x89, X_R8, X_RAX, X_NOIDX, 0, 0);
+else x_op_m (1, size == 4 ? 0x63 : 0x8B, X_RAX, X_RAX, X_NOIDX, 0, 0);
+}
+
 /* LDQ_U, LDL, LDQ (rd8, rd4 routines, helper behind them) and LDL_L,
    LDQ_L (helper only). */
 
@@ -3108,12 +3147,18 @@ if ((op == OP_LDL_L) || (op == OP_LDQ_L)) {
     cold_end ();
     return;
     }
-x_call_to ((op == OP_LDL)? jit_rd4: jit_rd8);
-jc = x_jcc32 (XC_B);                                    /* CF: not inline */
+jc = NULL;
+if (es40_fast)
+    j_ev6_memory (FALSE, op == OP_LDL ? 4 : 8, jit_cold);
+else {
+    x_call_to ((op == OP_LDL)? jit_rd4: jit_rd8);
+    jc = x_jcc32 (XC_B);                                /* CF: not inline */
+    }
 xs (X_RAX, ra);
 back = jp;
 cold_begin ();
-x_patch32 (jc, jp);
+if (jc)
+    x_patch32 (jc, jp);
 x_mov_rr (1, X_RDI, X_RAX);
 x_mov_ri32 (X_RSI, ra);
 x_call_slot (slot);
@@ -3143,11 +3188,16 @@ if (op == OP_STQ_U)
     x_alu_ri (1, XA_AND, X_RAX, -8);
 if (!locked) {
     xl (X_R8, ra);
-    x_call_to ((op == OP_STL)? jit_wr4: jit_wr8);
-    jc = x_jcc32 (XC_B);                                /* CF: not inline */
+    if (es40_fast)
+        j_ev6_memory (TRUE, op == OP_STL ? 4 : 8, jit_cold);
+    else {
+        x_call_to ((op == OP_STL)? jit_wr4: jit_wr8);
+        jc = x_jcc32 (XC_B);                            /* CF: not inline */
+        }
     back = jp;
     cold_begin ();
-    x_patch32 (jc, jp);
+    if (jc)
+        x_patch32 (jc, jp);
     }
 x_mov_rr (1, X_RDI, X_RAX);                             /* the helper */
 x_mov_ri32 (X_RSI, ra);
@@ -3828,7 +3878,7 @@ is_mikasa = (cpu_model == ALPHA_PLATFORM_MIKASA);
 stop_check = (cpu_astop != 0) || (sim_brk_summ != 0);   /* set only by SCP */
 alpha_pcc_update_add ();                                /* SCP may have changed it */
 fast_loop_ok = !slow_trace && !stop_check;
-es40_fast = cpu_model == ALPHA_PLATFORM_ES40 && fast_loop_ok && alpha_fast_cache && !cpu_jit;
+es40_fast = cpu_model == ALPHA_PLATFORM_ES40 && fast_loop_ok && alpha_fast_cache;
 
 intr_summ = pal_eval_intr (1);                          /* eval interrupts */
 
