@@ -1552,6 +1552,7 @@ typedef struct {
     const uint8         *fmem;                          /* fmem */
     uint32              moved;                          /* went on in another page: */
     uint32              nlu_any;                        /* not Mikasa: a search cache hit always moves dtlb_nlu */
+    t_uint64            pal_limit;                      /* physical RAM size, zero outside PALmode */
     } JIT_STATE;                                        /* pcbase, vpage, fmem are its */
 
 /* Data cache of the translated code: one row per virtual page the
@@ -1725,8 +1726,14 @@ static void jit_epoch_check (uint32 spage, uint32 racc, uint32 wacc)
 JIT_EPOCH e;
 
 jit_st.nlu_any = (cpu_model != ALPHA_MODEL_MIKASA_4_266);
-jit_epoch_now (&e, spage, racc, wacc);
 JIT_STAT (jit_st_ep[0]++);
+/* Short PAL runs often resume after a single IPR access. EV6 has no
+   store hooks, and its DTB generation covers both ASNs and VA width.
+   Changes to the model or backing RAM reset the translation cache. */
+if (es40_fast && jit_ep_valid && jit_ep.gen == dtlb_gen &&
+    jit_ep.racc == racc && jit_ep.wacc == wacc && jit_ep.spage == spage)
+    return;
+jit_epoch_now (&e, spage, racc, wacc);
 if (jit_ep_valid && jit_epoch_same (&jit_ep, &e))
     return;
 #if defined (ALPHA_JIT_STATS)
@@ -2221,7 +2228,9 @@ static inline JIT_XRET jit_xfer (t_uint64 target, uint32 rem)
 {
 JIT_XRET nx = { NULL, NULL };
 
-if (((int32) rem <= 0) || (!es40_fast && !mikasa_boot_fetch_plain) || jit_flush_pending) {
+/* PAL instruction addresses are physical. A page crossing must never
+   populate or use a virtual instruction cache entry. */
+if (((int32) rem <= 0) || pal_mode || (!es40_fast && !mikasa_boot_fetch_plain) || jit_flush_pending) {
     JIT_STAT (jit_st_xf[3]++);
     return nx;
     }
@@ -2296,6 +2305,8 @@ static t_bool jit_can (uint32 w)
 uint32 op = I_GETOP (w);
 
 switch (op) {
+    case OP_PAL1B: case OP_PAL1F:                       /* physical HW_LD/ST without locks */
+        return es40_fast && pal_mode && !(w & 0xE000);
     case OP_IMUL:                                       /* /V variants may trap */
         return es40_fast && jit_opr_ok (op, I_GETIFNC (w));
     case OP_IALU: case OP_ILOG: case OP_ISHFT:
@@ -2348,6 +2359,7 @@ switch (I_GETOP (w)) {
 static t_bool jit_isstore (uint32 w)
 {
 switch (I_GETOP (w)) {
+    case OP_PAL1F:
     case OP_STB: case OP_STW:
     case OP_STL: case OP_STQ: case OP_STQ_U:
     case OP_STL_C: case OP_STQ_C:
@@ -3247,6 +3259,34 @@ else if (size < 4)
 else x_op_m (1, size == 4 ? 0x63 : 0x8B, X_RAX, X_RAX, X_NOIDX, 0, 0);
 }
 
+/* Only EV6 type 0 accesses are eligible. HW_LD/ST align down. The
+   same physical code can also be mapped outside PALmode, so check the
+   current limit before every access. Leave I/O, high address bits and
+   privilege checks to ev6_hw_instruction with the instruction unexecuted. */
+static void j_ev6_physical (JIT_BLK *b, uint32 fo, uint32 i, uint32 w)
+{
+uint32 ra = I_GETRA (w);
+t_bool quad = (w & 0x1000) != 0;
+int32 disp = (int32) ((w & 0xFFF) ^ 0x800) - 0x800;
+
+j_ea (I_GETRB (w), disp);
+x_alu_ri (1, XA_AND, X_RAX, quad ? -8 : -4);
+x_op_m (1, 0x3B, X_RAX, X_R15, X_NOIDX, 0, JS (pal_limit));
+x_jcc_to (XC_AE, jit_cold);
+cold_begin ();
+j_slow (b, fo, i);
+cold_end ();
+x_mov_ri64 (X_RDX, (unsigned long long) (uintptr_t) M);
+if (I_GETOP (w) == OP_PAL1F) {
+    xl (X_R8, ra);
+    x_op_m (quad, 0x89, X_R8, X_RDX, X_RAX, 0, 0);
+    }
+else if (ra != 31) {
+    x_op_m (1, quad ? 0x8B : 0x63, X_RAX, X_RDX, X_RAX, 0, 0);
+    xs (X_RAX, ra);
+    }
+}
+
 static void j_bwx (JIT_BLK *b, uint32 fo, uint32 i, uint32 w)
 {
 uint32 op = I_GETOP (w), ra = I_GETRA (w);
@@ -3518,6 +3558,10 @@ for (i = 0; i < len; i++) {                             /* the instructions */
 
     case OP_LDBU: case OP_LDWU: case OP_STB: case OP_STW:
         j_bwx (b, fo, i, w);
+        break;
+
+    case OP_PAL1B: case OP_PAL1F:
+        j_ev6_physical (b, fo, i, w);
         break;
 
     case OP_LDQ_U: case OP_LDL: case OP_LDQ: case OP_LDL_L: case OP_LDQ_L:
@@ -4122,11 +4166,12 @@ while (reason == 0) {
    memory through fast_dpa, the integer branches, JMP, JSR and RET) with
    PC, the event counter and the PCC in registers.  It is entered only in
    the state where the loop head above has nothing to do for them: no
-   PALmode, no pending interrupt, no trace, debug, breakpoint or
-   pre-instruction hook, and PC on the fast fetch page or a checked EV6
-   page transfer. The platform must allow fast MMU access and have data
-   mapping enabled. The loop keeps
-   dtlb_spage, cm_racc and cm_wacc in registers.  Each instruction is checked before it
+   pending interrupt, trace, debug, breakpoint or pre-instruction hook.
+   EV6 PALcode uses physical instruction pages with mapped data accesses.
+   Other execution uses the fast fetch page or a checked EV6 transfer.
+   The platform must allow fast MMU access and have data mapping enabled.
+   The loop keeps dtlb_spage, cm_racc and cm_wacc in registers.
+   Each instruction is checked before it
    changes anything; one it cannot run whole (other opcode, unaligned or
    slow access, idle branch, page change) leaves the loop untouched and
    runs below as before.  The only call is mikasa_mem_write after a store:
@@ -4144,9 +4189,10 @@ while (reason == 0) {
    the end of every instruction.  Other compilers skip the fast loop. */
 
 #if defined (__GNUC__) && defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-    if (alpha_fast_cache && fast_loop_ok && !pal_mode && (intr_summ == 0) &&
+    if (alpha_fast_cache && fast_loop_ok && (intr_summ == 0) &&
         FAST_MMU_OK && dmapen &&
-        (es40_fast || (PC >> VA_N_OFF) == ifc_fast_vpage)) {
+        (pal_mode ? (es40_fast && cpu_jit && PC < MEMSIZE) :
+         (es40_fast || (PC >> VA_N_OFF) == ifc_fast_vpage))) {
 
 /* Integer operate functions the loop runs, by group (not the /V ones,
    which may trap). */
@@ -4208,6 +4254,13 @@ while (reason == 0) {
         jit_ep_ok = FALSE;                              /* a run of the fast loop */
 #endif
 
+        /* EV6 has already switched the shadow registers in R. Keep
+           physical instruction fetches independent of the ITB cache. */
+        if (pal_mode) {
+            fvpage = fpc >> VA_N_OFF;
+            fmoff = (uintptr_t) fvpage << VA_N_OFF;
+            fmem = (const uint8 *) M + fmoff;
+            }
         /* After an event or HW_RET the first EV6 instruction may already
            cross a page. Use the usual checked fetch immediately, otherwise
            short sequences can miss the fast page on every trip. */
@@ -4445,6 +4498,7 @@ while (reason == 0) {
         jit_st.pcc0 = fpcc;
         jit_st.pccadd = fpcc_add;
         jit_st.fint0 = fint;
+        jit_st.pal_limit = pal_mode ? MEMSIZE : 0;
         jit_st.spage = fspage;
         jit_st.racc = fracc;
         jit_st.wacc = fwacc;
@@ -4649,6 +4703,8 @@ while (reason == 0) {
         FAST_NEXT_H;
 
     fast_newpage:                                       /* fpc is not on the fast page */
+        if (pal_mode)
+            goto fast_exit_top;                         /* select the next physical page */
         /* The main loop does this for the first instruction on another
            page: it counts the instruction, fetches it with ReadI, which
            translates the page and makes it the fetch cache page, and takes
