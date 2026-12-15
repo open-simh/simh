@@ -147,7 +147,7 @@ extern t_uint64 *ifc_fast_mem;
    change, and the search result depends only on them and dtlb_asn, so a
    valid entry gives what the search would give. */
 
-#define DVC_SIZE                64                      /* power of 2 */
+#define DVC_SIZE                256                     /* power of 2 */
 
 typedef struct {
     t_uint64                    gen;                    /* dtlb_gen; 0 = empty */

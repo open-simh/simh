@@ -2931,7 +2931,7 @@ ${BIN}DEC3000.ini : DEC3000.ini
 	${MKDIRBIN}
 	-cp DEC3000.ini ${BIN}DEC3000.ini
 
-${BIN}alpha${EXE} : ${ALPHA} ${SIM} ${SCSI} ${SIMHD}/sim_scsi.h ${ALPHAD}/alpha_m300x_tcds.h ${ALPHAD}/alpha_m300x_lance.h ${ALPHAD}/alpha_mikasa_pal_layout.h ${ALPHAD}/alpha_jit_x64.h ${ALPHAD}/alpha_mikasa_eisa.h ${ALPHAD}/alpha_mikasa_eth.h ${ALPHAD}/alpha_mikasa_keyboard.h ${ALPHAD}/alpha_mikasa_mouse.h makefile
+${BIN}alpha${EXE} : ${ALPHA} ${SIM} ${SCSI} ${SIMHD}/sim_scsi.h ${ALPHAD}/alpha_m300x_tcds.h ${ALPHAD}/alpha_m300x_lance.h ${ALPHAD}/alpha_mikasa_pal_layout.h ${ALPHAD}/alpha_ev5_defs.h ${ALPHAD}/alpha_jit_x64.h ${ALPHAD}/alpha_mikasa_eisa.h ${ALPHAD}/alpha_mikasa_eth.h ${ALPHAD}/alpha_mikasa_keyboard.h ${ALPHAD}/alpha_mikasa_mouse.h makefile
 	${MKDIRBIN}
 	${CC} ${ALPHA} ${SIM} ${SCSI} ${ALPHA_OPT} ${CC_OUTSPEC} ${LDFLAGS}
 ifneq (,$(call find_test,${ALPHAD},alpha))
