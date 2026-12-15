@@ -38802,7 +38802,7 @@ return TRUE;
 static void mikasa_note_sysboot_nonpaged_pool_line (const char *line,
     const char *tag, t_bool is_next)
 {
-char *hit = strstr (line, tag);
+const char *hit = strstr (line, tag);
 char *endp = NULL;
 unsigned long val;
 t_uint64 observed;
