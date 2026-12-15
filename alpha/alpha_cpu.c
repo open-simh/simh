@@ -1595,6 +1595,8 @@ extern t_bool dtlb_peek (uint32 vpn, uint32 *pte, uint32 *pfn, uint32 *idx);
 extern t_bool dtlb_jit_refill (uint32 vpn, uint32 acc);
 extern uint32 mikasa_store_quiet_state (uint32 spage, t_uint64 *lo, t_uint64 *hi,
     t_uint64 *gen);
+extern t_bool mikasa_store_quiet_matches (uint32 spage, uint32 mode,
+    t_uint64 lo, t_uint64 hi, t_uint64 gen);
 extern t_bool mikasa_store_page_quiet (uint32 mode, t_uint64 pa, t_uint64 lo,
     t_uint64 hi);
 
@@ -1699,16 +1701,19 @@ else {
 jit_ndirty = 0;
 }
 
+static inline t_bool jit_legacy_rows_allowed (void)
+{
+return ((cpu_model == ALPHA_MODEL_MIKASA_4_266) || (cpu_model == ALPHA_PLATFORM_M300X)) &&
+    (d_mini_tlb.asn == 0) && (d_mini_tlb.idx == 0) && (d_mini_tlb.gh_mask == 0);
+}
+
 /* The epoch now, and whether it is the one the rows were made in. */
 
 static void jit_epoch_now (JIT_EPOCH *e, uint32 spage, uint32 racc, uint32 wacc)
 {
 t_uint64 qlo = 0, qhi = 0;
 
-e->dcok = es40_fast || (((cpu_model == ALPHA_MODEL_MIKASA_4_266) ||
-    (cpu_model == ALPHA_PLATFORM_M300X)) &&
-    (d_mini_tlb.asn == 0) && (d_mini_tlb.idx == 0) &&
-    (d_mini_tlb.gh_mask == 0));
+e->dcok = es40_fast || jit_legacy_rows_allowed ();
 e->qgen = 0;
 if (!e->dcok)
     e->qmode = 0;
@@ -1726,12 +1731,19 @@ e->m = (const void *) M;
 e->msz = (t_uint64) MEMSIZE;
 }
 
-static t_bool jit_epoch_same (const JIT_EPOCH *a, const JIT_EPOCH *b)
+/* Check the live legacy state without rebuilding the epoch on a hit. */
+static t_bool jit_legacy_epoch_matches (uint32 spage, uint32 racc, uint32 wacc)
 {
-return (a->gen == b->gen) && (a->asn == b->asn) && (a->spage == b->spage) &&
-    (a->racc == b->racc) && (a->wacc == b->wacc) && (a->dcok == b->dcok) &&
-    (a->qmode == b->qmode) && (a->qgen == b->qgen) && (a->qlo == b->qlo) && (a->qhi == b->qhi) &&
-    (a->m == b->m) && (a->msz == b->msz);
+if (!jit_ep_valid || jit_ep.gen != dtlb_gen || jit_ep.asn != dtlb_asn ||
+    jit_ep.spage != spage || jit_ep.racc != racc || jit_ep.wacc != wacc ||
+    jit_ep.m != M || jit_ep.msz != MEMSIZE || jit_ep.dcok != jit_legacy_rows_allowed ())
+    return FALSE;
+if (!jit_ep.dcok)
+    return jit_ep.qmode == 0;
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return jit_ep.qmode == 1;
+return mikasa_store_quiet_matches (spage, jit_ep.qmode,
+    jit_ep.qlo, jit_ep.qhi, jit_ep.qgen);
 }
 
 /* Called before the fast loop enters translated code. */
@@ -1745,12 +1757,14 @@ JIT_STAT (jit_st_ep[0]++);
 /* Short PAL runs often resume after a single IPR access. EV6 has no
    store hooks, and its DTB generation covers both ASNs and VA width.
    Changes to the model or backing RAM reset the translation cache. */
-if (es40_fast && jit_ep_valid && jit_ep.gen == dtlb_gen &&
-    jit_ep.racc == racc && jit_ep.wacc == wacc && jit_ep.spage == spage)
+if (es40_fast) {
+    if (jit_ep_valid && jit_ep.gen == dtlb_gen && jit_ep.racc == racc &&
+        jit_ep.wacc == wacc && jit_ep.spage == spage)
+        return;
+    }
+else if (jit_legacy_epoch_matches (spage, racc, wacc))
     return;
 jit_epoch_now (&e, spage, racc, wacc);
-if (jit_ep_valid && jit_epoch_same (&jit_ep, &e))
-    return;
 #if defined (ALPHA_JIT_STATS)
 jit_st_ep[1]++;
 if (!jit_ep_valid) jit_st_ep[2]++;
@@ -1777,10 +1791,7 @@ jit_dc_ok = e.dcok;
 
 static t_bool jit_epoch_changed (void)
 {
-JIT_EPOCH e;
-
-jit_epoch_now (&e, jit_ep.spage, jit_ep.racc, jit_ep.wacc);
-return !jit_ep_valid || !jit_epoch_same (&jit_ep, &e);
+return !jit_legacy_epoch_matches (jit_ep.spage, jit_ep.racc, jit_ep.wacc);
 }
 
 /* Drop all translations (called by fdec_free_all). */
@@ -2227,6 +2238,21 @@ if (((uintptr_t) nmem < (uintptr_t) M) || (noff & VA_M_OFF) ||
     }
 ppn = (uint32) (noff >> VA_N_OFF);
 pg = jit_tab[ppn];
+if (legacy_hit) {
+    JIT_LEGACY_FETCH *cache = &jit_legacy_fetch[ifc.vpage & (JIT_LEGACY_PAGES - 1)];
+
+    cache->cgen = itlb_cgen;
+    cache->vpage = ifc.vpage;
+    cache->pbase = ifc.pbase;
+    cache->mem = ifc.mem;
+    cache->page = pg;
+    cache->cm = ifc.cm;
+    cache->eacc = ifc.eacc;
+    cache->spage = ifc.spage;
+    cache->pte = i_mini_tlb.pte;
+    cache->pfn = i_mini_tlb.pfn;
+    cache->nlu = itlb_nlu;
+    }
 if (pg == NULL || fdec_tab[ppn] == NULL ||
     (ent = pg->ent[(((uint32) target) & (VA_M_OFF & ~3)) >> 2]) == NULL) {
     JIT_STAT (jit_st_xf[2]++);
@@ -2241,21 +2267,6 @@ if (es40_fast) {
     cache->page = pg;
     }
 else {
-    if (legacy_hit) {
-        JIT_LEGACY_FETCH *cache = &jit_legacy_fetch[ifc.vpage & (JIT_LEGACY_PAGES - 1)];
-
-        cache->cgen = itlb_cgen;
-        cache->vpage = ifc.vpage;
-        cache->pbase = ifc.pbase;
-        cache->mem = ifc.mem;
-        cache->page = pg;
-        cache->cm = ifc.cm;
-        cache->eacc = ifc.eacc;
-        cache->spage = ifc.spage;
-        cache->pte = i_mini_tlb.pte;
-        cache->pfn = i_mini_tlb.pfn;
-        cache->nlu = itlb_nlu;
-        }
     ifc_fast_mem = ifc.mem;
     ifc_fast_vpage = ifc.vpage;
     jit_st.pclow = target & 3;
@@ -2270,7 +2281,7 @@ return nx;
 /* EV6 transfers within a chain need only the new code base and the entry
    point. The page cannot be remapped within a chain. Publish the final
    fetch page once on return to the interpreter. */
-static inline JIT_XRET jit_xfer (t_uint64 target, uint32 rem)
+static inline __attribute__ ((always_inline)) JIT_XRET jit_xfer (t_uint64 target, uint32 rem)
 {
 JIT_XRET nx = { NULL, NULL };
 
@@ -2307,25 +2318,36 @@ else {
     if (cache->cgen == itlb_cgen && cache->vpage == page &&
         cache->cm == itlb_cm && cache->eacc == cm_eacc &&
         cache->spage == itlb_spage && vpn != i_mini_tlb.tag) {
-        nx.entry = cache->page->ent[(((uint32) target) & (VA_M_OFF & ~3)) >> 2];
-        if (nx.entry != NULL) {
-            JIT_STAT (jit_st_xf[5]++);
-            ifc.vpage = page;
-            ifc.pbase = cache->pbase;
-            ifc.mem = cache->mem;
-            ifc.gen = itlb_select_xfer (vpn, cache->pte, cache->pfn, cache->nlu);
-            ifc.cm = cache->cm;
-            ifc.eacc = cache->eacc;
-            ifc.spage = cache->spage;
-            ifc.tag = vpn;
-            ifc.kind = TRANS_I_TLB;
-            ifc_fast_mem = cache->mem;
-            ifc_fast_vpage = page;
-            jit_st.pclow = target & 3;
-            jit_st.vpage = page;
-            jit_st.fmem = nx.fmem = (const uint8 *) cache->mem;
-            goto chain;
+        JIT_PAGE *pg = cache->page;
+
+        if (pg == NULL)                                 /* may have been allocated since the lookup */
+            cache->page = pg = jit_tab[cache->pbase >> VA_N_OFF];
+        if (pg != NULL)
+            nx.entry = pg->ent[(((uint32) target) & (VA_M_OFF & ~3)) >> 2];
+
+        /* The fetch is valid even when there is no native block. Publish
+           it once so the fast loop can resume at the target. */
+        JIT_STAT (jit_st_xf[5]++);
+        ifc.vpage = page;
+        ifc.pbase = cache->pbase;
+        ifc.mem = cache->mem;
+        ifc.gen = itlb_select_xfer (vpn, cache->pte, cache->pfn, cache->nlu);
+        ifc.cm = cache->cm;
+        ifc.eacc = cache->eacc;
+        ifc.spage = cache->spage;
+        ifc.tag = vpn;
+        ifc.kind = TRANS_I_TLB;
+        if (nx.entry == NULL) {
+            IFC_FAST_INVALIDATE ();
+            JIT_STAT (jit_st_xf[2]++);
+            return nx;
             }
+        ifc_fast_mem = cache->mem;
+        ifc_fast_vpage = page;
+        jit_st.pclow = target & 3;
+        jit_st.vpage = page;
+        jit_st.fmem = nx.fmem = (const uint8 *) cache->mem;
+        goto chain;
         }
     }
 nx = jit_xfer_lookup (target, rem);
@@ -2344,9 +2366,13 @@ static JIT_XRET jit_xfer_far (uint32 off, int32 rel, uint32 rem)
 return jit_xfer ((jit_st.pcbase + off + (t_uint64) (t_int64) rel) & M64, rem);
 }
 
-static JIT_XRET jit_xfer_abs (uint32 rem)
+static JIT_XRET jit_xfer_abs (t_uint64 target, uint32 rem)
 {
-return jit_xfer (jit_st.abs, rem);
+JIT_XRET nx = jit_xfer (target, rem);
+
+if (nx.entry == NULL)
+    jit_st.abs = target;
+return nx;
 }
 
 /* Operate functions from FAST_*_FNCS and non-trapping multiplies. */
@@ -3877,29 +3903,31 @@ for (i = 0; i < len; i++) {                             /* the instructions */
             }
         x_alu_ri (1, XA_AND, X_RDX, -4);
         x_op_m (1, 0x0B, X_RDX, X_R15, X_NOIDX, 0, JS (pclow));    /* | PC & 3 */
-        x_op_m (1, 0x89, X_RDX, X_R15, X_NOIDX, 0, JS (abs));
         j_pcq (fo + 4 * i);
         x_alu_ri (0, XA_SUB, X_R12, (int) (i + 1));
         x_mov_rr (1, X_RAX, X_RDX);                     /* same page? */
         x_op_m (1, 0x33, X_RAX, X_R15, X_NOIDX, 0, JS (pcbase));
         x_shift_ri (1, 5, X_RAX, VA_N_OFF);
         far = x_jcc32 (XC_NE);
-        x_alu_ri (0, XA_AND, X_RDX, (int) (VA_M_OFF & ~3));
+        x_mov_rr (0, X_RAX, X_RDX);                     /* keep the target for a miss */
+        x_alu_ri (0, XA_AND, X_RAX, (int) (VA_M_OFF & ~3));
         x_mov_ri64 (X_RCX, (unsigned long long) (uintptr_t) &pg->ent[0]);
-        x_op_m (1, 0x8B, X_RCX, X_RCX, X_RDX, 1, 0);    /* rcx = ent[off >> 2] */
+        x_op_m (1, 0x8B, X_RCX, X_RCX, X_RAX, 1, 0);    /* rcx = ent[off >> 2] */
         x_rr (1, 0x85, X_RCX, X_RCX);
         none = x_jcc32 (XC_E);
         x_jmp_r (X_RCX);
         cold_begin ();
         x_patch32 (far, jp);                            /* another page: as j_xfar */
-        x_mov_rr (0, X_RDI, X_R12);
+        x_mov_rr (1, X_RDI, X_RDX);
+        x_mov_rr (0, X_RSI, X_R12);
         x_call_slot (&jit_slot[SL_XABS]);
         JB3 (0x48, 0x85, 0xC0);                         /* test rax, rax */
         nox = x_jcc32 (XC_E);
         x_mov_rr (1, X_RBP, X_RDX);
         x_jmp_r (X_RAX);
-        x_patch32 (nox, jp);
         x_patch32 (none, jp);
+        x_op_m (1, 0x89, X_RDX, X_R15, X_NOIDX, 0, JS (abs));
+        x_patch32 (nox, jp);
         x_mov_ri32 (X_RSI, fo + 4 * i + 4);
         x_jmp_to (jit_xw[JIT_ABS]);
         cold_end ();

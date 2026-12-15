@@ -37919,16 +37919,8 @@ mikasa_mem_write_hooks (pa, dat, lnt);
    same state as mikasa_mem_write, so the JIT keeps the answer only while
    these values do not change. */
 
-uint32 mikasa_store_quiet_state (uint32 spage, t_uint64 *lo, t_uint64 *hi,
-    t_uint64 *gen)
+static inline uint32 mikasa_store_quiet_mode (uint32 spage)
 {
-if (!mikasa_mmu_fast || mikasa_icache_tracking_failed)
-    return 0;
-if (mikasa_memw_win_map == NULL)
-    mikasa_memw_win_map_build ();
-*lo = mikasa_boot_image_pa;
-*hi = mikasa_boot_image_pa + mikasa_boot_reserved_size;
-*gen = mikasa_boot_icache_gen;
 if (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_HANDOFF)
     return 2;
 if (mikasa_boot_state != MIKASA_BOOT_STATE_SYSBOOT_RUNNING)
@@ -37951,6 +37943,30 @@ if (!mikasa_hwrpb_repair_active) {                      /* event dispatch */
         return 0;
     }
 return 3;
+}
+
+uint32 mikasa_store_quiet_state (uint32 spage, t_uint64 *lo, t_uint64 *hi,
+    t_uint64 *gen)
+{
+if (!mikasa_mmu_fast || mikasa_icache_tracking_failed)
+    return 0;
+if (mikasa_memw_win_map == NULL)
+    mikasa_memw_win_map_build ();
+*lo = mikasa_boot_image_pa;
+*hi = mikasa_boot_image_pa + mikasa_boot_reserved_size;
+*gen = mikasa_boot_icache_gen;
+return mikasa_store_quiet_mode (spage);
+}
+
+t_bool mikasa_store_quiet_matches (uint32 spage, uint32 mode,
+    t_uint64 lo, t_uint64 hi, t_uint64 gen)
+{
+if (!mikasa_mmu_fast || mikasa_icache_tracking_failed)
+    return mode == 0 && lo == 0 && hi == 0 && gen == 0;
+return mikasa_memw_win_map != NULL &&
+    gen == mikasa_boot_icache_gen && lo == mikasa_boot_image_pa &&
+    hi == mikasa_boot_image_pa + mikasa_boot_reserved_size &&
+    mode == mikasa_store_quiet_mode (spage);
 }
 
 t_bool mikasa_store_page_quiet (uint32 mode, t_uint64 pa, t_uint64 lo,
