@@ -33,6 +33,7 @@
 #define ES40_RMC_CMD    0xFE
 #define ES40_RMC_ID     0xFF
 #define ES40_RMC_BUFFER 0x3500
+#define ES40_RMC_EEPROM 1
 #define ES40_RMC_BAUD   2
 #define ES40_RMC_BAUD_CODE 0xD9
 #define ES40_RMC_DISPLAY 3
@@ -99,6 +100,8 @@ static uint8 es40_tig_halt;
 static t_bool es40_halt_switch;
 static uint8 es40_pci_reset;
 static uint8 es40_dpr[ES40_DPR_SIZE];
+/* Only EEPROM windows have backing data. All other DPR bytes reset to zero. */
+static uint8 es40_fru[ES40_DPR_SIZE];
 static char es40_ocp[ES40_OCP_WIDTH + 1];
 static t_uint64 es40_pchip_windows[2][12];
 static t_uint64 es40_pchip_error_mask[2];
@@ -257,7 +260,7 @@ sim_cancel (&es40_units[1]);
 memset (es40_pic, 0, sizeof (es40_pic));
 es40_wss_irq = 0;
 es40_pic[0].mask = es40_pic[1].mask = 0xFF;
-memset (es40_dpr, 0, sizeof (es40_dpr));
+memcpy (es40_dpr, es40_fru, sizeof (es40_dpr));
 memset (es40_ocp, ' ', ES40_OCP_WIDTH);
 memset (es40_pchip_windows, 0, sizeof (es40_pchip_windows));
 memset (es40_pchip_error_mask, 0, sizeof (es40_pchip_error_mask));
@@ -460,7 +463,22 @@ uint32 length = es40_dpr[ES40_RMC_LENGTH] + 1u;
 uint8 status = 0;
 
 /* RMC mailbox layout and statuses are defined in the ES40 Service Guide C.1. */
-if (es40_dpr[ES40_RMC_CMD] == ES40_RMC_BAUD) {
+if (es40_dpr[ES40_RMC_CMD] == ES40_RMC_EEPROM) {
+    uint32 page = offset >> 8;
+
+    /* Each FRU window spans 256 bytes. Power supply EEPROM halves
+       occupy separate windows on either side of the SRM buffer. */
+    if ((offset & 0xFF) + length > 256 ||
+        !((page >= 0x01 && page <= 0x2A) ||             /* DIMMs, CPUs and boards */
+          (page >= 0x31 && page <= 0x33) ||             /* Power supplies, low half */
+          (page >= 0x3B && page <= 0x3F)))              /* SCSI and PS high half */
+        status = 0x82;
+    else {
+        memcpy (es40_fru + offset, es40_dpr + ES40_RMC_BUFFER, length);
+        memcpy (es40_dpr + offset, es40_fru + offset, length);
+        }
+    }
+else if (es40_dpr[ES40_RMC_CMD] == ES40_RMC_BAUD) {
     if (offset || length != 1)
         status = 0x82;
     else
