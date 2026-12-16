@@ -182,10 +182,16 @@ typedef struct {
     uint32                      asn;                    /* itlb_asn at fill */
     uint32                      pte;
     uint32                      pfn;                    /* with the granularity delta */
-    uint32                      nlu;                    /* itlb_nlu after the hit */
+    uint32                      idx;                    /* slot selected by the search */
     } ITLB_VCACHE;
 
 static ITLB_VCACHE ivc[IVC_SIZE];
+
+/* Called immediately after a successful instruction TLB search. */
+uint32 itlb_xfer_index (uint32 vpn)
+{
+return ivc[vpn & (IVC_SIZE - 1)].idx;
+}
 
 /* Page of the sim_instr fetch fast path (see IFC_FAST_INVALIDATE in
    alpha_ev5_defs.h).  Defined here because every itlb_gen change must
@@ -400,7 +406,7 @@ pa = (((t_uint64) c->pfn << VA_N_OFF) | VA_GETOFF (va)) & EV5_PA_MASK;
 pa = pa & ~((t_uint64) VA_M_OFF);
 if (!ADDR_IS_MEM (pa + VA_M_OFF))
     return FALSE;
-ifc.gen = itlb_select_xfer (vpn, c->pte, c->pfn, c->nlu);
+ifc.gen = itlb_select_xfer (vpn, c->pte, c->pfn, c->idx);
 ifc.vpage = va >> VA_N_OFF;                             /* trans_i_cached */
 ifc.pbase = pa;
 ifc.mem = &M[pa >> 3];
@@ -426,7 +432,7 @@ if ((c->gen == itlb_cgen) && (c->vpn == vpn) && (c->asn == itlb_asn)) {
     i_mini_tlb.pfn = c->pfn;
     i_mini_tlb.gh_mask = 0;
     itlb_gen++, IFC_FAST_INVALIDATE ();
-    itlb_nlu = c->nlu;
+    itlb_hit (c->idx);
     return &i_mini_tlb;
     }
 lo = 0;                                                 /* initial bounds */
@@ -442,14 +448,13 @@ do {
         i_mini_tlb.pfn = itlb[p].pfn + delta;
         i_mini_tlb.gh_mask = 0;
         itlb_gen++, IFC_FAST_INVALIDATE ();                                     /* mini TLB replaced */
-        itlb_nlu = itlb[p].idx + 1;
-        if (itlb_nlu >= ITLB_SIZE) itlb_nlu = 0;
+        itlb_hit (itlb[p].idx);
         c->gen = itlb_cgen;                             /* remember the hit */
         c->vpn = vpn;
         c->asn = itlb_asn;
         c->pte = i_mini_tlb.pte;
         c->pfn = i_mini_tlb.pfn;
-        c->nlu = itlb_nlu;
+        c->idx = itlb[p].idx;
         return &i_mini_tlb;
         }
     if ((itlb_asn < itlb[p].asn) ||
@@ -483,12 +488,7 @@ d_mini_tlb.tag = c->vpn;
 d_mini_tlb.pte = c->pte;
 d_mini_tlb.pfn = c->pfn;
 d_mini_tlb.gh_mask = 0;
-/* A Mikasa hit protects the selected victim. Rewinding the
-   replacement pointer on unrelated hits can evict the same slot
-   on every retry of a multi-page PAL operation. */
-if (cpu_model != ALPHA_MODEL_MIKASA_4_266 ||
-    (dtlb_nlu == c->idx &&
-     !(ev4_state.abox_ipr_raw[14] & EV4_ABOX_DTB_RR)))
+if (alpha_dtb_advance_on_hit (dtlb_nlu, c->idx))
     dtlb_nlu = (c->idx + 1) % DTLB_SIZE;
 }
 

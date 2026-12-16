@@ -35,6 +35,7 @@ int Fprintf (FILE *stream, const char *fmt, ...)
     return count;
 }
 extern t_stat tlb_reset (DEVICE *);
+extern void tlb_order_dirty (void);
 extern t_bool dtlb_peek (uint32 vpn, uint32 *pte, uint32 *pfn, uint32 *idx);
 extern t_bool dtlb_jit_refill (uint32 vpn, uint32 acc);
 extern uint32 dtlb_nlu;
@@ -82,6 +83,25 @@ static void check_dtb_retry (void)
     assert (dtlb_lookup (3));
 }
 
+/* The same ITB hit can protect a victim on a later trip. Cached
+   searches must use the live pointer, including at the wrap boundary. */
+static void check_itb_victim (void)
+{
+    uint32 i;
+
+    tlb_reset (NULL);
+    for (i = 0; i < ITLB_SIZE; i++)
+        itlb_load (i, PTE_V | PTE_KRE);
+    assert (itlb_nlu == 0);
+    assert (itlb_lookup (1) && itlb_nlu == 0);
+    assert (itlb_lookup (0) && itlb_nlu == 1);
+    assert (itlb_lookup (1) && itlb_nlu == 2);
+    assert (itlb_lookup (ITLB_SIZE - 1) && itlb_nlu == 2);
+    assert (itlb_lookup (0) && itlb_nlu == 2);
+    itlb_nlu = ITLB_SIZE - 1;
+    assert (itlb_lookup (ITLB_SIZE - 1) && itlb_nlu == 0);
+}
+
 static void check_dtb_victim (t_bool round_robin)
 {
     uint32 i;
@@ -111,6 +131,8 @@ static void check_refill_after_deposit (void)
     dtlb_load (2, pte);
     dtlb_load (3, pte);
     dtlb[0].tag = 6;
+    if (cpu_model == ALPHA_PLATFORM_M300X)
+        tlb_order_dirty ();                             /* resuming from SCP */
     loaded = dtlb_load (4, pte);
     assert (loaded->idx == 3 && loaded->tag == 4);
     assert (dtlb_lookup (1) == NULL);
@@ -151,6 +173,14 @@ int main (void)
     check_cached_jit_refill ();
     cpu_model = ALPHA_MODEL_MIKASA_4_266;
     check_cached_jit_refill ();
+    check_itb_victim ();
+    check_dtb_retry ();
+    check_dtb_victim (FALSE);
+    check_dtb_victim (TRUE);
+    check_refill_after_deposit ();
+    cpu_model = ALPHA_PLATFORM_M300X;
+    check_cached_jit_refill ();
+    check_itb_victim ();
     check_dtb_retry ();
     check_dtb_victim (FALSE);
     check_dtb_victim (TRUE);

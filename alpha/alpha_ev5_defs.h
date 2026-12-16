@@ -92,14 +92,25 @@ extern t_uint64 itlb_gen, itlb_cgen, dtlb_gen;
 extern TLBENT i_mini_tlb;
 extern uint32 itlb_nlu;
 
+uint32 itlb_xfer_index (uint32 vpn);
+
+/* The EV4 instruction buffers use not-last-used replacement.
+   A cached hit must consult the current victim, just like a fresh search. */
+static inline void itlb_hit (uint32 idx)
+{
+if (idx == itlb_nlu ||
+    (cpu_model != ALPHA_PLATFORM_M300X && cpu_model != ALPHA_PLATFORM_MIKASA))
+    itlb_nlu = (idx + 1 < ITLB_SIZE) ? idx + 1 : 0;
+}
+
 /* Replay a successful instruction TLB search on a page transfer. */
-static inline t_uint64 itlb_select_xfer (uint32 vpn, uint32 pte, uint32 pfn, uint32 nlu)
+static inline t_uint64 itlb_select_xfer (uint32 vpn, uint32 pte, uint32 pfn, uint32 idx)
 {
 i_mini_tlb.tag = vpn;
 i_mini_tlb.pte = pte;
 i_mini_tlb.pfn = pfn;
 i_mini_tlb.gh_mask = 0;
-itlb_nlu = nlu;
+itlb_hit (idx);
 return ++itlb_gen;
 }
 

@@ -29,10 +29,31 @@ static const uint32 a64_leave[] = {
     0xD65F03C0                                        /* RET */
     };
 
+/* The row has already passed the full page and access checks. Restore
+   the data mini TLB on a tag change, following fast_dpa_mapped's NLU
+   rule. X2 points to the row, X4 to the mini TLB. Preserve X0 and X3. */
+static const uint32 a64_mini_refill[] = {
+    0xA9421845, 0xA9001885,                           /* LDP/STP X5,X6 */
+    0xB9401845,                                       /* LDR W5,[X2,#idx] */
+    0xF9400306 | (offsetof (JIT_STATE, nlu) << 7),
+    0xB94000C7, 0x6B0500FF, 0x540000E1,              /* if (*nlu != idx) return */
+    0xF9400307 | (offsetof (JIT_STATE, abox14) << 7),
+    0xB94000E7, 0x37480087,                           /* TBNZ W7,#9,return */
+    0x110004A5, 0x120014A5, 0xB90000C5,              /* *nlu = (idx + 1) & 63 */
+    0xD65F03C0                                        /* RET */
+    };
+
+#define A64_MINI_OFFSET (sizeof (a64_entry) + sizeof (a64_leave))
+
 typedef char a64_layout_check[(offsetof (JIT_STATE, rem) == 0 &&
     offsetof (JIT_STATE, off) == 4 && offsetof (JIT_STATE, ir) == 8 &&
     offsetof (JIT_ROW, rtag) == 0 && offsetof (JIT_ROW, wtag) == 8 &&
     offsetof (JIT_ROW, bias) == 16 && sizeof (JIT_ROW) == 64 &&
+    offsetof (JIT_ROW, idx) == 24 && offsetof (JIT_ROW, mini) == 32 &&
+    sizeof (TLBENT) == 16 && offsetof (TLBENT, tag) == 0 &&
+    offsetof (TLBENT, pfn) == 8 && offsetof (TLBENT, pte) == 12 &&
+    DTLB_SIZE == 64 && EV4_ABOX_DTB_RR == (1u << 9) &&
+    A64_MINI_OFFSET + sizeof (a64_mini_refill) <= JIT_SHARED_SIZE &&
     VA_N_OFF == 13 && PCQ_MASK == 63 && sizeof (void *) == 8) ? 1 : -1];
 
 typedef struct {
@@ -49,7 +70,7 @@ if (c->used < sizeof (c->code) / sizeof (c->code[0]))
 c->used++;
 }
 
-/* X0-X3 and X16 are scratch. */
+/* X0-X7 and X16 are scratch. */
 static void a64_imm (A64_CODE *c, uint32 rd, t_uint64 value)
 {
 uint32 shift;
@@ -343,8 +364,8 @@ else {
     }
 }
 
-/* Emit the checked C call on its own for legacy CPUs, PAL transfers,
-   and locked operations. A return code of 2 includes the store. */
+/* Emit the checked C call for RAM misses, PAL transfers, locked operations
+   and disabled inline accesses. A return code of 2 includes the store. */
 static void a64_access (A64_CODE *c, uint32 w, uint32 i, uint32 fo)
 {
 uint32 ok, failed;
@@ -375,10 +396,10 @@ typedef struct {
     uint32 align, miss, resume;
     } A64_REFILL;
 
-/* Only ev6_ram_page can populate these tags, and only for a complete
-   RAM page. jit_epoch_check invalidates them on DTB or access changes.
+/* Both CPU families install tags only for complete RAM pages. Legacy
+   write tags also require that no platform store hook needs the write.
    A tag miss or alignment fault takes the original checked path. */
-static void a64_ev6_access (A64_CODE *c, uint32 w, uint32 i, uint32 fo,
+static void a64_ram_access (A64_CODE *c, uint32 w, uint32 i, uint32 fo,
     A64_REFILL *refill)
 {
 uint32 op = I_GETOP (w), ra = I_GETRA (w), shift;
@@ -412,6 +433,17 @@ a64_emit (c, 0xEB40347F);                             /* CMP X3,X0,LSR #13 */
 a64_emit (c, 0xF9400843);                             /* LDR X3,[X2,#bias] */
 refill->miss = c->used;
 a64_emit (c, 0x54000001);                             /* B.NE slow */
+if (!es40_fast) {
+    uint32 back;
+
+    a64_emit (c, 0xF9400304 | (offsetof (JIT_STATE, dmini) << 7));
+    a64_emit (c, 0xB9400085);                          /* LDR W5,[X4,#tag] */
+    a64_emit (c, 0xB9402041);                          /* LDR W1,[X2,#mini] */
+    a64_emit (c, 0x6B0100BF);                          /* CMP W5,W1 */
+    a64_emit (c, 0x54000040);                          /* B.EQ hit */
+    back = ((uint32) (jit_hot - jit_code) - A64_MINI_OFFSET) / 4 + c->used;
+    a64_emit (c, 0x94000000 | ((0u - back) & 0x3FFFFFF)); /* BL mini refill */
+    }
 if (store) {
     a64_read (c, 1, ra);
     a64_emit (c, stores[shift]);                       /* STR [X0,X3] */
@@ -584,6 +616,28 @@ for (i = 0; i < b->len; i++) {
             a64_write (&c, ra);
             break;
             }
+        case OP_PAL19: case OP_PAL1D: {
+            uint32 allowed;
+
+            /* A cached PAL page can be reached outside PAL mode. */
+            a64_emit (&c, 0xF9400302 | (offsetof (JIT_STATE, pal_limit) << 7));
+            allowed = c.used;
+            a64_emit (&c, 0xB5000002);                  /* CBNZ X2,allowed */
+            if (i)
+                a64_commit (&c, i);
+            a64_exit (&c, JIT_SLOW, fo + i * 4);
+            a64_patch (&c, allowed);
+            a64_imm (&c, 2, (uintptr_t) &ev5_paltemp[w & 31]);
+            if (op == OP_PAL1D) {
+                a64_read (&c, 1, ra);
+                a64_emit (&c, 0xF9000041);              /* STR X1,[X2] */
+                }
+            else if (ra != 31) {
+                a64_emit (&c, 0xF9400040);              /* LDR X0,[X2] */
+                a64_write (&c, ra);
+                }
+            break;
+            }
         case OP_MISC: case OP_BR: case OP_BSR: case OP_JMP:
             break;
         case OP_BLBC: case OP_BEQ: case OP_BLT: case OP_BLE:
@@ -602,9 +656,9 @@ for (i = 0; i < b->len; i++) {
         default:
             if (ra == 31 && !jit_isstore (w) && op != OP_PAL1B)
                 break;
-            if (es40_fast && JIT_NROWS == 256 &&
+            if (JIT_NROWS == 256 &&
                 (jit_flags & (jit_isstore (w) ? JF_ST : JF_LD)))
-                a64_ev6_access (&c, w, i, fo, &refill[i]);
+                a64_ram_access (&c, w, i, fo, &refill[i]);
             else a64_access (&c, w, i, fo);
             break;
         }
@@ -677,8 +731,9 @@ if (mprotect (page, span, PROT_READ | PROT_WRITE))
 if (jit_hot == jit_code + JIT_SHARED_SIZE) {
     memcpy (jit_code, a64_entry, sizeof (a64_entry));
     memcpy (jit_code + sizeof (a64_entry), a64_leave, sizeof (a64_leave));
+    memcpy (jit_code + A64_MINI_OFFSET, a64_mini_refill, sizeof (a64_mini_refill));
     __builtin___clear_cache ((char *) jit_code,
-        (char *) jit_code + sizeof (a64_entry) + sizeof (a64_leave));
+        (char *) jit_code + A64_MINI_OFFSET + sizeof (a64_mini_refill));
     }
 memcpy (jit_hot, c.code, bytes);
 __builtin___clear_cache ((char *) jit_hot, (char *) jit_hot + bytes);

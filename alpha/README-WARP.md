@@ -24,27 +24,37 @@ rechecks the next instructions before executing them. PALcode transfers
 across pages return to the interpreter. The host must allow generated
 pages to switch from writable to executable.
 
-For ES40, ordinary loads and stores can reuse verified RAM mappings.
-Locked accesses, translation misses and device addresses use the checked
-CPU paths. To compare with the interpreter, run each test with `JIT` and
-then repeat with `CACHE`.
+On both hosts, ES40, AlphaServer 1000 and DEC 3000 use the same
+inline RAM lookup for ordinary loads and stores. The AlphaServer 1000
+and DEC 3000 also update the data mini TLB and its replacement pointer.
+A Mikasa store needs a page where the platform allows direct writes.
+Locked accesses, translation misses and device addresses use the
+checked CPU paths.
+
+Run these tests with `JIT` and repeat with `CACHE` to compare execution modes.
 
 ```sh
 BIN/alpha alpha/tests/jit-integer.ini JIT
 BIN/alpha alpha/tests/es40-jit-ram.ini JIT
 BIN/alpha alpha/tests/es40-cache.ini JIT
+BIN/alpha alpha/tests/legacy-jit-loads.ini dec3000-m300x JIT
+BIN/alpha alpha/tests/legacy-jit-pal.ini JIT
 ```
 
-On x86-64, the AlphaServer 1000 4/266 and DEC 3000 JIT can resume translated blocks
-after an event and chain blocks across instruction pages. Consecutive RAM
-accesses can share a page translation. Inline Mikasa stores still require
-the page to pass the platform's store checks.
+On x86-64, consecutive RAM accesses can share a page translation.
+A loop can reuse its initial instruction checks until a store or an
+event requires another check. Each iteration still checks the event
+budget.
 
-On these models, the JIT also translates repeatedly taken PALcode
-loops that fit on one instruction page and use supported operations. These
-include common integer instructions, simple physical RAM loads, and unlocked
-physical RAM stores on DEC 3000. Processor-register operations, PAL returns,
-and accesses to device space use the existing interpreter.
+On the AlphaServer 1000 and DEC 3000, cached page transfers replay the
+instruction TLB replacement decision using the current victim. A mode
+change retains cached RAM accesses only when the page permissions still
+allow them. A change to the data TLB mapping invalidates the cached rows.
+
+The AlphaServer 1000 translates hot PALcode loops on a single page.
+The DEC 3000 also translates straight-line PALcode, including transfers
+to and from PAL temporary registers. Combined processor-register writes,
+PAL returns and device accesses still use the CPU handlers.
 Use `SET CPU JIT=NOPAL` to disable PALcode translation and
 `SET CPU JIT=PAL` to re-enable it.
 

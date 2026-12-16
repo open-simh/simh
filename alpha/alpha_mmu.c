@@ -166,9 +166,7 @@ if (((va_sext == 0) || (va_sext == VA_M_SEXT)) &&
             d_mini_tlb.pte = c->pte;
             d_mini_tlb.pfn = c->pfn;
             d_mini_tlb.gh_mask = 0;
-            if ((cpu_model != ALPHA_MODEL_MIKASA_4_266) ||
-                ((dtlb_nlu == c->idx) &&
-                 !(ev4_state.abox_ipr_raw[14] & EV4_ABOX_DTB_RR)))
+            if (alpha_dtb_advance_on_hit (dtlb_nlu, c->idx))
                 dtlb_nlu = (c->idx + 1) % DTLB_SIZE;
             }
         }
