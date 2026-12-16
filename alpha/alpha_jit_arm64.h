@@ -1,4 +1,4 @@
-/* alpha_jit_arm64.h - AArch64 Linux backend for the Alpha JIT
+/* alpha_jit_arm64.h - AArch64 backend for the Alpha JIT
 
    Copyright (c) 2026, MIAI-MUSIF
    See LICENSE.txt for license terms.
@@ -587,8 +587,11 @@ A64_CODE c;
 uint32 i, j, w, op, ra, budget, next = fo + b->len * 4;
 uint32 literal[JIT_MAX_LEN] = { 0 }, changed[JIT_MAX_LEN], taken[JIT_MAX_LEN] = { 0 };
 A64_REFILL refill[JIT_MAX_LEN] = { { 0 } };
-size_t bytes, span;
+size_t bytes;
+#if !defined (__APPLE__)
+size_t span;
 uint8 *page;
+#endif
 
 c.used = 0;
 c.result = 31;
@@ -723,11 +726,13 @@ if (bytes > (size_t) (jit_code + JIT_CODE_SIZE - JIT_COLD_SIZE - jit_hot)) {
 
 /* Translation only runs outside generated code. Keep writable and
    executable permissions separate, including after a buffer reset. */
+#if !defined (__APPLE__)
 page = jit_hot == jit_code + JIT_SHARED_SIZE ? jit_code :
     (uint8 *) ((uintptr_t) jit_hot & ~(jit_page_size - 1));
 span = (size_t) (jit_hot - page) + bytes;
 if (mprotect (page, span, PROT_READ | PROT_WRITE))
     return FALSE;
+#endif
 if (jit_hot == jit_code + JIT_SHARED_SIZE) {
     memcpy (jit_code, a64_entry, sizeof (a64_entry));
     memcpy (jit_code + sizeof (a64_entry), a64_leave, sizeof (a64_leave));
@@ -737,10 +742,12 @@ if (jit_hot == jit_code + JIT_SHARED_SIZE) {
     }
 memcpy (jit_hot, c.code, bytes);
 __builtin___clear_cache ((char *) jit_hot, (char *) jit_hot + bytes);
+#if !defined (__APPLE__)
 if (mprotect (page, span, PROT_READ | PROT_EXEC)) {
     jit_flush_pending = TRUE;
     return FALSE;
     }
+#endif
 b->chain = jit_hot;
 jit_hot += bytes;
 return TRUE;

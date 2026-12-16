@@ -1264,7 +1264,8 @@ else alpha_pcc_add = ((t_uint64) 1) << 32;
    is turned on or off, all translations and the decoded instruction
    cache are dropped together (fdec_free_all). */
 
-#if defined (__GNUC__) && defined (__linux__) && (defined (__x86_64__) || defined (__aarch64__)) && \
+#if defined (__GNUC__) && ((defined (__linux__) && (defined (__x86_64__) || defined (__aarch64__))) || \
+    (defined (__APPLE__) && defined (__aarch64__))) && \
     defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #define ALPHA_JIT       1
 #include <sys/mman.h>
@@ -1507,8 +1508,12 @@ return p;
 #if defined (ALPHA_JIT)
 
 #if defined (__aarch64__)
+#if defined (__APPLE__)
+#include <pthread.h>
+#else
 #include <unistd.h>
 static size_t jit_page_size;
+#endif
 #else
 #include "alpha_jit_x64.h"
 #endif
@@ -2730,6 +2735,14 @@ if (jit_code != NULL)
 jit_st.dmini = &d_mini_tlb;
 jit_st.nlu = &dtlb_nlu;
 jit_st.abox14 = &ev4_state.abox_ipr_raw[14];
+#if defined (__APPLE__)
+/* Apple silicon uses a single MAP_JIT region. Only the translating
+   thread switches it to write mode while publishing a block. */
+p = mmap (NULL, JIT_CODE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
+    MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+if (p == MAP_FAILED)
+    return FALSE;
+#else
 jit_page_size = (size_t) sysconf (_SC_PAGESIZE);
 if (!jit_page_size || jit_page_size > JIT_COLD_SIZE ||
     (jit_page_size & (jit_page_size - 1)))
@@ -2742,6 +2755,7 @@ if (mprotect (p, jit_page_size, PROT_READ | PROT_EXEC)) {
     munmap (p, JIT_CODE_SIZE);
     return FALSE;
     }
+#endif
 #else
 if (!jit_disp (&pcq_p, &jd_pcqp) || !jit_disp (pcq, &jd_pcq) ||
     !jit_disp (&dtlb_nlu, &jd_nlu) ||
@@ -3859,6 +3873,10 @@ if (((size_t) (jit_code + JIT_CODE_SIZE - jit_cold) < (len * 200 + bsize + 1024)
     return NULL;
     }
 jit_cold = (uint8 *) (((uintptr_t) jit_cold + 15) & ~((uintptr_t) 15));
+#if defined (__APPLE__) && defined (__aarch64__)
+/* Both the block descriptor and native instructions live in MAP_JIT. */
+pthread_jit_write_protect_np (0);
+#endif
 b = (JIT_BLK *) jit_cold;
 jit_cold = jit_cold + bsize;
 b->h = h;
@@ -3868,7 +3886,11 @@ for (i = 0; i < len; i++)
 
 #if defined (__aarch64__)
 (void) pg;
-if (!a64_translate (b, fo)) {
+t_bool emitted = a64_translate (b, fo);
+#if defined (__APPLE__)
+pthread_jit_write_protect_np (1);
+#endif
+if (!emitted) {
     jit_cold = (uint8 *) b;
     return NULL;
     }
@@ -4100,7 +4122,7 @@ if (on && !jit_init ())
     return sim_messagef (SCPE_NOFNC, "JIT: no executable memory on this host\n");
 #else
 if (on)
-    return sim_messagef (SCPE_NOFNC, "JIT: requires little-endian x86-64 or AArch64 Linux with GCC or Clang\n");
+    return sim_messagef (SCPE_NOFNC, "JIT: requires Linux (x86-64 or AArch64) or macOS (Apple silicon) with GCC or Clang\n");
 #endif
 if (on)
     alpha_fast_cache = TRUE;

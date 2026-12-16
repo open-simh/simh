@@ -8,7 +8,7 @@ Warp adds a fast interpreter and an optional native JIT to the AlphaServer 1000 
 2. Supply the firmware, ROMs and guest disk images. Adjust the paths in the [AlphaServer example](../AS1000.ini) or the [DEC 3000 example](../DEC3000.ini). The [combined example](../example.ini) describes both machines, optional graphics and JIT settings.
 3. Start the selected machine with `BIN/alpha AS1000.ini` or `BIN/alpha DEC3000.ini`.
 
-The examples enable the JIT with `set cpu jit` after model selection. The simulator defaults to the interpreter. Native code generation supports little-endian Linux hosts running x86-64 or AArch64 (ARM64). Select `set cpu nojit` when running on a host without native JIT support. Use `show cpu jit` to check the current setting. The DEC 3000 guest clock follows host time by default. To reproduce instruction-based timing, run `ALPHA_M300X_FIXED=1 BIN/alpha DEC3000.ini`.
+The examples enable the JIT with `set cpu jit` after model selection. The simulator defaults to the interpreter. Native code generation supports little-endian Linux hosts running x86-64 or AArch64 (ARM64) and macOS on Apple silicon. Select `set cpu nojit` when running on a host without native JIT support. Use `show cpu jit` to check the current setting. The DEC 3000 guest clock follows host time by default. To reproduce instruction-based timing, run `ALPHA_M300X_FIXED=1 BIN/alpha DEC3000.ini`.
 
 For x86-64 ES40 experiments, `ALPHA_JIT_FLAGS=7 BIN/alpha` enables
 mixed-width RAM groups when the JIT is active. The default mask is 3
@@ -21,8 +21,9 @@ On AArch64, translated blocks can chain across instruction pages after
 the CPU validates the target mapping. Every block checks the event
 budget and verifies the live instruction words. After a store, the JIT
 rechecks the next instructions before executing them. PALcode transfers
-across pages return to the interpreter. The host must allow generated
-pages to switch from writable to executable.
+across pages return to the interpreter. Linux must allow generated
+pages to switch from writable to executable. On macOS, the JIT uses
+`MAP_JIT` and switches write access on the translating thread.
 
 On both hosts, ES40, AlphaServer 1000 and DEC 3000 use the same
 inline RAM lookup for ordinary loads and stores. The AlphaServer 1000
