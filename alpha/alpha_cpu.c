@@ -582,7 +582,7 @@ MTAB cpu_mod[] = {
       &cpu_set_cache, &cpu_show_cache, NULL,
       "Decoded instruction cache of the fast loop: CACHE=ENABLE or CACHE=DISABLE (default)" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALO, 1, "JIT", "JIT", &cpu_set_jit, &cpu_show_jit,
-      "{=ENABLE|DISABLE}", "Enable (or with =DISABLE disable) the x86-64 JIT" },
+      "{=ENABLE|DISABLE}", "Enable (or with =DISABLE disable) the native JIT" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOJIT", &cpu_set_jit, NULL,
       NULL, "Disable the JIT (only the decoded instruction cache)" },
     { MTAB_XTD|MTAB_VDV, ALPHA_CPU_ES40_6_500, NULL, "ES40",
@@ -1231,7 +1231,7 @@ else alpha_pcc_add = ((t_uint64) 1) << 32;
 
 
 /* JIT (release 5.0-jit).  With SET CPU JIT the fast loop of sim_instr
-   translates hot runs of instructions into x86-64 code.  A run starts
+   translates hot runs of instructions into native code.  A run starts
    at an instruction that is the target of a taken branch or follows a
    store, once it has been reached JIT_HOT times; it holds integer
    operates, LDA, LDAH, LDQ_U, LDL, LDQ and conditional branches, and it
@@ -1266,7 +1266,7 @@ else alpha_pcc_add = ((t_uint64) 1) << 32;
    is turned on or off, all translations and the decoded instruction
    cache are dropped together (fdec_free_all). */
 
-#if defined (__GNUC__) && defined (__x86_64__) && defined (__linux__) && \
+#if defined (__GNUC__) && defined (__linux__) && (defined (__x86_64__) || defined (__aarch64__)) && \
     defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #define ALPHA_JIT       1
 #include <sys/mman.h>
@@ -1508,7 +1508,12 @@ return p;
 
 #if defined (ALPHA_JIT)
 
+#if defined (__aarch64__)
+#include <unistd.h>
+static size_t jit_page_size;
+#else
 #include "alpha_jit_x64.h"
+#endif
 
 #define JIT_CODE_SIZE   (32u << 20)                     /* code buffer */
 #define JIT_COLD_SIZE   (12u << 20)                     /* of it: cold stubs, at the end */
@@ -1655,10 +1660,12 @@ enum { SL_OPR, SL_LDQ_U, SL_LDL, SL_LDQ, SL_LDL_L, SL_LDQ_L, SL_STL, SL_STQ,
 static uint8 *jit_code = NULL;                          /* the code buffer */
 static uint8 *jit_hot = NULL, *jit_cold = NULL;         /* next free byte */
 static uint8 *jit_data = NULL, *jit_data_ptr = NULL;
+#if defined (__x86_64__)
 static void **jit_slot = NULL;                          /* helper addresses (in jit_code) */
 static JIT_TRAMP jit_tramp = NULL;
 static uint8 *jit_x_common = NULL, *jit_pcq = NULL;
 static int32 jd_pcqp, jd_pcq, jd_nlu, jd_raw14;           /* from &d_mini_tlb */
+#endif
 static JIT_PAGE **jit_tab = NULL;
 static uint32 jit_ntab = 0;
 static t_bool jit_flush_pending = FALSE;                /* buffer full */
@@ -1953,6 +1960,7 @@ jit_legacy_row_fill (ea);
 return TRUE;
 }
 
+#if defined (__x86_64__)
 /* Resolve a group address only when the entire page is RAM. */
 static uint8 *jit_ram_address (t_uint64 ea, uint32 store)
 {
@@ -1964,6 +1972,8 @@ if (!es40_fast && (store || !ADDR_IS_MEM (pa | VA_M_OFF)))
     return NULL;
 return (uint8 *) M + pa;
 }
+
+#endif
 
 static uint32 jit_ldq_u (t_uint64 ea, uint32 ra)        /* fast_ldq_u */
 {
@@ -2196,6 +2206,7 @@ typedef struct {
 static t_bool jit_np_pre = FALSE;                       /* the fetch jit_xfer did */
 static uint32 jit_np_ir = 0;                            /* for fast_newpage */
 
+#if defined (__x86_64__)
 static JIT_XRET jit_xfer_lookup (t_uint64 target, uint32 rem)
 {
 JIT_XRET nx = { NULL, NULL };
@@ -2375,6 +2386,8 @@ if (nx.entry == NULL)
 return nx;
 }
 
+#endif
+
 /* Operate functions from FAST_*_FNCS and non-trapping multiplies. */
 
 static t_bool jit_opr_ok (uint32 op, uint32 fnc)
@@ -2493,6 +2506,7 @@ switch (I_GETOP (w)) {
     }
 }
 
+#if defined (__x86_64__)
 /* Buffers, once.  The globals the translated code reaches from r14 must be
    within a signed 32 bit displacement of d_mini_tlb. */
 
@@ -2703,6 +2717,7 @@ static void jit_selftest (void);
 #endif
 
 static t_bool jit_avx2 = FALSE;
+#endif
 
 static t_bool jit_init (void)
 {
@@ -2712,6 +2727,20 @@ uint32 i;
 
 if (jit_code != NULL)
     return TRUE;
+#if defined (__aarch64__)
+jit_page_size = (size_t) sysconf (_SC_PAGESIZE);
+if (!jit_page_size || jit_page_size > JIT_COLD_SIZE ||
+    (jit_page_size & (jit_page_size - 1)))
+    return FALSE;
+p = mmap (NULL, JIT_CODE_SIZE, PROT_READ | PROT_WRITE,
+    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+if (p == MAP_FAILED)
+    return FALSE;
+if (mprotect (p, jit_page_size, PROT_READ | PROT_EXEC)) {
+    munmap (p, JIT_CODE_SIZE);
+    return FALSE;
+    }
+#else
 if (!jit_disp (&pcq_p, &jd_pcqp) || !jit_disp (pcq, &jd_pcq) ||
     !jit_disp (&dtlb_nlu, &jd_nlu) ||
     !jit_disp (&ev4_state.abox_ipr_raw[14], &jd_raw14))
@@ -2728,19 +2757,22 @@ if (jit_data == NULL) {
 #if (__GNUC__ >= 5) || (defined (__clang__) && __clang_major__ >= 6)
 jit_avx2 = __builtin_cpu_supports ("avx2") != 0;
 #endif
-jit_code = (uint8 *) p;
 jit_slot = (void **) p;
+#endif
+jit_code = (uint8 *) p;
 jit_hot = jit_code + JIT_SHARED_SIZE;
 jit_cold = jit_code + JIT_CODE_SIZE - JIT_COLD_SIZE;
 jit_data_ptr = jit_data;
+#if defined (__x86_64__)
 jit_emit_shared ();
+#endif
 for (i = 0; i < JIT_NROWS; i++)
     jit_ctx.row[i].rtag = jit_ctx.row[i].wtag = ~((t_uint64) 0);
 jit_ndirty = 0;
 jit_ep_valid = FALSE;
 if ((e = getenv ("ALPHA_JIT_FLAGS")) != NULL)
     jit_flags = (uint32) strtoul (e, NULL, 0);
-#if defined (ALPHA_JIT_SELFTEST)
+#if defined (ALPHA_JIT_SELFTEST) && defined (__x86_64__)
 if (getenv ("ALPHA_JIT_SELFTEST") != NULL)
     jit_selftest ();
 #endif
@@ -2764,6 +2796,9 @@ if (jit_tab[ppn] == NULL)
 return jit_tab[ppn];
 }
 
+#if defined (__aarch64__)
+#include "alpha_jit_arm64.h"
+#else
 /* The translated code.  In it rbx = &R[16] (so that every R[n] is at
    [rbx + disp8]), rbp = fmem, r12 = the events left (the fast loop's fint
    less the instructions of the chain of runs done), r13 = fmem + run start
@@ -3721,6 +3756,8 @@ switch (I_GETOP (w)) {
     }
 }
 
+#endif
+
 /* Try a legacy PAL loop only after observing its backward branch.
    A loop containing an IPR operation or another unsupported instruction
    would leave native code on every iteration. Leave such loops in the
@@ -3761,18 +3798,27 @@ return TRUE;
 static JIT_BLK *jit_translate (JIT_PAGE *pg, const uint8 *fmem, uint32 fo,
     const void *h)
 {
-uint32 len, i, w, ra, t;
+uint32 len, i, w;
+#if defined (__x86_64__)
+uint32 ra, t;
 unsigned char *at, *budget;
-JIT_BLK *b;
 JIT_SITE *s;
+#endif
+JIT_BLK *b;
 size_t bsize;
+#if defined (__x86_64__)
 int32 rel;
+#endif
 
 for (len = 0; (len < JIT_MAX_LEN) && ((fo + 4 * len) <= (VA_M_OFF & ~3)); ) {
     memcpy (&w, fmem + fo + 4 * len, 4);
     if (!jit_can (w))
         break;
     len++;
+#if defined (__aarch64__)
+    if (jit_cbr (w) || jit_isstore (w))
+        break;
+#endif
     if (jit_last (w))
         break;
     }
@@ -3780,20 +3826,29 @@ if (len == 0)
     return NULL;
 bsize = (sizeof (JIT_BLK) + len * sizeof (uint32) + 15) & ~((size_t) 15);
 if (((size_t) (jit_code + JIT_CODE_SIZE - JIT_COLD_SIZE - jit_hot) < (len * 160 + 1024)) ||
-    ((size_t) (jit_code + JIT_CODE_SIZE - jit_cold) < (len * 200 + bsize + 1024)) ||
-    ((size_t) (jit_data + JIT_DATA_SIZE - jit_data_ptr) < ((len + 2) * 16))) {
+#if defined (__x86_64__)
+    ((size_t) (jit_data + JIT_DATA_SIZE - jit_data_ptr) < ((len + 2) * 16)) ||
+#endif
+    ((size_t) (jit_code + JIT_CODE_SIZE - jit_cold) < (len * 200 + bsize + 1024))) {
     jit_flush_pending = TRUE;                           /* full: flush later */
     return NULL;
     }
 jit_cold = (uint8 *) (((uintptr_t) jit_cold + 15) & ~((uintptr_t) 15));
 b = (JIT_BLK *) jit_cold;
 jit_cold = jit_cold + bsize;
-jp = jit_hot;
 b->h = h;
 b->len = len;
 for (i = 0; i < len; i++)
     memcpy (&b->w[i], fmem + fo + 4 * i, 4);
 
+#if defined (__aarch64__)
+(void) pg;
+if (!a64_translate (b, fo)) {
+    jit_cold = (uint8 *) b;
+    return NULL;
+    }
+#else
+jp = jit_hot;
 /* Entry from the fast loop and from another run: the base of the words,
    and the events left must cover len. */
 
@@ -3968,6 +4023,7 @@ jit_hot = jp;
 for (s = pg->sites[fo >> 2]; s != NULL; s = s->next)    /* jumps waiting */
     x_patch32 (s->rel, b->chain);
 pg->sites[fo >> 2] = NULL;
+#endif
 jit_st_runs++;
 jit_st_ins += len;
 return b;
@@ -4008,7 +4064,7 @@ if (on && !jit_init ())
     return sim_messagef (SCPE_NOFNC, "JIT: no executable memory on this host\n");
 #else
 if (on)
-    return sim_messagef (SCPE_NOFNC, "JIT: only on x86-64 Linux with GCC\n");
+    return sim_messagef (SCPE_NOFNC, "JIT: requires little-endian x86-64 or AArch64 Linux with GCC or Clang\n");
 #endif
 if (on)
     alpha_fast_cache = TRUE;
@@ -4855,7 +4911,13 @@ while (reason == 0) {
             jit_epoch_check (fspage, fracc, fwacc);     /* what is outside it change the epoch */
             jit_ep_ok = TRUE;
             }
+#if defined (__aarch64__)
+        if (jit_flush_pending)                          /* a page may no longer be executable */
+            goto fast_exit_slow;
+        fjk = a64_run (fmem, fjpage, fjb, fo, fint);
+#else
         fjk = jit_tramp (fmem, R, fint, fjb->chain);
+#endif
         if (jit_st.moved) {                             /* went on in other pages: */
             jit_st.moved = 0;                           /* the fast page is the last */
             if (es40_fast) {

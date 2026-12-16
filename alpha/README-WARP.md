@@ -1,6 +1,6 @@
 # Simh-Alpha_Warp
 
-Warp adds a fast interpreter and an optional x86-64 JIT to the AlphaServer 1000 4/266 (Mikasa), DEC 3000 and experimental AlphaServer ES40 6/500 simulators.
+Warp adds a fast interpreter and an optional native JIT to the AlphaServer 1000 4/266 (Mikasa), DEC 3000 and experimental AlphaServer ES40 6/500 simulators.
 
 ## Running the simulator
 
@@ -8,9 +8,16 @@ Warp adds a fast interpreter and an optional x86-64 JIT to the AlphaServer 1000 
 2. Supply the firmware, ROMs and guest disk images. Adjust the paths in the [AlphaServer example](../AS1000.ini) or the [DEC 3000 example](../DEC3000.ini). The [combined example](../example.ini) describes both machines, optional graphics and JIT settings.
 3. Start the selected machine with `BIN/alpha AS1000.ini` or `BIN/alpha DEC3000.ini`.
 
-The examples enable the JIT with `set cpu jit` after model selection. The simulator defaults to the interpreter. Warp was developed with GCC on x86-64 Linux. Select `set cpu nojit` when running on a host without native JIT support. Use `show cpu jit` to check the current setting. The DEC 3000 guest clock follows host time by default. To reproduce instruction-based timing, run `ALPHA_M300X_FIXED=1 BIN/alpha DEC3000.ini`.
+The examples enable the JIT with `set cpu jit` after model selection. The simulator defaults to the interpreter. Native code generation supports little-endian Linux hosts running x86-64 or AArch64 (ARM64). Select `set cpu nojit` when running on a host without native JIT support. Use `show cpu jit` to check the current setting. The DEC 3000 guest clock follows host time by default. To reproduce instruction-based timing, run `ALPHA_M300X_FIXED=1 BIN/alpha DEC3000.ini`.
 
-The AlphaServer 1000 4/266 and DEC 3000 JIT can resume translated blocks
+On AArch64, the JIT emits integer operations and branches, uses the CPU's
+checked memory helpers, and chains blocks within one instruction page.
+Stores end a block so the next fetch can detect modified code. The host
+must allow generated pages to switch from writable to executable.
+Run `BIN/alpha alpha/tests/jit-integer.ini JIT` to check integer translation
+and compare with `BIN/alpha alpha/tests/jit-integer.ini CACHE`.
+
+On x86-64, the AlphaServer 1000 4/266 and DEC 3000 JIT can resume translated blocks
 after an event and chain blocks across instruction pages. Consecutive RAM
 accesses can share a page translation. Inline Mikasa stores still require
 the page to pass the platform's store checks.
