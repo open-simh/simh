@@ -74,6 +74,23 @@ to keep the cache alone or `SET CPU CACHE=DISABLE` to turn both off.
 `SHOW CPU JIT` reports the number of blocks and instructions compiled.
 Breakpoints, instruction history and debug output suspend accelerated execution.
 
+### ES40 firmware
+
+Use your own AlphaServer ES40 SRM update. A build with zlib reads the
+original Clipper LFU file directly, including the V7.3-1 update tested here.
+The loader expands the WimC record into guest RAM at boot. It leaves the
+firmware file unchanged and writes no intermediate image.
+
+```text
+set es40 rom=clsrmrom.exe
+boot cpu
+```
+
+At the SRM prompt, use `boot dka0` if you attached a system disk as DKA0.
+Existing `set es40 rom=clsrmrom.decompressed.rom` commands still work,
+including on builds without zlib. The decompressed format contains the
+little-endian PC and PAL base followed by 2 MiB of RAM.
+
 ### Optional ES40 peripherals
 
 Use `SET ES40 DE500` before `BOOT CPU` to install a DE500-BA on PCI

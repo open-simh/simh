@@ -6,6 +6,9 @@
 
 #include "alpha_defs.h"
 #include "alpha_wss.h"
+#if defined (HAVE_ZLIB)
+#include <zlib.h>
+#endif
 
 #define ES40_ROM_MEMORY (2u * 1024 * 1024)
 #define ES40_PA_MASK    0xFFFFFFFFFFFULL
@@ -343,21 +346,96 @@ else
 return SCPE_OK;
 }
 
+/* Clipper LFU updates contain a bootstrap followed by a WimC record.
+   Recreate the same post-SROM RAM and PAL entry as a saved SRM image.
+   The record length counts raw DEFLATE bytes, excluding LFU padding. */
+#define ES40_LFU_HEADER  0x240
+#define ES40_WIMC_OFFSET 0x2400
+#define ES40_WIMC_HEADER 20
+
+static uint32 es40_rom_long (const uint8 *p)
+{
+return p[0] | ((uint32) p[1] << 8) | ((uint32) p[2] << 16) | ((uint32) p[3] << 24);
+}
+
+static t_stat es40_read_lfu (FILE *file, t_offset size, t_uint64 *payload,
+                             t_uint64 *pc, t_uint64 *pal_base)
+{
+uint8 header[ES40_LFU_HEADER];
+uint32 length;
+#if defined (HAVE_ZLIB)
+uint8 *image, *record;
+uint32 compressed, start;
+z_stream stream;
+int result;
+t_stat status = SCPE_FMT;
+#endif
+
+if (fread (header, 1, sizeof (header), file) != sizeof (header) ||
+    memcmp (header + 4, "LFU APU", 8) ||
+    memcmp (header + 0x218, "CLIPPER", 8) ||
+    memcmp (header + 0x220, "ALPH", 4) ||
+    memcmp (header + 0x230, "SRM", 4) ||
+    es40_rom_long (header + 0x23C) != 0x11223344)
+    return SCPE_FMT;
+length = es40_rom_long (header + 0x22C);
+if (length <= ES40_WIMC_OFFSET + ES40_WIMC_HEADER || length > ES40_FLASH_SIZE ||
+    size != ((ES40_LFU_HEADER + length + 4 + 511) & ~511u))
+    return SCPE_FMT;
+#if defined (HAVE_ZLIB)
+image = (uint8 *) malloc (length);
+if (!image)
+    return SCPE_MEM;
+record = image + ES40_WIMC_OFFSET;
+if (fread (image, 1, length, file) == length && !memcmp (record, "WimC", 4)) {
+    compressed = es40_rom_long (record + 4);
+    start = es40_rom_long (record + 16);
+    if (compressed && compressed <= length - ES40_WIMC_OFFSET - ES40_WIMC_HEADER &&
+        start < ES40_ROM_MEMORY && !(start & 3)) {
+        memset (&stream, 0, sizeof (stream));
+        stream.next_in = record + ES40_WIMC_HEADER;
+        stream.avail_in = compressed;
+        stream.next_out = (uint8 *) payload + start;
+        stream.avail_out = ES40_ROM_MEMORY - start;
+        result = inflateInit2 (&stream, -MAX_WBITS);
+        if (result == Z_OK) {
+            result = inflate (&stream, Z_FINISH);
+            if (result == Z_STREAM_END && !stream.avail_in && stream.total_out >= 4) {
+                *pc = start | 1;
+                *pal_base = es40_rom_long (image + 0x10);
+                sim_buf_swap_data (payload, sizeof (*payload), ES40_ROM_MEMORY / sizeof (*payload));
+                status = SCPE_OK;
+                }
+            inflateEnd (&stream);
+            }
+        if (result == Z_MEM_ERROR)
+            status = SCPE_MEM;
+        }
+    }
+free (image);
+return status;
+#else
+return SCPE_NOFNC;
+#endif
+}
+
 t_stat es40_boot_firmware (void)
 {
 FILE *file;
-t_uint64 pc, pal_base;
+t_uint64 pc = 0, pal_base = 0;
+t_offset size;
 t_uint64 *payload;
 t_stat status = SCPE_FMT;
 
 if (!es40_rom_path[0])
-    return sim_messagef (SCPE_UNATT, "ES40: set ES40 ROM to a decompressed SRM image\n");
+    return sim_messagef (SCPE_UNATT, "ES40: set ES40 ROM to an LFU or decompressed SRM image\n");
 if (MEMSIZE < ES40_ROM_MEMORY)
     return SCPE_MEM;
 file = sim_fopen (es40_rom_path, "rb");
 if (!file)
     return sim_messagef (SCPE_OPENERR, "ES40: cannot open SRM image %s\n", es40_rom_path);
-payload = (t_uint64 *) malloc (ES40_ROM_MEMORY);
+size = sim_fsize_ex (file);
+payload = (t_uint64 *) calloc (1, ES40_ROM_MEMORY);
 if (!payload) {
     fclose (file);
     return SCPE_MEM;
@@ -365,13 +443,22 @@ if (!payload) {
 
 /* The decompressed image starts with little-endian PC and PAL_BASE
    quadwords followed by the contents of the first 2 MiB of guest RAM. */
-if (sim_fread (&pc, sizeof (pc), 1, file) == 1 &&
-    sim_fread (&pal_base, sizeof (pal_base), 1, file) == 1 &&
-    sim_fread (payload, sizeof (*payload), ES40_ROM_MEMORY / sizeof (*payload),
-        file) == ES40_ROM_MEMORY / sizeof (*payload) &&
-    fgetc (file) == EOF && !ferror (file) &&
-    (pc & 3) == 1 && (pc & ~3ULL) < ES40_ROM_MEMORY &&
-    !(pal_base & ~ES40_PA_MASK) && !(pal_base & 0x7FFF)) {
+if (size == ES40_ROM_MEMORY + 16) {
+    if (sim_fread (&pc, sizeof (pc), 1, file) == 1 &&
+        sim_fread (&pal_base, sizeof (pal_base), 1, file) == 1 &&
+        sim_fread (payload, sizeof (*payload), ES40_ROM_MEMORY / sizeof (*payload),
+            file) == ES40_ROM_MEMORY / sizeof (*payload))
+        status = SCPE_OK;
+    }
+else
+    status = es40_read_lfu (file, size, payload, &pc, &pal_base);
+if (ferror (file))
+    status = SCPE_IOERR;
+fclose (file);
+if (status == SCPE_OK && ((pc & 3) != 1 || (pc & ~3ULL) >= ES40_ROM_MEMORY ||
+    (pal_base & ~ES40_PA_MASK) || (pal_base & 0x7FFF)))
+    status = SCPE_FMT;
+if (status == SCPE_OK) {
     memcpy (M, payload, ES40_ROM_MEMORY);
     memset (R, 0, sizeof (R[0]) * 32);
     status = es40_reset (NULL);
@@ -381,13 +468,12 @@ if (sim_fread (&pc, sizeof (pc), 1, file) == 1 &&
         pc_align = 0;
         }
     }
-if (ferror (file))
-    status = SCPE_IOERR;
 free (payload);
-fclose (file);
-if (status != SCPE_OK)
-    return sim_messagef (status, "ES40: invalid decompressed SRM image %s\n", es40_rom_path);
-return SCPE_OK;
+if (status == SCPE_NOFNC)
+    return sim_messagef (status, "ES40: LFU images require zlib or a decompressed SRM image\n");
+if (status == SCPE_FMT)
+    return sim_messagef (status, "ES40: invalid SRM image %s\n", es40_rom_path);
+return status;
 }
 
 /* Typhoon reference manual, section 10.1.3.6. A TIGbus byte occupies one
@@ -1262,7 +1348,7 @@ static MTAB es40_mod[] = {
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NODE500",
       es40_set_de500, NULL, NULL, "Remove the DE500-BA from PCI hose 1" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "ROM",
-      es40_set_rom, NULL, NULL, "Set the decompressed ES40 SRM image" },
+      es40_set_rom, NULL, NULL, "Set the ES40 LFU or decompressed SRM image" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 1, NULL, "FLASH",
       es40_set_flash, NULL, NULL, "Load a read-only 2 MiB raw system flash image" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFLASH",
