@@ -2206,7 +2206,6 @@ typedef struct {
 static t_bool jit_np_pre = FALSE;                       /* the fetch jit_xfer did */
 static uint32 jit_np_ir = 0;                            /* for fast_newpage */
 
-#if defined (__x86_64__)
 static JIT_XRET jit_xfer_lookup (t_uint64 target, uint32 rem)
 {
 JIT_XRET nx = { NULL, NULL };
@@ -2372,6 +2371,7 @@ JIT_STAT (jit_st_xf[0]++);
 return nx;
 }
 
+#if defined (__x86_64__)
 static JIT_XRET jit_xfer_far (uint32 off, int32 rel, uint32 rem)
 {
 return jit_xfer ((jit_st.pcbase + off + (t_uint64) (t_int64) rel) & M64, rem);

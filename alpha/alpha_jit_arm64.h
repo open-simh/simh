@@ -5,7 +5,7 @@
 
    Included by alpha_cpu.c. A shared AAPCS64 entry saves the callee-saved
    registers once per chain. Each block checks its own event budget and
-   instruction words before executing, even on a same-page transfer. */
+   instruction words before executing, even after a page change. */
 
 #ifndef ALPHA_JIT_ARM64_H_
 #define ALPHA_JIT_ARM64_H_
@@ -33,7 +33,7 @@ typedef char a64_layout_check[(offsetof (JIT_STATE, rem) == 0 &&
     offsetof (JIT_STATE, off) == 4 && offsetof (JIT_STATE, ir) == 8 &&
     offsetof (JIT_ROW, rtag) == 0 && offsetof (JIT_ROW, wtag) == 8 &&
     offsetof (JIT_ROW, bias) == 16 && sizeof (JIT_ROW) == 64 &&
-    PCQ_MASK == 63 && sizeof (void *) == 8) ? 1 : -1];
+    VA_N_OFF == 13 && PCQ_MASK == 63 && sizeof (void *) == 8) ? 1 : -1];
 
 typedef struct {
     uint32 code[JIT_MAX_LEN * 56 + 96];
@@ -88,14 +88,19 @@ a64_imm (c, 16, target);
 a64_emit (c, 0xD63F0200);                              /* BLR X16 */
 }
 
-static void a64_exit (A64_CODE *c, uint32 reason, uint32 off)
+static void a64_return (A64_CODE *c, uint32 reason)
 {
 uint32 back;
 
 a64_imm (c, 0, reason);
-a64_imm (c, 1, off);
 back = ((uint32) (jit_hot - jit_code) - sizeof (a64_entry)) / 4 + c->used;
 a64_emit (c, 0x14000000 | ((0u - back) & 0x3FFFFFF)); /* B shared epilogue */
+}
+
+static void a64_exit (A64_CODE *c, uint32 reason, uint32 off)
+{
+a64_imm (c, 1, off);
+a64_return (c, reason);
 }
 
 /* Fix up a local 19-bit conditional branch or literal load. */
@@ -108,6 +113,44 @@ if (at < sizeof (c->code) / sizeof (c->code[0]))
 static void a64_bool (A64_CODE *c, uint32 cond)
 {
 a64_emit (c, 0x1A9F07E0 | ((cond ^ 1) << 12));         /* CSET W0,cond */
+}
+
+/* The variable shifts use the low six bits of the bit count, so scaling
+   by eight selects the low three bits of the Alpha byte offset. */
+static void a64_bytes (A64_CODE *c, uint32 fn)
+{
+uint32 bits = 8u << ((fn >> 4) & 3);
+uint32 mask = (bits - 1) << 10;
+t_bool high = (fn & 0x40) != 0;
+
+a64_emit (c, 0xD37DF021);                             /* LSL X1,X1,#3 */
+if (high)
+    a64_emit (c, 0xCB0103E1);                         /* NEG X1,X1 */
+switch (fn & 15) {
+    case 6: case 10:                                   /* EXTxx */
+        a64_emit (c, high ? 0x9AC12000 : 0x9AC12400);  /* LSLV/LSRV X0,X0,X1 */
+        if (bits < 64)
+            a64_emit (c, 0x92400000 | mask);           /* AND X0,X0,#mask */
+        break;
+    case 11: case 7:                                   /* INSxx */
+        if (bits < 64)
+            a64_emit (c, 0x92400000 | mask);
+        a64_emit (c, high ? 0x9AC12400 : 0x9AC12000);  /* LSRV/LSLV X0,X0,X1 */
+        if (high) {                                    /* No high bytes at offset zero */
+            a64_emit (c, 0xF240143F);                  /* TST X1,#63 */
+            a64_emit (c, 0x9A9F1000);                  /* CSEL X0,X0,XZR,NE */
+            }
+        break;
+    case 2:                                            /* MSKxx */
+        a64_emit (c, bits == 64 ? 0x92800002 : 0xB24003E2 | mask); /* MOV X2,#mask */
+        a64_emit (c, high ? 0x9AC12442 : 0x9AC12042);  /* LSRV/LSLV X2,X2,X1 */
+        if (high) {
+            a64_emit (c, 0xF240143F);                  /* TST X1,#63 */
+            a64_emit (c, 0x9A9F1042);                  /* CSEL X2,X2,XZR,NE */
+            }
+        a64_emit (c, 0x8A220000);                      /* BIC X0,X0,X2 */
+        break;
+    }
 }
 
 /* Only non-trapping operations admitted by jit_can reach this emitter. */
@@ -127,7 +170,12 @@ switch (op) {
             case 0x3D: cond = 9; break;                 /* LS */
             case 0x4D: cond = 11; break;                /* LT */
             case 0x6D: cond = 13; break;                /* LE */
-            case 0x0F: goto helper;                     /* CMPBGE */
+            case 0x0F:                                  /* CMPBGE */
+#if defined (__ARM_NEON)
+                break;
+#else
+                goto helper;
+#endif
             default:
                 ins = (fn & 8) ? 0xCB010000 : 0x8B010000; /* SUB/ADD X0,X0,X1 */
                 sext = !(fn & 0x20);
@@ -159,7 +207,20 @@ switch (op) {
             case 0x39: ins = 0x9AC12000; break;         /* LSLV */
             case 0x34: ins = 0x9AC12400; break;         /* LSRV */
             case 0x3C: ins = 0x9AC12800; break;         /* ASRV */
-            default: goto helper;
+            case 0x30: case 0x31:                      /* ZAP/ZAPNOT */
+                if (w & I_ILIT) {
+                    uint32 m = I_GETLIT8 (w);
+
+                    a64_read (c, 0, I_GETRA (w));
+                    a64_imm (c, 1, byte_zap (M64, fn == 0x30 ? m : ~m));
+                    a64_emit (c, 0x8A010000);           /* AND X0,X0,X1 */
+                    a64_write (c, rc);
+                    return;
+                    }
+#if !defined (__ARM_NEON)
+                goto helper;
+#endif
+                break;
             }
         break;
     case OP_IMUL:
@@ -178,6 +239,29 @@ if (scale)
     a64_emit (c, 0xD3400000 | ((64 - scale) << 16) | ((63 - scale) << 10));
 if (ins)
     a64_emit (c, ins);
+#if defined (__ARM_NEON)
+else if (op == OP_IALU && fn == 0x0F) {
+    /* Pack the eight unsigned comparison results into one byte. */
+    a64_emit (c, 0x9E670000);                          /* FMOV D0,X0 */
+    a64_emit (c, 0x9E670021);                          /* FMOV D1,X1 */
+    a64_emit (c, 0x2E213C00);                          /* CMHS V0.8B,V0.8B,V1.8B */
+    a64_imm (c, 2, 0x8040201008040201ULL);
+    a64_emit (c, 0x9E670041);                          /* FMOV D1,X2 */
+    a64_emit (c, 0x0E211C00);                          /* AND V0.8B,V0.8B,V1.8B */
+    a64_emit (c, 0x0E31B800);                          /* ADDV B0,V0.8B */
+    a64_emit (c, 0x0E013C00);                          /* UMOV W0,V0.B[0] */
+    }
+else if (op == OP_ISHFT && (fn == 0x30 || fn == 0x31)) {
+    a64_emit (c, 0x0E010C20);                          /* DUP V0.8B,W1 */
+    a64_imm (c, 2, 0x8040201008040201ULL);
+    a64_emit (c, 0x9E670041);                          /* FMOV D1,X2 */
+    a64_emit (c, 0x0E218C00);                          /* CMTST V0.8B,V0.8B,V1.8B */
+    a64_emit (c, 0x9E660001);                          /* FMOV X1,D0 */
+    a64_emit (c, fn == 0x30 ? 0x8A210000 : 0x8A010000); /* BIC/AND X0,X0,X1 */
+    }
+#endif
+else if (op == OP_ISHFT)
+    a64_bytes (c, fn);
 else if (op == OP_ILOG) {
     if (fn == 0x14 || fn == 0x16)
         a64_emit (c, 0xF240001F);                      /* TST X0,#1 */
@@ -356,6 +440,41 @@ if (next <= VA_M_OFF) {
 a64_exit (c, reason, next);
 }
 
+/* The shared transfer helper validates the fetch and the native entry.
+   Return the entry table alongside the target in X0/X1 (AAPCS64). */
+typedef struct {
+    const uint8 *entry;
+    const uint8 *const *table;
+    } A64_XRET;
+
+static A64_XRET a64_xfer (t_uint64 target, uint32 rem)
+{
+JIT_XRET nx = jit_xfer (target, rem);
+A64_XRET result = { nx.entry, NULL };
+
+if (nx.entry) {
+    uintptr_t off = (uintptr_t) nx.fmem - (uintptr_t) M;
+
+    jit_st.fmem = nx.fmem;
+    result.table = jit_tab[off >> VA_N_OFF]->ent;
+    }
+else jit_st.abs = target;
+return result;
+}
+
+/* X0 holds the complete target. Publish IR before a possible fetch fault. */
+static void a64_cross (A64_CODE *c, uint32 next)
+{
+a64_emit (c, 0xB9000B1B);                             /* STR W27,[X24,#ir] */
+a64_emit (c, 0x2A1403E1);                             /* MOV W1,W20 */
+a64_call (c, (uintptr_t) a64_xfer);
+a64_emit (c, 0xB4000080);                             /* CBZ X0,exit */
+a64_emit (c, 0xAA0103F7);                             /* MOV X23,X1 */
+a64_emit (c, 0xF9400316 | (offsetof (JIT_STATE, fmem) << 7));
+a64_emit (c, 0xD61F0000);                             /* BR X0 */
+a64_exit (c, JIT_ABS, next);
+}
+
 static void a64_transfer (A64_CODE *c, uint32 w, uint32 next)
 {
 uint32 ra = I_GETRA (w), op = I_GETOP (w);
@@ -377,18 +496,31 @@ if (jit_last (w) && ra != 31) {
     a64_write (c, ra);
     }
 if (op == OP_JMP) {
+    uint32 cross;
+
     a64_emit (c, 0xF9400300 | (offsetof (JIT_STATE, pclow) << 7));
     a64_emit (c, 0x927EF442);                         /* AND X2,X2,#-4 */
     a64_emit (c, 0xAA020000);                         /* ORR X0,X0,X2 */
-    a64_emit (c, 0xF9000300 | (offsetof (JIT_STATE, abs) << 7));
-    a64_exit (c, JIT_ABS, next);
+    a64_emit (c, 0xF9400301 | (offsetof (JIT_STATE, pcbase) << 7));
+    a64_emit (c, 0xCA000021);                         /* EOR X1,X1,X0 */
+    a64_emit (c, 0xD34DFC21);                         /* LSR X1,X1,#13 */
+    cross = c->used;
+    a64_emit (c, 0xB5000001);                         /* CBNZ X1,cross */
+    a64_emit (c, 0xD3423001);                         /* UBFX X1,X0,#2,#11 */
+    a64_emit (c, 0xF8617AF0);                         /* LDR X16,[X23,X1,LSL #3] */
+    a64_emit (c, 0xB4000050);                         /* CBZ X16,miss */
+    a64_emit (c, 0xD61F0200);                         /* BR X16 */
+    a64_emit (c, 0x531E7421);                         /* LSL W1,W1,#2 */
+    a64_return (c, JIT_NEXT_TAKEN);
+    a64_patch (c, cross);
+    a64_cross (c, next);
     }
 else if (next + rel <= VA_M_OFF)
     a64_chain (c, next + rel, JIT_NEXT_TAKEN);
 else {
-    a64_imm (c, 0, rel);
-    a64_emit (c, 0xB9000300 | (offsetof (JIT_STATE, rel) << 8));
-    a64_exit (c, JIT_FAR, next);
+    a64_emit (c, 0xF9400300 | (offsetof (JIT_STATE, pcbase) << 7));
+    a64_add_offset (c, (int32) (next + rel));
+    a64_cross (c, next);
     }
 }
 
