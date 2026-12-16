@@ -223,7 +223,10 @@ static uint32 ev6_cached (t_uint64 va, uint32 acc, t_bool instruction, uint32 mo
 {
 t_uint64 page = va >> VA_N_OFF;
 t_uint64 gen = instruction ? itlb_gen : dtlb_gen;
-EV6_PAGE *entry = &(instruction ? ev6_icache : ev6_dcache)[page & (EV6_CACHE_SIZE - 1)];
+/* The JIT indexes pages by their low byte. Use the next byte as
+   well on a miss so 2 MiB strides do not evict both levels together. */
+uint32 index = (uint32) (page ^ (page >> 8)) & (EV6_CACHE_SIZE - 1);
+EV6_PAGE *entry = &(instruction ? ev6_icache : ev6_dcache)[index];
 uint32 fault;
 
 if (entry->gen == gen && entry->page == page && entry->mode == mode && !(acc & ~entry->rights)) {
@@ -261,20 +264,23 @@ return !ev6_cached (va, acc, FALSE, dtlb_cm, pa, rights) &&
     ADDR_IS_MEM (*pa | VA_M_OFF);
 }
 
+/* EV6 shadows two contiguous groups of four integer registers. */
+static SIM_INLINE void ev6_swap_shadow (t_uint64 *regs, t_uint64 *shadow)
+{
+t_uint64 saved[4];
+
+memcpy (saved, regs, sizeof (saved));
+memcpy (regs, shadow, sizeof (saved));
+memcpy (shadow, saved, sizeof (saved));
+}
+
 static void ev6_set_pal_mode (uint32 mode)
 {
-static const uint8 shadow_registers[] = { 4, 5, 6, 7, 20, 21, 22, 23 };
 t_bool shadow_active = mode && (ev6_i_ctl & EV6_I_CTL_SDE);
-uint32 i;
 
 if (shadow_active != ev6_shadow_active) {
-    for (i = 0; i < sizeof (shadow_registers); ++i) {
-        uint32 reg = shadow_registers[i];
-        t_uint64 saved = ev6_shadow[i];
-
-        ev6_shadow[i] = R[reg];
-        R[reg] = saved;
-        }
+    ev6_swap_shadow (&R[4], &ev6_shadow[0]);
+    ev6_swap_shadow (&R[20], &ev6_shadow[4]);
     ev6_shadow_active = shadow_active;
     }
 pal_mode = mode;
@@ -482,8 +488,13 @@ switch (index) {
         if (ev6_i_ctl & (1ULL << 47))
             ev6_i_ctl |= 0xFFFF000000000000ULL;
         ev6_set_pal_mode (pal_mode);
-        ev6_i_va48 = (value & (1u << 15)) != 0;
-        itlb_set_spage ((uint32) ((value >> 3) & 7));
+        /* Changing shadow registers does not change instruction mappings.
+           Invalidate cached fetches when either address control changes. */
+        if (ev6_i_va48 != ((value & (1u << 15)) != 0) ||
+            itlb_spage != ((value >> 3) & 7)) {
+            ev6_i_va48 = (value & (1u << 15)) != 0;
+            itlb_set_spage ((uint32) ((value >> 3) & 7));
+            }
         break;
     case EV6_IC_FLUSH:
     case EV6_IC_FLUSH_ASM:
