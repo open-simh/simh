@@ -487,6 +487,11 @@ if (NOT DO_DEPENDENCY_BUILD)
 ## Don't delete yet ##        endif (NOT PYTHONINTERP_FOUND OR PYTHON_VERSION_MAJOR LESS 3)
 ## Don't delete yet ##    endif ()
 
+    ## CMake only supports runtime dependency collection on these systems.
+    if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.21" AND CMAKE_SYSTEM_NAME MATCHES "^(Windows|Darwin|Linux)$")
+        set(SIMH_RUNTIME_DEPENDENCIES TRUE)
+    endif ()
+
     message(STATUS "Adding simulators")
     include(simh-simulators)
 

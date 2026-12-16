@@ -84,7 +84,7 @@ set(CPACK_PACKAGE_CONTACT    "open-simh@nowhere.org")
 set(CPACK_PACKAGE_MAINTAINER "open-simh@nowhere.org")
 
 ## Runtime dependencies:
-if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.21")
+if (SIMH_RUNTIME_DEPENDENCIES)
     ## Don't install runtime dependencies on Linux platforms. The platform's
     ## package management system will take care of this for us.
     if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")

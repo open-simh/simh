@@ -12,6 +12,10 @@ set(NEED_LIBRT FALSE)
 
 add_library(os_features INTERFACE)
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+    target_link_libraries(os_features INTERFACE network)
+endif ()
+
 ## Editline support?
 find_package(EDITLINE)
 if (TARGET Editline::Editline)
