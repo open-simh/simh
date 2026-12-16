@@ -481,6 +481,11 @@ while (*filelist != NULL)
 
 /* OS-dependent routines */
 
+#if (defined (__linux) || defined (__linux__) || defined (__hpux) || defined (_AIX)) && \
+    !defined (DONT_DO_LARGEFILE) && !defined (SIM_NATIVE_FSEEKO)
+#define SIM_USE_LFS64 1
+#endif
+
 /* Optimized file open */
 FILE* sim_fopen (const char *file, const char *mode)
 {
@@ -492,7 +497,7 @@ if (NULL == _sim_expand_homedir (file, namebuf, sizeof (namebuf)))
 #if defined (VMS)
 f = fopen (namebuf, mode, "ALQ=32", "DEQ=4096",
                           "MBF=6", "MBC=127", "FOP=cbt,tef", "ROP=rah,wbh", "CTX=stm");
-#elif (defined (__linux) || defined (__linux__) || defined (__hpux) || defined (_AIX)) && !defined (DONT_DO_LARGEFILE)
+#elif defined (SIM_USE_LFS64)
 f = fopen64 (namebuf, mode);
 #else
 f = fopen (namebuf, mode);
@@ -552,9 +557,9 @@ return (t_offset)_ftelli64 (st);
 
 #endif                                                  /* end Windows */
 
-/* Linux */
+/* Explicit large-file interfaces */
 
-#if defined (__linux) || defined (__linux__) || defined (__hpux) || defined (_AIX)
+#if defined (SIM_USE_LFS64)
 #define S_SIM_IO_FSEEK_EXT_ 1
 int sim_fseeko (FILE *st, t_offset xpos, int origin)
 {
@@ -566,11 +571,7 @@ t_offset sim_ftell (FILE *st)
 return (t_offset)(ftello64 (st));
 }
 
-#endif                                                  /* end Linux with LFS */
-
-/* Apple OS/X */
-
-#if defined (__APPLE__) || defined (__FreeBSD__) || defined(__NetBSD__) || defined (__OpenBSD__) || defined (__CYGWIN__)
+#elif defined (SIM_NATIVE_FSEEKO)
 #define S_SIM_IO_FSEEK_EXT_ 1
 int sim_fseeko (FILE *st, t_offset xpos, int origin)
 {
@@ -582,7 +583,7 @@ t_offset sim_ftell (FILE *st)
 return (t_offset)(ftello (st));
 }
 
-#endif  /* end Apple OS/X */
+#endif  /* file offset interface */
 #endif /* !DONT_DO_LARGEFILE */
 
 /* Default: no OS-specific routine has been defined */
