@@ -2492,20 +2492,6 @@ switch (I_GETOP (w)) {
     }
 }
 
-/* Conditional branch: the stretches of a run that are checked at once
-   end with one (the code after it runs only if it is not taken). */
-
-static t_bool jit_cbr (uint32 w)
-{
-switch (I_GETOP (w)) {
-    case OP_BLBC: case OP_BEQ: case OP_BLT: case OP_BLE:
-    case OP_BLBS: case OP_BNE: case OP_BGE: case OP_BGT:
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
 #if defined (__x86_64__)
 /* Buffers, once.  The globals the translated code reaches from r14 must be
    within a signed 32 bit displacement of d_mini_tlb. */
@@ -3815,10 +3801,6 @@ for (len = 0; (len < JIT_MAX_LEN) && ((fo + 4 * len) <= (VA_M_OFF & ~3)); ) {
     if (!jit_can (w))
         break;
     len++;
-#if defined (__aarch64__)
-    if (jit_cbr (w) || jit_isstore (w))
-        break;
-#endif
     if (jit_last (w))
         break;
     }

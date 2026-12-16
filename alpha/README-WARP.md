@@ -10,10 +10,11 @@ Warp adds a fast interpreter and an optional native JIT to the AlphaServer 1000 
 
 The examples enable the JIT with `set cpu jit` after model selection. The simulator defaults to the interpreter. Native code generation supports little-endian Linux hosts running x86-64 or AArch64 (ARM64). Select `set cpu nojit` when running on a host without native JIT support. Use `show cpu jit` to check the current setting. The DEC 3000 guest clock follows host time by default. To reproduce instruction-based timing, run `ALPHA_M300X_FIXED=1 BIN/alpha DEC3000.ini`.
 
-On AArch64, translated blocks can jump directly to other blocks on the
-same instruction page. Each entry checks the event budget and compares
-the live instructions with the translated words. Stores end a block so
-the next fetch can detect modified code. The host must allow generated
+On AArch64, translated blocks can chain across instruction pages after
+the CPU validates the target mapping. Every block checks the event
+budget and verifies the live instruction words. After a store, the JIT
+rechecks the next instructions before executing them. PALcode transfers
+across pages return to the interpreter. The host must allow generated
 pages to switch from writable to executable.
 
 For ES40, ordinary loads and stores can reuse verified RAM mappings.

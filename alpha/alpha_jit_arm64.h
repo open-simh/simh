@@ -371,15 +371,20 @@ a64_exit (c, JIT_SLOW, fo + i * 4);
 a64_patch (c, ok);
 }
 
+typedef struct {
+    uint32 align, miss, resume;
+    } A64_REFILL;
+
 /* Only ev6_ram_page can populate these tags, and only for a complete
    RAM page. jit_epoch_check invalidates them on DTB or access changes.
    A tag miss or alignment fault takes the original checked path. */
-static void a64_ev6_access (A64_CODE *c, uint32 w, uint32 i, uint32 fo)
+static void a64_ev6_access (A64_CODE *c, uint32 w, uint32 i, uint32 fo,
+    A64_REFILL *refill)
 {
-uint32 op = I_GETOP (w), ra = I_GETRA (w), shift, align = 0, miss, done;
+uint32 op = I_GETOP (w), ra = I_GETRA (w), shift;
 t_bool store = jit_isstore (w);
-static const uint32 loads[] = { 0x39400000, 0x79400000, 0xB9800000, 0xF9400000 };
-static const uint32 stores[] = { 0x39000001, 0x79000001, 0xB9000001, 0xF9000001 };
+static const uint32 loads[] = { 0x38636800, 0x78636800, 0xB8A36800, 0xF8636800 };
+static const uint32 stores[] = { 0x38236801, 0x78236801, 0xB8236801, 0xF8236801 };
 
 switch (op) {
     case OP_LDBU: case OP_STB: shift = 0; break;
@@ -397,35 +402,25 @@ if (op == OP_LDQ_U || op == OP_STQ_U)
     a64_emit (c, 0x927DF000);                          /* AND X0,X0,#-8 */
 else if (shift) {
     a64_emit (c, 0xF240001F | ((shift - 1) << 10));   /* TST X0,#alignment-1 */
-    align = c->used;
+    refill->align = c->used;
     a64_emit (c, 0x54000001);                          /* B.NE slow */
     }
-a64_emit (c, 0xD340FC01 | (VA_N_OFF << 16));           /* LSR X1,X0,#VA_N_OFF */
-a64_emit (c, 0x92401C22);                             /* AND X2,X1,#255 */
+a64_emit (c, 0xD34D5002);                             /* UBFX X2,X0,#13,#8 */
 a64_emit (c, 0x8B021AA2);                             /* ADD X2,X21,X2,LSL #6 */
 a64_emit (c, store ? 0xF9400443 : 0xF9400043);         /* LDR X3,[X2,#wtag/rtag] */
-a64_emit (c, 0xEB01007F);                             /* CMP X3,X1 */
-miss = c->used;
-a64_emit (c, 0x54000001);                             /* B.NE slow */
+a64_emit (c, 0xEB40347F);                             /* CMP X3,X0,LSR #13 */
 a64_emit (c, 0xF9400843);                             /* LDR X3,[X2,#bias] */
-a64_emit (c, 0x8B030000);                             /* ADD X0,X0,X3 */
+refill->miss = c->used;
+a64_emit (c, 0x54000001);                             /* B.NE slow */
 if (store) {
     a64_read (c, 1, ra);
-    a64_emit (c, stores[shift]);
+    a64_emit (c, stores[shift]);                       /* STR [X0,X3] */
     }
 else {
-    a64_emit (c, loads[shift]);
+    a64_emit (c, loads[shift]);                        /* LDR [X0,X3] */
     a64_write (c, ra);
     }
-done = c->used;
-a64_emit (c, 0x14000000);                             /* B done */
-if (c->used > sizeof (c->code) / sizeof (c->code[0]))
-    return;
-if (align)
-    a64_patch (c, align);
-a64_patch (c, miss);
-a64_access (c, w, i, fo);
-c->code[done] |= c->used - done;
+refill->resume = c->used;
 }
 
 /* The entry table is updated when a stale block is removed or replaced.
@@ -524,11 +519,42 @@ else {
     }
 }
 
+/* An earlier store can rewrite the rest of the block. Check words up
+   to and including the next store immediately before executing them. */
+static void a64_check (A64_CODE *c, uint32 fo, uint32 i, uint32 len,
+    uint32 *literal, uint32 *changed)
+{
+uint32 end = i;
+
+while (end + 1 < len && !jit_isstore (c->words[end]))
+    end++;
+for (; i <= end; i++) {
+    uint32 off = fo + i * 4;
+    t_bool pair = !(off & 4) && i < end;
+
+    a64_emit (c, (pair ? 0xF94002C1 : 0xB94002C1) | ((off >> (pair ? 3 : 2)) << 10));
+    literal[i] = c->used;
+    a64_emit (c, pair ? 0x58000002 : 0x18000002);     /* LDR X2/W2,literal */
+    a64_emit (c, 0xEB02003F);                         /* CMP X1,X2 */
+    changed[i] = c->used;
+    a64_emit (c, 0x54000001);                         /* B.NE stale */
+    if (pair)
+        i++;
+    }
+}
+
+static void a64_commit (A64_CODE *c, uint32 n)
+{
+a64_emit (c, 0x51000294 | (n << 10));                 /* SUB W20,W20,#n */
+a64_imm (c, 27, c->words[n - 1]);
+}
+
 static t_bool a64_translate (JIT_BLK *b, uint32 fo)
 {
 A64_CODE c;
-uint32 i, w, op, ra, budget, taken = 0, next = fo + b->len * 4;
-uint32 literal[JIT_MAX_LEN], changed[JIT_MAX_LEN], checks = 0;
+uint32 i, j, w, op, ra, budget, next = fo + b->len * 4;
+uint32 literal[JIT_MAX_LEN] = { 0 }, changed[JIT_MAX_LEN], taken[JIT_MAX_LEN] = { 0 };
+A64_REFILL refill[JIT_MAX_LEN] = { { 0 } };
 size_t bytes, span;
 uint8 *page;
 
@@ -538,21 +564,9 @@ c.words = b->w;
 a64_emit (&c, 0x7100029F | (b->len << 10));            /* CMP W20,#len */
 budget = c.used;
 a64_emit (&c, 0x54000003);                             /* B.LO budget */
-for (i = 0; i < b->len; ) {
-    uint32 off = fo + i * 4;
-    t_bool pair = !(off & 4) && i + 1 < b->len;
-
-    a64_emit (&c, (pair ? 0xF94002C1 : 0xB94002C1) | ((off >> (pair ? 3 : 2)) << 10));
-    literal[i] = c.used;
-    if (pair)
-        literal[i + 1] = 0;
-    a64_emit (&c, pair ? 0x58000002 : 0x18000002);     /* LDR X2/W2,literal */
-    a64_emit (&c, 0xEB02003F);                         /* CMP X1,X2 */
-    changed[checks++] = c.used;
-    a64_emit (&c, 0x54000001);                         /* B.NE stale */
-    i += pair ? 2 : 1;
-    }
 for (i = 0; i < b->len; i++) {
+    if (i == 0 || jit_isstore (b->w[i - 1]))
+        a64_check (&c, fo, i, b->len, literal, changed);
     w = b->w[i];
     op = I_GETOP (w);
     ra = I_GETRA (w);
@@ -580,7 +594,9 @@ for (i = 0; i < b->len; i++) {
             if (op == OP_BLBC || op == OP_BLBS)
                 a64_emit (&c, 0xF240001F);             /* TST X0,#1 */
             else a64_emit (&c, 0xF100001F);            /* CMP X0,#0 */
-            taken = 0x54000000 | cc[op & 7];
+            taken[i] = c.used;
+            a64_emit (&c, 0x54000000 | cc[op & 7]);
+            c.result = ra;
             break;
             }
         default:
@@ -588,32 +604,55 @@ for (i = 0; i < b->len; i++) {
                 break;
             if (es40_fast && JIT_NROWS == 256 &&
                 (jit_flags & (jit_isstore (w) ? JF_ST : JF_LD)))
-                a64_ev6_access (&c, w, i, fo);
+                a64_ev6_access (&c, w, i, fo, &refill[i]);
             else a64_access (&c, w, i, fo);
             break;
         }
     }
 w = b->w[b->len - 1];
-a64_emit (&c, 0x51000294 | (b->len << 10));            /* SUB leaves condition flags intact */
-a64_imm (&c, 27, w);
-if (taken) {
-    uint32 branch = c.used;
-    a64_emit (&c, taken);
-    a64_chain (&c, next, JIT_NEXT_SEQ);
-    a64_patch (&c, branch);
-    a64_transfer (&c, w, next);
-    }
-else if (jit_last (w))
+a64_commit (&c, b->len);
+if (jit_last (w))
     a64_transfer (&c, w, next);
 else a64_chain (&c, next, JIT_NEXT_SEQ);
 
+/* Only the taken path pays for a PC queue update and a transfer. */
+for (i = 0; i < b->len; i++) {
+    if (taken[i]) {
+        a64_patch (&c, taken[i]);
+        a64_commit (&c, i + 1);
+        a64_transfer (&c, b->w[i], fo + (i + 1) * 4);
+        }
+    }
 a64_patch (&c, budget);
 a64_exit (&c, JIT_NEXT_TAKEN, fo);
-for (i = 0; i < checks; i++)
-    a64_patch (&c, changed[i]);
-a64_imm (&c, 0, fo);
-a64_emit (&c, 0xB9000300 | (offsetof (JIT_STATE, rel) << 8));
-a64_exit (&c, JIT_STALE, fo);
+for (i = 0; i < b->len; i = j) {
+    for (j = i; j < b->len; ) {
+        if (literal[j])
+            a64_patch (&c, changed[j]);
+        if (jit_isstore (b->w[j++]))
+            break;
+        }
+    /* Drop the original translation, but resume after completed stores. */
+    if (i)
+        a64_commit (&c, i);
+    a64_imm (&c, 0, fo);
+    a64_emit (&c, 0xB9000300 | (offsetof (JIT_STATE, rel) << 8));
+    a64_exit (&c, JIT_STALE, fo + i * 4);
+    }
+/* Keep refills out of the RAM hit path. Restore the forwarded register
+   on a successful load before rejoining the rest of the block. */
+for (i = 0; i < b->len; i++) {
+    if (!refill[i].miss)
+        continue;
+    if (refill[i].align)
+        a64_patch (&c, refill[i].align);
+    a64_patch (&c, refill[i].miss);
+    w = b->w[i];
+    a64_access (&c, w, i, fo);
+    if (!jit_isstore (w))
+        a64_read (&c, 0, I_GETRA (w));
+    a64_emit (&c, 0x14000000 | ((refill[i].resume - c.used) & 0x3FFFFFF));
+    }
 /* A paired load references two adjacent words through one literal. */
 for (i = 0; i < b->len; i++) {
     if (literal[i])
