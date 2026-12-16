@@ -137,8 +137,8 @@ typedef struct {
 
 /* A TLB-derived entry is reused only while the instruction mini TLB still
    holds the same entry, so itlb_search side effects are unchanged.
-   itlb_gen also changes when itlb_cm, cm_eacc, itlb_spage or the
-   instruction mini TLB tag change, so comparing it covers them. */
+   Changes to address controls and the mini TLB advance itlb_gen. Mode
+   changes advance itlb_gen or invalidate ifc.vpage directly on EV6. */
 
 #define IFC_HIT(va) \
     ((((va) >> VA_N_OFF) == ifc.vpage) && (ifc.gen == itlb_gen))

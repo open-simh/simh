@@ -303,7 +303,7 @@ t_stat cpu_show_hist (FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_stat cpu_show_virt (FILE *of, UNIT *uptr, int32 val, CONST void *desc);
 t_stat cpu_fprint_one_inst (FILE *st, uint32 ir, t_uint64 pc, t_uint64 ra, t_uint64 rb);
 t_stat mikasa_boot_rom (int32 unitno);
-extern uint32 itlb_cm;
+extern uint32 itlb_cm, dtlb_cm;
 extern uint32 itlb_spage;
 extern uint32 cm_eacc;
 extern IFETCH_CACHE ifc;
@@ -1585,9 +1585,25 @@ typedef struct {
     uint8               pad2[16];
     } JIT_ROW;
 
+/* Epoch of the data cache rows: they hold only while the data TLB, the
+   address space, the access rights and the store filter state of
+   mikasa_mem_write are as when they were made. */
+
+typedef struct {
+    t_uint64            gen, qgen;
+    uint32              asn, spage, racc, wacc, qmode;
+    t_bool              dcok;
+    t_uint64            qlo, qhi, msz;
+    const void          *m;
+    } JIT_EPOCH;
+
 typedef struct {
     JIT_STATE           st;
     JIT_ROW             row[JIT_NROWS] __attribute__ ((aligned (64)));
+    JIT_EPOCH           epoch;
+    t_bool              valid;
+    uint32              ndirty;
+    uint8               dirty[JIT_NROWS];
     } JIT_CTX;
 
 #if defined (__x86_64__)
@@ -1596,7 +1612,12 @@ typedef char jit_ctx_check[(sizeof (JIT_ROW) == 64 &&
     offsetof (JIT_CTX, row) == 128) ? 1 : -1];
 #endif
 
-static JIT_CTX jit_ctx __attribute__ ((aligned (64)));
+/* Keep EV6 translations separate by access mode. A bank is checked
+   against the live DTB generation before its rows can be reused. */
+static JIT_CTX jit_banks[MODE_U + 1];
+static JIT_CTX *jit_active = jit_banks;
+
+#define jit_ctx         (*jit_active)
 
 #define jit_st          (jit_ctx.st)
 #define JS(f)           ((int) offsetof (JIT_STATE, f) - 128)
@@ -1616,7 +1637,7 @@ extern t_bool mikasa_store_page_quiet (uint32 mode, t_uint64 pa, t_uint64 lo,
     t_uint64 hi);
 
 typedef uint32 (*JIT_TRAMP) (const uint8 *fmem, t_uint64 *r, int32 fint,
-    const uint8 *entry);
+    const uint8 *entry, const JIT_ROW *rows);
 
 typedef struct {
     const uint8         *chain;                         /* entry (from the fast loop too) */
@@ -1675,7 +1696,7 @@ static uint8 *jit_data = NULL, *jit_data_ptr = NULL;
 static void **jit_slot = NULL;                          /* helper addresses (in jit_code) */
 static JIT_TRAMP jit_tramp = NULL;
 static uint8 *jit_x_common = NULL, *jit_pcq = NULL;
-static int32 jd_pcqp, jd_pcq, jd_nlu, jd_raw14;           /* from &d_mini_tlb */
+static int32 jd_pcqp, jd_pcq, jd_nlu, jd_raw14, jd_lock;  /* from &d_mini_tlb */
 #endif
 static JIT_PAGE **jit_tab = NULL;
 static uint32 jit_ntab = 0;
@@ -1684,24 +1705,12 @@ static uint32 jit_flags = JF_LD | JF_ST;                /* ALPHA_JIT_FLAGS */
 static uint32 jit_st_runs = 0, jit_st_ins = 0, jit_st_flush = 0;   /* SHOW CPU JIT */
 static t_uint64 jit_st_bytes = 0, jit_st_cbytes = 0;
 
-/* Epoch of the data cache rows: they hold only while the data TLB, the
-   address space, the access rights and the store filter state of
-   mikasa_mem_write are as when they were made. */
-
-typedef struct {
-    t_uint64            gen, qgen;
-    uint32              asn, spage, racc, wacc, qmode;
-    t_bool              dcok;
-    t_uint64            qlo, qhi, msz;
-    const void          *m;
-    } JIT_EPOCH;
-
-static JIT_EPOCH jit_ep;
-static t_bool jit_ep_valid = FALSE;
+#define jit_ep          (jit_ctx.epoch)
+#define jit_ep_valid    (jit_ctx.valid)
+#define jit_dirty       (jit_ctx.dirty)
+#define jit_ndirty      (jit_ctx.ndirty)
 static t_bool jit_ep_ok = FALSE;                        /* jit_ep is the epoch of this run of the fast loop */
 static t_bool jit_dc_ok = FALSE;                        /* rows allowed */
-static uint8 jit_dirty[JIT_NROWS];                      /* rows made since the flush */
-static uint32 jit_ndirty = 0;
 
 static void jit_rows_flush (void)
 {
@@ -1717,6 +1726,20 @@ else {
             ~((t_uint64) 0);
     }
 jit_ndirty = 0;
+}
+
+static void jit_rows_reset (void)
+{
+uint32 mode;
+
+for (mode = 0; mode <= MODE_U; mode++) {
+    jit_active = &jit_banks[mode];
+    jit_ep_valid = FALSE;
+    jit_ndirty = JIT_NROWS + 1;
+    jit_rows_flush ();
+    }
+jit_active = jit_banks;
+jit_ep_ok = FALSE;
 }
 
 /* Record a newly usable row once per epoch. Replacing a colliding
@@ -1874,10 +1897,7 @@ if (jit_code != NULL) {
 jit_st_flush++;
 jit_data_ptr = jit_data;
 jit_flush_pending = FALSE;
-jit_ep_valid = FALSE;                                   /* M may have changed */
-jit_ep_ok = FALSE;
-jit_ndirty = JIT_NROWS + 1;
-jit_rows_flush ();
+jit_rows_reset ();
 }
 
 /* A row for the page of ea, after fast_dpa_mapped found its translation
@@ -2379,7 +2399,8 @@ if (ev6) {
     t_uint64 page = target >> VA_N_OFF;
     JIT_EV6_FETCH *cache = &jit_ev6_fetch[page & (JIT_EV6_PAGES - 1)];
 
-    if (cache->fetch.gen == itlb_gen && cache->fetch.vpage == page) {
+    if (cache->fetch.gen == itlb_gen && cache->fetch.vpage == page &&
+        cache->fetch.cm == itlb_cm) {
         JIT_STAT (jit_st_xf[5]++);
         nx.entry = cache->page->ent[(((uint32) target) & (VA_M_OFF & ~3)) >> 2];
         if (nx.entry == NULL) {
@@ -2670,7 +2691,7 @@ x_mov_rr (1, X_RBP, X_RDI);
 x_op_m (1, 0x8D, X_RBX, X_RSI, X_NOIDX, 0, 128);        /* lea rbx, [rsi + 128] */
 JB3 (0x4C, 0x63, 0xE2);                                 /* movsxd r12, edx */
 x_mov_ri64 (X_R14, (unsigned long long) (uintptr_t) &d_mini_tlb);
-x_mov_ri64 (X_R15, (unsigned long long) (uintptr_t) &jit_ctx.row[0]);
+x_mov_rr (1, X_R15, X_R8);                              /* fifth argument: active rows */
 x_jmp_r (X_RCX);
 
 while ((uintptr_t) jp & 15)
@@ -2727,7 +2748,6 @@ static t_bool jit_init (void)
 {
 void *p;
 const char *e;
-uint32 i;
 
 if (jit_code != NULL)
     return TRUE;
@@ -2758,7 +2778,7 @@ if (mprotect (p, jit_page_size, PROT_READ | PROT_EXEC)) {
 #endif
 #else
 if (!jit_disp (&pcq_p, &jd_pcqp) || !jit_disp (pcq, &jd_pcq) ||
-    !jit_disp (&dtlb_nlu, &jd_nlu) ||
+    !jit_disp (&dtlb_nlu, &jd_nlu) || !jit_disp (&lock_flag, &jd_lock) ||
     !jit_disp (&ev4_state.abox_ipr_raw[14], &jd_raw14))
     return FALSE;
 p = mmap (NULL, JIT_CODE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -2782,10 +2802,7 @@ jit_data_ptr = jit_data;
 #if defined (__x86_64__)
 jit_emit_shared ();
 #endif
-for (i = 0; i < JIT_NROWS; i++)
-    jit_ctx.row[i].rtag = jit_ctx.row[i].wtag = ~((t_uint64) 0);
-jit_ndirty = 0;
-jit_ep_valid = FALSE;
+jit_rows_reset ();
 if ((e = getenv ("ALPHA_JIT_FLAGS")) != NULL)
     jit_flags = (uint32) strtoul (e, NULL, 0);
 #if defined (ALPHA_JIT_SELFTEST) && defined (__x86_64__)
@@ -3676,8 +3693,8 @@ j_slow (b, fo, i);
 cold_end ();
 }
 
-/* LDQ_U, LDL, LDQ (checked inline RAM) and LDL_L,
-   LDQ_L (helper only). */
+/* A locked load establishes the reservation only after a successful
+   access. The miss helper also sets it before returning the result. */
 
 static void j_load (JIT_BLK *b, uint32 fo, uint32 i, uint32 w)
 {
@@ -3691,19 +3708,9 @@ void **slot = (op == OP_LDQ_U)? &jit_slot[SL_LDQ_U]:
 j_ea (rb, d);
 if (op == OP_LDQ_U)
     x_alu_ri (1, XA_AND, X_RAX, -8);
-if ((op == OP_LDL_L) || (op == OP_LDQ_L)) {
-    x_mov_rr (1, X_RDI, X_RAX);
-    x_mov_ri32 (X_RSI, ra);
-    x_call_slot (slot);
-    JB2 (0x85, 0xC0);                                   /* test eax, eax */
-    jc = x_jcc32 (XC_E);
-    cold_begin ();
-    x_patch32 (jc, jp);
-    j_slow (b, fo, i);
-    cold_end ();
-    return;
-    }
-j_ram_memory (FALSE, op == OP_LDL ? 4 : 8, jit_cold);
+j_ram_memory (FALSE, (op == OP_LDL || op == OP_LDL_L) ? 4 : 8, jit_cold);
+if (op == OP_LDL_L || op == OP_LDQ_L)
+    x_mov_mi (0, X_R14, X_NOIDX, 0, jd_lock, 1);
 xs (X_RAX, ra);
 back = jp;
 cold_begin ();
@@ -3720,16 +3727,15 @@ j_slow (b, fo, i);
 cold_end ();
 }
 
-/* STL, STQ, STQ_U (checked inline RAM) and STL_C, STQ_C
-   (helper only).  The helpers return 1 if the instruction is done and the
-   run goes on, 0 if it cannot be done here, 2 if it must leave as after the
-   store of the fast loop (the state is out). */
+/* A failed conditional store must not touch the target address. Let
+   the helper handle that case and any translation or alignment miss.
+   Leave the reservation intact until the checked write completes. */
 
 static void j_store (JIT_BLK *b, uint32 fo, uint32 i, uint32 w)
 {
 uint32 op = I_GETOP (w), ra = I_GETRA (w), rb = I_GETRB (w);
 int32 d = (int32) SEXT_MDSP (I_GETMDSP (w));
-unsigned char *jc = NULL, *back = NULL, *jn;
+unsigned char *back, *jn;
 void **slot = (op == OP_STL)? &jit_slot[SL_STL]:
     ((op == OP_STQ)? &jit_slot[SL_STQ]: ((op == OP_STQ_U)? &jit_slot[SL_STQ_U]:
     ((op == OP_STL_C)? &jit_slot[SL_STL_C]: &jit_slot[SL_STQ_C])));
@@ -3738,12 +3744,19 @@ t_bool locked = (op == OP_STL_C) || (op == OP_STQ_C);
 j_ea (rb, d);
 if (op == OP_STQ_U)
     x_alu_ri (1, XA_AND, X_RAX, -8);
-if (!locked) {
-    xl (X_R8, ra);
-    j_ram_memory (TRUE, op == OP_STL ? 4 : 8, jit_cold);
-    back = jp;
-    cold_begin ();
+if (locked) {
+    x_alu_mi (0, XA_CMP, X_R14, X_NOIDX, 0, jd_lock, 0);
+    x_jcc_to (XC_E, jit_cold);
     }
+xl (X_R8, ra);
+j_ram_memory (TRUE, (op == OP_STL || op == OP_STL_C) ? 4 : 8, jit_cold);
+if (locked) {
+    if (ra != 31)
+        x_mov_mi (1, X_RBX, X_NOIDX, 0, RD (ra), 1);
+    x_mov_mi (0, X_R14, X_NOIDX, 0, jd_lock, 0);
+    }
+back = jp;
+cold_begin ();
 x_mov_rr (1, X_RDI, X_RAX);                             /* the helper */
 x_mov_ri32 (X_RSI, ra);
 x_mov_ri32 (X_RDX, i + 1);
@@ -3752,18 +3765,13 @@ x_mov_ri32 (X_R8, w);
 x_mov_rr (0, X_R9, X_R12);
 x_call_slot (slot);
 x_alu_ri (0, XA_CMP, X_RAX, 1);
-if (!locked) {
-    x_jcc_to (XC_E, back);
-    }
-else jc = x_jcc32 (XC_E);
+x_jcc_to (XC_E, back);
 JB2 (0x85, 0xC0);                                       /* test eax, eax */
 jn = x_jcc32 (XC_NE);
 j_slow (b, fo, i);
 x_patch32 (jn, jp);
 x_jmp_to (jit_xw[JIT_STORE_OUT]);                       /* the state is out */
-if (!locked)
-    cold_end ();
-else x_patch32 (jc, jp);
+cold_end ();
 }
 
 /* Conditional branch on R[ra]: jump over the taken path if not taken. */
@@ -4815,6 +4823,16 @@ while (reason == 0) {
         FAST_ISHFT_FNCS (FAST_OPR, ishft, r)
         FAST_ISHFT_FNCS (FAST_OPR, ishft, l)
 
+    fast_call_pal:
+        /* Keep reserved functions and pending traps on the ordinary path.
+           ev6_call_pal checks privilege and selects the PAL shadow bank. */
+        if (!es40_fast || trap_summ || (I_GETPAL (w) & ~0xBFu))
+            goto fast_exit_slow;
+        FAST_COMMIT;
+        FAST_SYNC_OUT;
+        reason = ev6_call_pal (I_GETPAL (w));
+        continue;
+
     fast_pal_hw:
         /* Decoded pages can be shared with a virtual mapping. Leave
            privilege checks for non-PAL execution to the ordinary path. */
@@ -4834,6 +4852,14 @@ while (reason == 0) {
                 }
             }
         intr_summ = pal_mode ? 0 : pal_eval_intr (1);
+        /* HW_RET changes the fetch from physical to virtual. Resume only
+           after checking interrupts, and fetch through the virtual ITB even
+           if the return address has the same page number as the PALcode. */
+        if (es40_fast && !pal_mode && !reason && !intr_summ && dmapen &&
+            fint > 0 && I_GETOP (w) == OP_PAL1E) {
+            fpc = PC;
+            goto fast_newpage;
+            }
         if (reason || !pal_mode || PC != fpc || !dmapen)
             continue;
         /* IPR writes can change access rights, translations and counters.
@@ -4995,6 +5021,12 @@ while (reason == 0) {
         if ((uint32) fint < fjb->len)                   /* events before its end */
             goto *fjb->h;
     fast_jit_run:                                       /* fjb is the run at fo */
+        /* Select the rows before filling the adjacent run state. */
+        if (!jit_ep_ok) {
+            jit_active = &jit_banks[es40_fast ? dtlb_cm : MODE_K];
+            jit_epoch_check (fspage, fracc, fwacc);
+            jit_ep_ok = TRUE;
+            }
         jit_st.pcbase = fpc & ~((t_uint64) (VA_M_OFF & ~3));
         jit_st.pclink = jit_st.pcbase & ~((t_uint64) 3);
         jit_st.pclow = jit_st.pcbase & 3;
@@ -5008,16 +5040,12 @@ while (reason == 0) {
         jit_st.vpage = fvpage;
         jit_st.fmem = fmem;
         jit_st.moved = 0;
-        if (!jit_ep_ok) {                               /* only the fast loop's stores and */
-            jit_epoch_check (fspage, fracc, fwacc);     /* what is outside it change the epoch */
-            jit_ep_ok = TRUE;
-            }
 #if defined (__aarch64__)
         if (jit_flush_pending)                          /* a page may no longer be executable */
             goto fast_exit_slow;
         fjk = a64_run (fmem, fjpage, fjb, fo, fint);
 #else
-        fjk = jit_tramp (fmem, R, fint, fjb->chain);
+        fjk = jit_tramp (fmem, R, fint, fjb->chain, jit_ctx.row);
 #endif
         if (jit_st.moved) {                             /* went on in other pages: */
             jit_st.moved = 0;                           /* the fast page is the last */
@@ -5099,6 +5127,10 @@ while (reason == 0) {
 
         case OP_PAL19: case OP_PAL1B: case OP_PAL1D: case OP_PAL1E: case OP_PAL1F:
             fh = (es40_fast || m300x_fast) ? &&fast_pal_hw : &&fast_exit_slow;
+            break;
+
+        case OP_PAL:
+            fh = es40_fast ? &&fast_call_pal : &&fast_exit_slow;
             break;
 
         case OP_IALU:

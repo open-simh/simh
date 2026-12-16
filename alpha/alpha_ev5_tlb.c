@@ -163,8 +163,8 @@ return dtlb_search (vpn);
 
 /* Generation of the instruction translation state.  It changes whenever an
    ITLB entry or the instruction mini TLB is invalidated or replaced, and
-   whenever itlb_cm, cm_eacc or itlb_spage change, so a translation cached
-   by ReadI can be reused only while it is current. */
+   whenever itlb_spage changes. Mode changes also advance it except on
+   EV6, where fetch caches check the mode or are invalidated directly. */
 
 t_uint64 itlb_gen = 1;
 
@@ -795,7 +795,12 @@ void itlb_set_cm (uint32 mode)
 {
 itlb_cm = mode;
 cm_eacc = ACC_E (mode);
-itlb_gen++, IFC_FAST_INVALIDATE ();
+/* EV6 caches validate the mode on each lookup. Discard the untagged
+   current fetch, but keep translations for when PAL restores the mode. */
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    ifc.vpage = M64;
+else ++itlb_gen;
+IFC_FAST_INVALIDATE ();
 return;
 }
 
