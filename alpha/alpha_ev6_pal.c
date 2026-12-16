@@ -293,18 +293,35 @@ dmapen = 1;                                            /* PALmode bypasses only 
 void ev6_pcc_sync (t_bool restart)
 {
 static double start;
+static t_uint64 last;
 static uint32 base;
 double now;
 
 if (!pcc_enb || sim_step)
     return;
+#if defined (__APPLE__) && defined (__aarch64__)
+/* Darwin rounds CLOCK_MONOTONIC to microseconds. The SRM interrupt
+   handler samples RPCC only a few instructions apart to detect a
+   stalled counter. Use the high-resolution uptime clock between
+   simulator restarts, which reset the origin below. */
+now = (double) clock_gettime_nsec_np (CLOCK_UPTIME_RAW) * 1.0e-9;
+#else
 now = sim_timer_running_time ();
+#endif
 if (restart || now < start) {
     base = PCC_L;
     start = now;
+    last = 0;
     }
-else
-    PCC_L = base + (uint32) (t_uint64) ((now - start) * alpha_cpu_get_profile ()->frequency_hz);
+else {
+    t_uint64 ticks = (t_uint64) ((now - start) * alpha_cpu_get_profile ()->frequency_hz);
+
+    /* Separate counter reads take at least one EV6 cycle, even if the
+       host clock returns the same sample. Keep the original time base
+       so the next distinct sample absorbs any extra cycles. */
+    last = (ticks > last) ? ticks : last + 1;
+    PCC_L = base + (uint32) last;
+    }
 }
 
 void ev6_reset (t_uint64 pal_base)
