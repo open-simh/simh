@@ -35,8 +35,9 @@ def run():
     oversized = update.copy()
     struct.pack_into('<I', oversized, 0x2644, 0xFFFFFFFF)
     with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / 'erased').write_bytes(b'\xff' * 0x200000)
         for name, image, valid in [
-                ('raw', raw, True), ('lfu', update, True),
+                ('raw', raw, True), ('lfu', update, True), ('flash', raw, True),
                 ('platform', wrong, False), ('truncated', update[:-1], False),
                 ('corrupt', damaged, False), ('length', oversized, False),
                 ('address', lfu(word, 0x200000), False),
@@ -44,7 +45,17 @@ def run():
             (Path(tmp) / 'firmware').write_bytes(image)
             commands = ('set cpu es40\nset cpu 256m\nset es40 rom=firmware\n'
                         'dep 8000 1234\nbreak 8000\nset runlimit 10 instructions\n'
-                        'boot cpu\nex 8000\nquit\n')
+                        'boot cpu\nex 8000\n')
+            if name == 'flash':
+                commands = 'set es40 flash=erased\n' + commands
+            if valid:
+                # Read both cache sizes, CPU sync, SROM and TIG via PAL LDQ.
+                commands += ('dep r12 801100D0000\ndep r13 80110003680\n'
+                             'dep r14 80110000780\ndep -l 1000 6D6C1000\n'
+                             'dep -l 1004 6DEC1040\ndep -l 1008 6E0D1000\n'
+                             'dep -l 100C 6E2E1000\ndep -l 1010 6E4E1040\n'
+                             'dep pc 1000\nstep 5\nex r11,r15,r16,r17,r18\n')
+            commands += 'quit\n'
             result = subprocess.run([binary], cwd=tmp, input=commands, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=15, check=True)
@@ -52,6 +63,9 @@ def run():
             if valid:
                 assert 'Breakpoint, PC: 8000' in output, (name, output)
                 assert '8000:\t8877665544332211' in output, (name, output)
+                expected = (4, 0, 0, 0x80, 4) if name == 'flash' else (4, 8, 0xAA, 0x80, 4)
+                for reg, value in zip((11, 15, 16, 17, 18), expected):
+                    assert f'R{reg}:\t{value:016X}' in output, (name, output)
             else:
                 assert 'invalid SRM image' in output, (name, output)
                 assert '8000:\t0000000000001234' in output, (name, output)

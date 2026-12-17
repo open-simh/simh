@@ -18,6 +18,12 @@
 #define ES40_CCHIP_DRIR 0x801A0000300ULL
 #define ES40_ISA_IRQ    (1ULL << 55)
 #define ES40_CCHIP_CSC  0x801A0000000ULL
+#define ES40_DCHIP_DSC  0x801B0000800ULL
+#define ES40_DCHIP_STR  0x801B0000840ULL
+#define ES40_DCHIP_DREV 0x801B0000880ULL
+#define ES40_DCHIP_DSC2 0x801B00008C0ULL
+#define ES40_DCHIP_LANES 0x0101010101010101ULL
+#define ES40_DCHIP_BC   3u                             /* Eight Dchips, two memory buses */
 #define ES40_CCHIP_AAR0 0x801A0000100ULL
 #define ES40_TIG_HALT   0x801300005C0ULL
 #define ES40_TIG_SMIR   0x80130000040ULL
@@ -25,6 +31,9 @@
 #define ES40_DPR_BASE   0x80110000000ULL
 #define ES40_DPR_SHIFT  6
 #define ES40_DPR_SIZE   0x4000
+#define ES40_DPR_TIG_DONE  0xDA
+#define ES40_DPR_BCACHE_MB 0x3400
+#define ES40_DPR_FLASH_SROM 0x3401
 #define ES40_FLASH_BASE 0x80100000000ULL
 #define ES40_FLASH_SIZE (2u * 1024 * 1024)
 #define ES40_FLASH_SHIFT 6
@@ -99,6 +108,7 @@ static t_bool es40_interval_pending;
 static t_bool es40_ipi_pending;
 static t_uint64 es40_dim0;
 static t_uint64 es40_aar0;
+static t_uint64 es40_str;
 static uint8 es40_tig_halt;
 static t_bool es40_halt_switch;
 static uint8 es40_pci_reset;
@@ -239,6 +249,46 @@ if (es40_ipi_pending)
 return flags;
 }
 
+static uint8 es40_rtc_calendar_read (uint8 index, const struct tm *tm, uint8 control);
+
+/* Both ROM formats enter SRM after board initialization. Publish the
+   corresponding power-on snapshot in dual-port RAM (ES40 Service Guide,
+   Table C-1). The timestamp is always BCD, independent of RTC mode. */
+static void es40_srom_handoff (void)
+{
+static const uint8 calendar[] = { 4, 2, 0, 7, 8, 9 };
+struct tm *tm = localtime (&es40_rtc_last_second);
+uint32 i;
+t_uint64 str, csc, value;
+
+if (tm)
+    for (i = 0; i < sizeof (calendar); ++i)
+        es40_dpr[0x10 + i] = es40_rtc_calendar_read (calendar[i], tm, ES40_RTC_24HR);
+/* Check the board state through the physical register paths used by SRM. */
+es40_dpr[0] = 1;                                        /* EV6 BIST complete */
+es40_dpr[2] = es40_read_io (ES40_DCHIP_STR, &str, L_QUAD) &&
+    str == (str & 0x3F) * ES40_DCHIP_LANES;
+es40_dpr[3] = es40_dpr[2] && es40_read_io (ES40_CCHIP_CSC, &csc, L_QUAD) &&
+    ((csc >> 8) & 0x3F) == (str & 0x3F);
+es40_dpr[4] = es40_read_io (ES40_PCHIP0 + 0x300, &value, L_QUAD) && !(value & (1ULL << 46));
+es40_dpr[5] = es40_read_io (ES40_PCHIP1 + 0x300, &value, L_QUAD) && (value & (1ULL << 46));
+es40_dpr[6] = es40_read_io (ES40_CCHIP_DIM0, &value, L_QUAD) && value == 0;
+es40_dpr[7] = es40_read_io (ES40_TIG_SMIR, &value, L_QUAD);
+es40_dpr[8] = 0xDD;                                     /* DPR test started */
+es40_dpr[9] = es40_read_io (ES40_DPR_BASE + (8 << ES40_DPR_SHIFT), &value, L_QUAD) &&
+    value == 0xDD;
+if (es40_dpr[2] && es40_dpr[3] && es40_dpr[4] && es40_dpr[5] &&
+    es40_dpr[6] && es40_dpr[7] && es40_dpr[9])
+    es40_dpr[0x1E] = 0x80;                              /* Primary CPU synchronized */
+es40_dpr[0x1F] = es40_dpr[ES40_DPR_BCACHE_MB] = 4;      /* 6/500 CPU module */
+/* With direct SRM boot the simulator supplies the SROM and TIG functions.
+   Never certify the contents of a separately supplied raw flash image. */
+if (!es40_flash_image && es40_dpr[0x1E] == 0x80) {
+    es40_dpr[ES40_DPR_FLASH_SROM] = 8;
+    es40_dpr[ES40_DPR_TIG_DONE] = 0xAA;
+    }
+}
+
 static t_stat es40_reset (DEVICE *dptr)
 {
 uint32 mhz = alpha_cpu_get_profile ()->frequency_hz / 1000000;
@@ -248,6 +298,7 @@ es40_misc_arbitration = 0;
 es40_interval_pending = FALSE;
 es40_ipi_pending = FALSE;
 es40_dim0 = 0;
+es40_str = 0x29 * ES40_DCHIP_LANES;                    /* IDDW=5, IDDR=9, 32-byte arrays */
 es40_tig_halt = 0;
 es40_pci_reset = 0;
 es40_scsi_pending = FALSE;
@@ -463,6 +514,7 @@ if (status == SCPE_OK) {
     memset (R, 0, sizeof (R[0]) * 32);
     status = es40_reset (NULL);
     if (status == SCPE_OK) {
+        es40_srom_handoff ();
         ev6_reset (pal_base);
         PC = pc & ~3ULL;
         pc_align = 0;
@@ -1199,9 +1251,20 @@ if (pa == ES40_CCHIP_DIR0 || pa == ES40_CCHIP_DRIR) {
         *value &= es40_dim0;
     return TRUE;
     }
+/* Typhoon section 10.2.4. Each Dchip drives one byte of a quadword. */
+if (pa == ES40_DCHIP_DSC || pa == ES40_DCHIP_STR ||
+    pa == ES40_DCHIP_DREV || pa == ES40_DCHIP_DSC2) {
+    if (pa == ES40_DCHIP_STR)
+        *value = es40_str;
+    else if (pa == ES40_DCHIP_DSC)
+        *value = (0x40 | ES40_DCHIP_BC) * ES40_DCHIP_LANES;
+    else
+        *value = pa == ES40_DCHIP_DREV ? ES40_DCHIP_LANES : 0;
+    return TRUE;
+    }
 if (pa == ES40_CCHIP_CSC) {
     /* Two wide PAD buses, both Pchips populated. */
-    *value = (3ULL << 60) | (1u << 14);
+    *value = (3ULL << 60) | (1u << 14) | ((es40_str & 0x3F) << 8) | ES40_DCHIP_BC;
     return TRUE;
     }
 if (pa >= ES40_CCHIP_AAR0 && pa < ES40_CCHIP_AAR0 + 0x100 && !(pa & 63)) {
@@ -1260,6 +1323,10 @@ if (length == L_BYTE && (pic = es40_pic_address (pa)) != NULL) {
     }
 if (length != L_QUAD)
     return FALSE;
+if (pa == ES40_DCHIP_STR) {
+    es40_str = value & (0x3F * ES40_DCHIP_LANES);
+    return TRUE;
+    }
 if (es40_pchip_address (pa, &hose, &index)) {
     if (index < 3)
         es40_pchip_windows[hose][index] = value & 0xFFF00003ULL;
