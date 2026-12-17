@@ -2857,23 +2857,24 @@ else {                                      /* defer non timer wallclock activat
  */
 inst_per_usec = sim_timer_inst_per_sec () / 1000000.0;
 inst_delay_d = floor(inst_per_usec * usec_delay);
-inst_delay = (int32)inst_delay_d;
-if ((inst_delay == 0) && (usec_delay != 0))
-    inst_delay_d = inst_delay = 1;  /* Minimum non-zero delay is 1 instruction */
+if ((inst_delay_d == 0) && (usec_delay != 0))
+    inst_delay_d = 1;  /* Minimum non-zero delay is 1 instruction */
 if (uptr->usecs_remaining != 0.0)   /* No calibrated timer yet, wait one cycle */
-    inst_delay_d = inst_delay = 1;  /* Minimum non-zero delay is 1 instruction */
+    inst_delay_d = 1;  /* Minimum non-zero delay is 1 instruction */
 if (sim_calb_tmr != -1) {
     crtc = &rtcs[sim_calb_tmr];
     if (crtc->hz) {                 /* Calibrated Timer available? */
         int32 inst_til_tick = sim_activate_time (crtc->timer_unit) - 1;
         int32 ticks_til_calib = crtc->hz - crtc->ticks;
         double usecs_per_tick = floor (1000000.0 / crtc->hz);
-        int32 inst_til_calib = inst_til_tick + ((ticks_til_calib - 1) * crtc->currd);
+        /* A calibration interval can exceed INT32_MAX instructions even
+           when scheduling an event only a few microseconds away. */
+        double inst_til_calib = inst_til_tick + (ticks_til_calib - 1) * (double)crtc->currd;
         uint32 usecs_til_calib = (uint32)ceil(inst_til_calib / inst_per_usec);
 
         if ((uptr != crtc->timer_unit) &&                   /* Not scheduling calibrated timer */
             (inst_til_tick > 0)) {                          /* and tick not pending? */
-            if (inst_delay_d > (double)inst_til_calib) {    /* long wait? */
+            if (inst_delay_d > inst_til_calib) {    /* long wait? */
                 stat = sim_clock_coschedule_tmr (uptr, sim_calb_tmr, ticks_til_calib - 1);
                 uptr->usecs_remaining = (stat == SCPE_OK) ? usec_delay - usecs_til_calib : 0.0;
                 sim_debug (DBG_TIM, &sim_timer_dev, "sim_timer_activate_after(%s, %.0f usecs) - coscheduling with with calibrated timer(%d), ticks=%d, usecs_remaining=%.0f usecs, inst_til_tick=%d, ticks_til_calib=%d, usecs_til_calib=%u\n",
