@@ -84,10 +84,14 @@ firmware file unchanged and writes no intermediate image.
 
 ```text
 set es40 rom=clsrmrom.exe
+attach -e dka0 system.img
 boot cpu
 ```
 
-At the SRM prompt, use `boot dka0` if you attached a system disk as DKA0.
+Replace `system.img` with a writable copy of an installed system disk.
+At the SRM prompt, use `boot dka0`. The Flash SROM and TIG diagnostics
+can report errors during startup. The simulator does not model all board
+firmware. With Clipper SRM V7.3-1, startup continues to the SRM prompt.
 Existing `set es40 rom=clsrmrom.decompressed.rom` commands still work,
 including on builds without zlib. The decompressed format contains the
 little-endian PC and PAL base followed by 2 MiB of RAM.
