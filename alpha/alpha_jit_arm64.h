@@ -82,6 +82,10 @@ typedef struct {
     uint32 loop, checked;                              /* body and end of first checked span */
     uint32 used;
     uint32 result;                                      /* guest copy still in X0, or 31 */
+    uint8 host[32];                                     /* Alpha register to X9-X15, zero if absent */
+    uint8 guest[7];
+    uint32 count, dirty;
+    t_bool allocate;
     } A64_CODE;
 
 static void a64_emit (A64_CODE *c, uint32 word)
@@ -111,8 +115,50 @@ for (shift += 16; shift < 64; shift += 16) {
     }
 }
 
+static t_bool a64_integer (uint32 w)
+{
+switch (I_GETOP (w)) {
+    case OP_LDA: case OP_LDAH: case OP_IALU: case OP_ILOG:
+    case OP_ISHFT: case OP_IMUL:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+/* Keep integer values in caller-saved registers between observable
+   instruction boundaries. Once the seven slots are occupied, additional
+   operands use the normal scratch registers and register file. */
+static uint32 a64_slot (A64_CODE *c, uint32 reg)
+{
+if (!c->host[reg] && c->count < 7) {
+    c->host[reg] = 9 + c->count;
+    c->guest[c->count++] = reg;
+    }
+return c->host[reg];
+}
+
+static void a64_spill (A64_CODE *c)
+{
+uint32 i;
+
+for (i = 0; i < c->count; i++) {
+    uint32 reg = c->guest[i];
+
+    if (c->dirty & (1u << reg))
+        a64_emit (c, 0xF9000260 | (reg << 10) | c->host[reg]);
+    c->host[reg] = 0;
+    }
+c->count = c->dirty = 0;
+c->allocate = FALSE;
+}
+
 static void a64_read (A64_CODE *c, uint32 rd, uint32 reg)
 {
+if (c->host[reg]) {
+    a64_emit (c, 0xAA0003E0 | (c->host[reg] << 16) | rd);
+    return;
+    }
 if (reg != 31 && reg == c->result) {
     if (rd)
         a64_emit (c, 0xAA0003E0 | rd);                 /* MOV Xd,X0 */
@@ -126,8 +172,39 @@ else a64_emit (c, 0xF9400260 | (reg << 10) | rd);     /* LDR Xd,[X19,#8*reg] */
 static void a64_write (A64_CODE *c, uint32 reg)
 {
 c->result = reg;
+if (c->host[reg]) {
+    a64_emit (c, 0xAA0003E0 | c->host[reg]);
+    c->dirty |= 1u << reg;
+    return;
+    }
 if (reg != 31)
     a64_emit (c, 0xF9000260 | (reg << 10));            /* STR X0,[X19,#8*reg] */
+}
+
+static uint32 a64_operand (A64_CODE *c, uint32 reg, uint32 scratch)
+{
+uint32 slot;
+
+if (reg == 31)
+    return 31;
+if (c->host[reg])
+    return c->host[reg];
+if (reg == c->result)
+    return 0;
+slot = a64_slot (c, reg);
+if (!slot)
+    slot = scratch;
+a64_emit (c, 0xF9400260 | (reg << 10) | slot);
+return slot;
+}
+
+static void a64_result (A64_CODE *c, uint32 reg, uint32 slot)
+{
+if (slot) {
+    c->dirty |= 1u << reg;
+    c->result = 31;
+    }
+else a64_write (c, reg);
 }
 
 static void a64_call (A64_CODE *c, uintptr_t target)
@@ -304,6 +381,22 @@ if (w & I_ILIT) {
         immediate = TRUE;
         }
     }
+/* Select the actual host registers in the instruction encoding. An
+   immediate ADD/SUB interprets register 31 as SP, so keep its zero
+   operand on the ordinary path. */
+if (c->allocate && ins && !scale && ra != 31 && (!(w & I_ILIT) || immediate)) {
+    uint32 right = immediate ? 0 : a64_operand (c, rb, 1);
+    uint32 left = a64_operand (c, ra, 2);
+    uint32 dest = a64_slot (c, rc);
+
+    if (!immediate)
+        ins = (ins & ~(31u << 16)) | (right << 16);
+    a64_emit (c, ins | (left << 5) | dest);
+    if (sext)
+        a64_emit (c, 0x93407C00 | (dest << 5) | dest);
+    a64_result (c, rc, dest);
+    return;
+    }
 /* Read the other operands before replacing the previous X0 value. */
 if (op == OP_ILOG && !ins)
     a64_read (c, 2, rc);
@@ -355,6 +448,7 @@ a64_write (c, rc);
 return;
 
 helper:
+a64_spill (c);
 a64_imm (c, 0, w);
 a64_call (c, (uintptr_t) jit_opr);
 }
@@ -735,6 +829,9 @@ uint8 *page;
 #endif
 
 memset (c.access, 0, sizeof (c.access));
+memset (c.host, 0, sizeof (c.host));
+c.count = c.dirty = 0;
+c.allocate = FALSE;
 c.used = 0;
 c.result = 31;
 c.words = b->w;
@@ -750,6 +847,13 @@ for (i = 0; i < b->len; i++) {
     w = b->w[i];
     op = I_GETOP (w);
     ra = I_GETRA (w);
+    /* Short sequences already forward their last result in X0. */
+    if (!a64_integer (w)) {
+        if (c.allocate)
+            a64_spill (&c);
+        }
+    else if (!c.allocate && i + 2 < b->len)
+        c.allocate = a64_integer (b->w[i + 1]) && a64_integer (b->w[i + 2]);
     switch (op) {
         case OP_IALU: case OP_ILOG: case OP_ISHFT: case OP_IMUL:
             a64_opr (&c, w);
@@ -759,6 +863,15 @@ for (i = 0; i < b->len; i++) {
                                      : (int32) (I_GETMDSP (w) << 16);
             if (ra == 31)
                 break;
+            if (c.allocate && I_GETRB (w) != 31 && imm >= -4095 && imm <= 4095) {
+                uint32 base = a64_operand (&c, I_GETRB (w), 2);
+                uint32 dest = a64_slot (&c, ra);
+
+                a64_emit (&c, (imm < 0 ? 0xD1000000 : 0x91000000) |
+                    ((uint32) (imm < 0 ? -imm : imm) << 10) | (base << 5) | dest);
+                a64_result (&c, ra, dest);
+                break;
+                }
             if (I_GETRB (w) == 31)
                 a64_imm (&c, 0, (t_uint64) (t_int64) imm);
             else {
@@ -819,6 +932,7 @@ for (i = 0; i < b->len; i++) {
             break;
         }
     }
+a64_spill (&c);
 w = b->w[b->len - 1];
 a64_commit (&c, b->len);
 if (jit_last (w))
