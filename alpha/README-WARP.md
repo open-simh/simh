@@ -103,6 +103,27 @@ Existing `set es40 rom=clsrmrom.decompressed.rom` commands still work,
 including on builds without zlib. The decompressed format contains the
 little-endian PC and PAL base followed by 2 MiB of RAM.
 
+### ES40 console settings
+
+Use `SET ES40 NVRAM=es40.nvr` before `BOOT CPU` to load or create a file
+for the SRM environment sector and RMC FRU EEPROMs. Give each machine
+its own file. Without a file, these settings last until the simulator exits.
+`SHOW ES40 NVRAM` reports the current mode. `SET ES40 NONVRAM` closes
+the file and keeps the current settings in memory. Raw `FLASH` and
+file-backed `NVRAM` are mutually exclusive.
+
+With an installed disk attached as DKA0, use the SRM console to save
+the default boot device and verify it after restarting SIMH.
+
+```text
+P00>>> set bootdef_dev dka0
+P00>>> show bootdef_dev
+P00>>> boot
+```
+
+Set `sys_serial_num` at the SRM prompt to assign your system's identifier.
+The environment file is separate from the firmware and disk images.
+
 ### Optional ES40 peripherals
 
 Use `SET ES40 DE500` before `BOOT CPU` to install a DE500-BA on PCI

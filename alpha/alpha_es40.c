@@ -37,6 +37,9 @@
 #define ES40_FLASH_BASE 0x80100000000ULL
 #define ES40_FLASH_SIZE (2u * 1024 * 1024)
 #define ES40_FLASH_SHIFT 6
+#define ES40_SECTOR_SIZE 0x10000u
+#define ES40_ENV_BASE   0xF0000u                       /* Clipper SRM environment sector */
+#define ES40_NV_HEADER  "ES40-NV1"
 #define ES40_RMC_LENGTH 0xF9
 #define ES40_RMC_QUAL_LO 0xFA
 #define ES40_RMC_QUAL_HI 0xFB
@@ -100,8 +103,13 @@ extern UNIT cpu_unit;
 
 static char es40_rom_path[CBUFSIZE];
 static uint8 *es40_flash_image;
+static FILE *es40_nv_file;
+static char es40_nv_path[CBUFSIZE];
+static uint8 es40_env[ES40_SECTOR_SIZE];
+static t_bool es40_env_initialized;
 static enum {
-    FLASH_ARRAY, FLASH_UNLOCK_1, FLASH_UNLOCK_2, FLASH_AUTOSELECT
+    FLASH_ARRAY, FLASH_UNLOCK_1, FLASH_UNLOCK_2, FLASH_AUTOSELECT,
+    FLASH_PROGRAM, FLASH_ERASE_1, FLASH_ERASE_2, FLASH_ERASE_CONFIRM
     } es40_flash_mode;
 static t_uint64 es40_misc_arbitration;
 static t_bool es40_interval_pending;
@@ -314,6 +322,10 @@ sim_cancel (&es40_units[1]);
 memset (es40_pic, 0, sizeof (es40_pic));
 es40_wss_irq = 0;
 es40_pic[0].mask = es40_pic[1].mask = 0xFF;
+if (!es40_env_initialized) {
+    memset (es40_env, 0xFF, sizeof (es40_env));
+    es40_env_initialized = TRUE;
+    }
 memcpy (es40_dpr, es40_fru, sizeof (es40_dpr));
 memset (es40_ocp, ' ', ES40_OCP_WIDTH);
 memset (es40_pchip_windows, 0, sizeof (es40_pchip_windows));
@@ -353,6 +365,96 @@ strcpy (es40_rom_path, path);
 return SCPE_OK;
 }
 
+/* The on-disk layout is an eight-byte signature, the SRM environment
+   sector and a sparse map of FRU EEPROMs indexed by DPR offset. Transient
+   CPU and RMC mailbox state must never be restored from an EEPROM file. */
+static t_bool es40_fru_page (uint32 page)
+{
+return (page >= 0x01 && page <= 0x2A) ||
+       (page >= 0x31 && page <= 0x33) ||
+       (page >= 0x3B && page <= 0x3F);
+}
+
+static t_stat es40_set_nvram (UNIT *uptr, int32 val, CONST char *path, void *desc)
+{
+uint8 signature[sizeof (ES40_NV_HEADER) - 1];
+uint8 *data;
+size_t size = sizeof (es40_env) + sizeof (es40_fru);
+uint32 page;
+FILE *file;
+t_stat status = SCPE_OK;
+
+if (!val) {
+    if (es40_nv_file)
+        fclose (es40_nv_file);
+    es40_nv_file = NULL;
+    return SCPE_OK;
+    }
+if (!path || !*path || strlen (path) >= sizeof (es40_nv_path))
+    return SCPE_ARG;
+if (es40_flash_image)
+    return sim_messagef (SCPE_ARG, "ES40: select NOFLASH before configuring NVRAM\n");
+data = (uint8 *) malloc (size);
+if (!data)
+    return SCPE_MEM;
+file = sim_fopen (path, "rb+");
+if (file) {
+    if (fread (signature, 1, sizeof (signature), file) != sizeof (signature) ||
+        memcmp (signature, ES40_NV_HEADER, sizeof (signature)) ||
+        fread (data, 1, size, file) != size || fgetc (file) != EOF)
+        status = SCPE_FMT;
+    if (ferror (file))
+        status = SCPE_IOERR;
+    }
+else if (errno == ENOENT && (file = sim_fopen (path, "wb+x")) != NULL) {
+    memset (data, 0xFF, sizeof (es40_env));
+    memset (data + sizeof (es40_env), 0, sizeof (es40_fru));
+    if (fwrite (ES40_NV_HEADER, 1, sizeof (signature), file) != sizeof (signature) ||
+        fwrite (data, 1, size, file) != size || fflush (file))
+        status = SCPE_IOERR;
+    }
+else
+    status = SCPE_OPENERR;
+if (status != SCPE_OK) {
+    if (file)
+        fclose (file);
+    free (data);
+    return sim_messagef (status, "ES40: cannot load or create NVRAM image %s\n", path);
+    }
+if (es40_nv_file)
+    fclose (es40_nv_file);
+es40_nv_file = file;
+strcpy (es40_nv_path, path);
+memcpy (es40_env, data, sizeof (es40_env));
+es40_env_initialized = TRUE;
+for (page = 0; page < ES40_DPR_SIZE / 256; ++page)
+    if (es40_fru_page (page)) {
+        memcpy (es40_fru + page * 256, data + sizeof (es40_env) + page * 256, 256);
+        memcpy (es40_dpr + page * 256, es40_fru + page * 256, 256);
+        }
+es40_flash_mode = FLASH_ARRAY;
+free (data);
+return SCPE_OK;
+}
+
+static t_stat es40_show_nvram (FILE *stream, UNIT *uptr, int32 val, CONST void *desc)
+{
+fprintf (stream, "NVRAM=%s", es40_nv_file ? es40_nv_path : "in memory");
+return SCPE_OK;
+}
+
+static t_bool es40_nv_write (uint32 offset, const uint8 *data, size_t length)
+{
+if (!es40_nv_file)
+    return TRUE;
+if (sim_fseek (es40_nv_file, sizeof (ES40_NV_HEADER) - 1 + offset, SEEK_SET) ||
+    fwrite (data, 1, length, es40_nv_file) != length || fflush (es40_nv_file)) {
+    sim_messagef (SCPE_IOERR, "ES40: failed to write NVRAM image %s\n", es40_nv_path);
+    return FALSE;
+    }
+return TRUE;
+}
+
 static t_stat es40_set_flash (UNIT *uptr, int32 val, CONST char *path, void *desc)
 {
 FILE *file;
@@ -360,6 +462,8 @@ uint8 *image = NULL;
 t_stat status = SCPE_OK;
 
 if (val) {
+    if (es40_nv_file)
+        return sim_messagef (SCPE_ARG, "ES40: select NONVRAM before loading raw flash\n");
     if (!path || !*path)
         return SCPE_ARG;
     file = sim_fopen (path, "rb");
@@ -556,17 +660,35 @@ if (es40_flash_mode == FLASH_AUTOSELECT) {
     switch (index & 0xFFFF) {
         case 0: return 0x01;                            /* AMD manufacturer ID */
         case 1: return 0xAD;                            /* Am29F016 device ID */
-        case 2: return 1;                               /* Every sector is protected */
+        case 2: return es40_flash_image || index - ES40_ENV_BASE >= ES40_SECTOR_SIZE;
         default: return 0;
         }
     }
-return es40_flash_image ? es40_flash_image[index] : 0xFF;
+if (es40_flash_image)
+    return es40_flash_image[index];
+return index - ES40_ENV_BASE < ES40_SECTOR_SIZE ? es40_env[index - ES40_ENV_BASE] : 0xFF;
 }
 
 static t_bool es40_flash_write (uint32 index, uint8 value)
 {
 uint32 address = index & 0x7FFF;
+uint32 offset = index - ES40_ENV_BASE;
+t_bool writable = !es40_flash_image && offset < ES40_SECTOR_SIZE;
 
+/* Am29F016 byte programming can only clear bits. The data cycle accepts
+   every byte, including F0, which otherwise resets command decoding. */
+if (es40_flash_mode == FLASH_PROGRAM) {
+    es40_flash_mode = FLASH_ARRAY;
+    if (writable) {
+        value &= es40_env[offset];
+        if (value != es40_env[offset]) {
+            if (!es40_nv_write (offset, &value, 1))
+                return FALSE;
+            es40_env[offset] = value;
+            }
+        }
+    return TRUE;
+    }
 if (value == 0xF0) {                                   /* Reset to array read mode */
     es40_flash_mode = FLASH_ARRAY;
     return TRUE;
@@ -584,10 +706,26 @@ switch (es40_flash_mode) {
         if (address == 0x5555) {
             if (value == 0x90)
                 es40_flash_mode = FLASH_AUTOSELECT;
-            else if (value == 0x80 || value == 0xA0 || value == 0x20)
-                return FALSE;                          /* Program and erase are unsupported */
+            else if (value == 0x80)
+                es40_flash_mode = FLASH_ERASE_1;
+            else if (value == 0xA0)
+                es40_flash_mode = FLASH_PROGRAM;
             }
         break;
+    case FLASH_ERASE_1:
+        es40_flash_mode = (address == 0x5555 && value == 0xAA) ? FLASH_ERASE_2 : FLASH_ARRAY;
+        break;
+    case FLASH_ERASE_2:
+        es40_flash_mode = (address == 0x2AAA && value == 0x55) ? FLASH_ERASE_CONFIRM : FLASH_ARRAY;
+        break;
+    case FLASH_ERASE_CONFIRM:
+        es40_flash_mode = FLASH_ARRAY;
+        if (writable && value == 0x30) {
+            memset (es40_env, 0xFF, sizeof (es40_env));
+            return es40_nv_write (0, es40_env, sizeof (es40_env));
+            }
+        break;
+    case FLASH_PROGRAM:
     case FLASH_AUTOSELECT:
         break;
     }
@@ -603,17 +741,19 @@ uint8 status = 0;
 /* RMC mailbox layout and statuses are defined in the ES40 Service Guide C.1. */
 if (es40_dpr[ES40_RMC_CMD] == ES40_RMC_EEPROM) {
     uint32 page = offset >> 8;
+    /* SRM stages EEPROM data at the same byte offset within the DPR
+       buffer as in the target FRU. OCP and baud requests start at zero. */
+    const uint8 *data = es40_dpr + ES40_RMC_BUFFER + (offset & 0xFF);
 
     /* Each FRU window spans 256 bytes. Power supply EEPROM halves
        occupy separate windows on either side of the SRM buffer. */
-    if ((offset & 0xFF) + length > 256 ||
-        !((page >= 0x01 && page <= 0x2A) ||             /* DIMMs, CPUs and boards */
-          (page >= 0x31 && page <= 0x33) ||             /* Power supplies, low half */
-          (page >= 0x3B && page <= 0x3F)))              /* SCSI and PS high half */
+    if ((offset & 0xFF) + length > 256 || !es40_fru_page (page))
         status = 0x82;
+    else if (!es40_nv_write (ES40_SECTOR_SIZE + offset, data, length))
+        status = 0x80;
     else {
-        memcpy (es40_fru + offset, es40_dpr + ES40_RMC_BUFFER, length);
-        memcpy (es40_dpr + offset, es40_fru + offset, length);
+        memcpy (es40_fru + offset, data, length);
+        memcpy (es40_dpr + offset, data, length);
         }
     }
 else if (es40_dpr[ES40_RMC_CMD] == ES40_RMC_BAUD) {
@@ -1416,10 +1556,14 @@ static MTAB es40_mod[] = {
       es40_set_de500, NULL, NULL, "Remove the DE500-BA from PCI hose 1" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 0, NULL, "ROM",
       es40_set_rom, NULL, NULL, "Set the ES40 LFU or decompressed SRM image" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 1, "NVRAM", "NVRAM",
+      es40_set_nvram, es40_show_nvram, NULL, "Load or create SRM environment and FRU EEPROM storage" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NONVRAM",
+      es40_set_nvram, NULL, NULL, "Keep current SRM settings in memory only" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 1, NULL, "FLASH",
       es40_set_flash, NULL, NULL, "Load a read-only 2 MiB raw system flash image" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFLASH",
-      es40_set_flash, NULL, NULL, "Expose an erased system flash" },
+      es40_set_flash, NULL, NULL, "Return to the simulated flash and SRM environment" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, NULL, "HALT",
       es40_set_halt, NULL, NULL, "Set the front-panel Halt input (IN or OUT)" },
     { MTAB_XTD | MTAB_VDV, 0, "OCP", NULL,
