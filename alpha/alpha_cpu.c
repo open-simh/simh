@@ -1519,7 +1519,11 @@ static size_t jit_page_size;
 #endif
 
 #define JIT_CODE_SIZE   (32u << 20)                     /* code buffer */
-#define JIT_COLD_SIZE   (12u << 20)                     /* of it: cold stubs, at the end */
+#if defined (__aarch64__)
+#define JIT_COLD_SIZE   (4u << 20)                      /* block descriptors only */
+#else
+#define JIT_COLD_SIZE   (12u << 20)                     /* descriptors and cold stubs */
+#endif
 #define JIT_SHARED_SIZE 4096                            /* of it: start, shared code */
 #define JIT_DATA_SIZE   (16u << 20)                     /* JIT_BLK, JIT_SITE */
 #define JIT_MAX_LEN     64                              /* instr per run */
@@ -1560,9 +1564,12 @@ typedef struct {
     uint32              moved;                          /* went on in another page: */
     t_uint64            pal_limit;                      /* physical RAM size, zero outside PALmode */
 #if defined (__aarch64__)
+    t_uint64            *ram;                           /* paired with pal_limit */
     TLBENT              *dmini;
     uint32              *nlu;
     const t_uint64      *abox14;
+    uint32              *lock;
+    const uint8 *const  *table;                         /* destination entries after a transfer */
 #endif
     } JIT_STATE;                                        /* pcbase, vpage, fmem are its */
 
@@ -1734,6 +1741,13 @@ uint32 mode;
 
 for (mode = 0; mode <= MODE_U; mode++) {
     jit_active = &jit_banks[mode];
+#if defined (__aarch64__)
+    jit_st.ram = M;
+    jit_st.dmini = &d_mini_tlb;
+    jit_st.nlu = &dtlb_nlu;
+    jit_st.abox14 = &ev4_state.abox_ipr_raw[14];
+    jit_st.lock = &lock_flag;
+#endif
     jit_ep_valid = FALSE;
     jit_ndirty = JIT_NROWS + 1;
     jit_rows_flush ();
@@ -2268,6 +2282,22 @@ typedef struct {
     const uint8         *fmem;
     } JIT_XRET;
 
+/* AArch64 also needs the destination table for same-page branches.
+   Keep the page already selected by the fetch instead of looking it up
+   a second time from the physical address. */
+static inline JIT_XRET jit_xfer_entry (const uint8 *entry, const uint8 *fmem,
+    const JIT_PAGE *page)
+{
+JIT_XRET nx = { entry, fmem };
+
+#if defined (__aarch64__)
+jit_st.table = page->ent;
+#else
+(void) page;
+#endif
+return nx;
+}
+
 static t_bool jit_np_pre = FALSE;                       /* the fetch jit_xfer did */
 static uint32 jit_np_ir = 0;                            /* for fast_newpage */
 
@@ -2353,9 +2383,7 @@ else {
     jit_st.vpage = ifc.vpage;
     jit_st.fmem = nmem;
     }
-nx.entry = ent;
-nx.fmem = nmem;
-return nx;
+return jit_xfer_entry (ent, nmem, pg);
 }
 
 static inline JIT_XRET jit_xfer_chain (t_uint64 target, JIT_XRET nx)
@@ -2409,8 +2437,8 @@ if (ev6) {
             JIT_STAT (jit_st_xf[2]++);
             goto miss;
             }
-        nx.fmem = (const uint8 *) cache->fetch.mem;
-        return jit_xfer_chain (target, nx);
+        return jit_xfer_chain (target, jit_xfer_entry (nx.entry,
+            (const uint8 *) cache->fetch.mem, cache->page));
         }
     }
 else {
@@ -2451,8 +2479,8 @@ else {
         ifc_fast_vpage = page;
         jit_st.pclow = target & 3;
         jit_st.vpage = page;
-        jit_st.fmem = nx.fmem = (const uint8 *) cache->mem;
-        return jit_xfer_chain (target, nx);
+        jit_st.fmem = (const uint8 *) cache->mem;
+        return jit_xfer_chain (target, jit_xfer_entry (nx.entry, jit_st.fmem, pg));
         }
     }
 return jit_xfer_slow (target, rem, absolute);
@@ -2468,27 +2496,21 @@ static JIT_XRET jit_xfer_far (uint32 off, int32 rel, uint32 rem)
 return jit_xfer_impl ((jit_st.pcbase + off + (t_uint64) (t_int64) rel) & M64, rem, FALSE, FALSE);
 }
 
-static JIT_XRET jit_xfer_abs (t_uint64 target, uint32 rem)
-{
-return jit_xfer_impl (target, rem, TRUE, FALSE);
-}
-
 static JIT_XRET jit_ev6_xfer_far (uint32 off, int32 rel, uint32 rem)
 {
 return jit_xfer_impl ((jit_st.pcbase + off + (t_uint64) (t_int64) rel) & M64, rem, FALSE, TRUE);
+}
+#endif
+
+static JIT_XRET jit_xfer_abs (t_uint64 target, uint32 rem)
+{
+return jit_xfer_impl (target, rem, TRUE, FALSE);
 }
 
 static JIT_XRET jit_ev6_xfer_abs (t_uint64 target, uint32 rem)
 {
 return jit_xfer_impl (target, rem, TRUE, TRUE);
 }
-#else
-static JIT_XRET jit_xfer (t_uint64 target, uint32 rem)
-{
-return jit_xfer_impl (target, rem, FALSE, es40_fast);
-}
-
-#endif
 
 /* Operate functions from FAST_*_FNCS and non-trapping multiplies. */
 
@@ -2752,9 +2774,6 @@ const char *e;
 if (jit_code != NULL)
     return TRUE;
 #if defined (__aarch64__)
-jit_st.dmini = &d_mini_tlb;
-jit_st.nlu = &dtlb_nlu;
-jit_st.abox14 = &ev4_state.abox_ipr_raw[14];
 #if defined (__APPLE__)
 /* Apple silicon uses a single MAP_JIT region. Only the translating
    thread switches it to write mode while publishing a block. */
@@ -2827,6 +2846,75 @@ if (ppn >= jit_ntab)
 if (jit_tab[ppn] == NULL)
     jit_tab[ppn] = (JIT_PAGE *) calloc (1, sizeof (JIT_PAGE));
 return jit_tab[ppn];
+}
+
+/* Consecutive loads or stores can share a checked RAM translation.
+   Check the lowest address at the widest alignment and access the
+   words in program order. A load changing the base must come last. */
+typedef struct {
+    uint32 first, end, size;
+    int32 low, high;
+    } JIT_GROUP;
+
+static t_bool jit_memory_group (const JIT_BLK *b, uint32 i, JIT_GROUP *group)
+{
+uint32 w = b->w[i], op = I_GETOP (w), rb = I_GETRB (w), end;
+t_bool store = op == OP_STL || op == OP_STQ;
+uint32 size = (op == OP_STL || op == OP_LDL) ? 4 : 8;
+uint32 alternate = op;
+int32 low = (int32) SEXT_MDSP (I_GETMDSP (w)), high = low;
+
+if (!store && op != OP_LDL && op != OP_LDQ)
+    return FALSE;
+if (!(jit_flags & (store ? JF_ST : JF_LD)))
+    return FALSE;
+if (es40_fast && (jit_flags & JF_MIXED))
+    alternate = store ? (size == 4 ? OP_STQ : OP_STL) : (size == 4 ? OP_LDQ : OP_LDL);
+for (end = i; end < b->len; end++) {
+    uint32 next = b->w[end], next_op = I_GETOP (next);
+    int32 d = (int32) SEXT_MDSP (I_GETMDSP (next));
+
+    if ((next_op != op && next_op != alternate) || I_GETRB (next) != rb ||
+        (!store && I_GETRA (next) == 31))
+        break;
+    if ((d > high ? d : high) - (d < low ? d : low) > (int32) VA_M_OFF)
+        break;
+    /* Check the lowest address once at the widest alignment. Keep every
+       quadword at a multiple of eight relative to that address. */
+    if ((d - low) & 3)
+        break;
+    if (d < low && size == 8 && ((d - low) & 7))
+        break;
+    if (next_op == OP_LDQ || next_op == OP_STQ) {
+        if (d > low && ((d - low) & 7))
+            break;
+        size = 8;
+        }
+    if (d < low)
+        low = d;
+    if (d > high)
+        high = d;
+    if (!store && I_GETRA (next) == rb) {
+        end++;
+        break;
+        }
+    }
+if (end < i + 2)
+    return FALSE;
+group->first = i;
+group->end = end;
+group->low = low;
+group->high = high;
+group->size = size;
+return TRUE;
+}
+
+/* Displacement for the physical HW_LD/HW_ST forms accepted by jit_can. */
+static int32 jit_pal_disp (uint32 w)
+{
+if (es40_fast || cpu_model == ALPHA_PLATFORM_M300X)
+    return (int32) ((w & 0xFFF) ^ 0x800) - 0x800;
+return (int32) SEXT_HW_LD_DSP (HW_LD_GETDSP (w));
 }
 
 #if defined (__aarch64__)
@@ -3522,67 +3610,28 @@ else x_op_m (1, size == 4 ? 0x63 : 0x8B, X_RAX, X_RAX, X_NOIDX, 0, 0);
 static void j_load (JIT_BLK *b, uint32 fo, uint32 i, uint32 w);
 static void j_store (JIT_BLK *b, uint32 fo, uint32 i, uint32 w);
 
-/* Consecutive loads or stores may share a checked RAM translation.
-   Use the lowest displacement for the page test, but execute in program
-   order. EV6 can mix aligned longwords and quadwords. A legacy group that
-   crosses a page uses ordinary translated accesses. Faults retain the
-   same instruction boundary as an individual access. Legacy stores share
-   a translation only while the cached page is eligible for inline stores. */
+/* A legacy group crossing a page or missing a writable tag falls
+   back to individual checked accesses at the same fault boundaries. */
 static uint32 j_memory_group (JIT_BLK *b, uint32 fo, uint32 i)
 {
-uint32 w = b->w[i], op = I_GETOP (w), rb = I_GETRB (w), end, j;
-t_bool store = op == OP_STL || op == OP_STQ;
-uint32 size = (op == OP_STL || op == OP_LDL) ? 4 : 8;
-uint32 alternate = op;
-int32 low = (int32) SEXT_MDSP (I_GETMDSP (w)), high = low;
+JIT_GROUP group;
+uint32 j;
+t_bool store = jit_isstore (b->w[i]);
 unsigned char *slow, *hit, *cross = NULL, *store_miss = NULL;
 
-if (!(jit_flags & (store ? JF_ST : JF_LD)))
-    return i;
-if (es40_fast && (jit_flags & JF_MIXED))
-    alternate = store ? (size == 4 ? OP_STQ : OP_STL) : (size == 4 ? OP_LDQ : OP_LDL);
-for (end = i; end < b->len; end++) {
-    uint32 next = b->w[end], next_op = I_GETOP (next);
-    int32 d = (int32) SEXT_MDSP (I_GETMDSP (next));
-
-    if ((next_op != op && next_op != alternate) || I_GETRB (next) != rb ||
-        (!store && I_GETRA (next) == 31))
-        break;
-    if ((d > high ? d : high) - (d < low ? d : low) > (int32) VA_M_OFF)
-        break;
-    /* Check the lowest address once at the widest alignment. Keep every
-       quadword at a multiple of eight relative to that address. */
-    if ((d - low) & 3)
-        break;
-    if (d < low && size == 8 && ((d - low) & 7))
-        break;
-    if (next_op == OP_LDQ || next_op == OP_STQ) {
-        if (d > low && ((d - low) & 7))
-            break;
-        size = 8;
-        }
-    if (d < low)
-        low = d;
-    if (d > high)
-        high = d;
-    if (!store && I_GETRA (next) == rb) {
-        end++;
-        break;
-        }
-    }
-if (end < i + 2)
+if (!jit_memory_group (b, i, &group))
     return i;
 slow = jc_exit_before (b, fo, i, JIT_SLOW, FALSE);
-j_ea (rb, low);
-if (high != low) {
+j_ea (I_GETRB (b->w[i]), group.low);
+if (group.high != group.low) {
     x_mov_rr (0, X_RCX, X_RAX);
     x_alu_ri (0, XA_AND, X_RCX, VA_M_OFF);
-    x_alu_ri (0, XA_CMP, X_RCX, VA_M_OFF - (high - low));
+    x_alu_ri (0, XA_CMP, X_RCX, VA_M_OFF - (group.high - group.low));
     if (es40_fast)
         x_jcc_to (XC_A, slow);
     else cross = x_jcc32 (XC_A);
     }
-store_miss = j_ram_address (store, size, slow,
+store_miss = j_ram_address (store, group.size, slow,
     store && !es40_fast ? NULL : jit_cold);
 if (!store_miss) {
     hit = jp;
@@ -3596,9 +3645,9 @@ if (!store_miss) {
     cold_end ();
     }
 x_mov_rr (1, X_RDI, X_RAX);
-for (j = i; j < end; j++) {
+for (j = i; j < group.end; j++) {
     uint32 ra = I_GETRA (b->w[j]), access = I_GETOP (b->w[j]);
-    int32 off = (int32) SEXT_MDSP (I_GETMDSP (b->w[j])) - low;
+    int32 off = (int32) SEXT_MDSP (I_GETMDSP (b->w[j])) - group.low;
 
     if (store) {
         if (j != i)
@@ -3619,7 +3668,7 @@ if (cross || store_miss) {
     if (store_miss)
         x_patch32 (store_miss, jp);
     j_prev_reg = J_NO_REG;                              /* the range check used RAX */
-    for (j = i; j < end; j++) {
+    for (j = i; j < group.end; j++) {
         if (store) {
             if (j != i)
                 j_check (b, fo, j, j);
@@ -3632,7 +3681,7 @@ if (cross || store_miss) {
         }
     x_patch32 (done, jp);
     }
-return end - 1;
+return group.end - 1;
 }
 
 /* Only plain, unlocked RAM transfers are eligible. The same code may
@@ -3642,11 +3691,8 @@ static void j_pal_physical (JIT_BLK *b, uint32 fo, uint32 i, uint32 w)
 {
 uint32 ra = I_GETRA (w);
 t_bool quad = (w & 0x1000) != 0;
-int32 disp = es40_fast || cpu_model == ALPHA_PLATFORM_M300X
-    ? (int32) ((w & 0xFFF) ^ 0x800) - 0x800
-    : (int32) SEXT_HW_LD_DSP (HW_LD_GETDSP (w));
 
-j_ea (I_GETRB (w), disp);
+j_ea (I_GETRB (w), jit_pal_disp (w));
 x_alu_ri (1, XA_AND, X_RAX, quad ? -8 : -4);
 x_op_m (1, 0x3B, X_RAX, X_R15, X_NOIDX, 0, JS (pal_limit));
 x_jcc_to (XC_AE, jit_cold);
@@ -3893,8 +3939,7 @@ for (i = 0; i < len; i++)
     memcpy (&b->w[i], fmem + fo + 4 * i, 4);
 
 #if defined (__aarch64__)
-(void) pg;
-t_bool emitted = a64_translate (b, fo);
+t_bool emitted = a64_translate (pg, b, fo);
 #if defined (__APPLE__)
 pthread_jit_write_protect_np (1);
 #endif

@@ -45,20 +45,41 @@ static const uint32 a64_mini_refill[] = {
 
 #define A64_MINI_OFFSET (sizeof (a64_entry) + sizeof (a64_leave))
 
+/* A checked access returns here from C. On success resume the block.
+   On failure the helper has already stored the exact exit state. Jump
+   past the two stores in a64_leave and restore the caller's registers. */
+#define A64_ACCESS_OFFSET (A64_MINI_OFFSET + sizeof (a64_mini_refill))
+#define A64_RESTORE_OFFSET (sizeof (a64_entry) + 2 * sizeof (uint32))
+static const uint32 a64_access_stub[] = {
+    0xF81F0FFE,                                       /* STR X30,[SP,#-16]! */
+    0x2A1403E3, 0xB9000B1B,                           /* MOV W3,W20 / STR W27,[X24,#ir] */
+    0x580000B0, 0xD63F0200,                           /* LDR X16,helper / BLR X16 */
+    0xF84107FE,                                       /* LDR X30,[SP],#16 */
+    0x35000000 | (((A64_RESTORE_OFFSET / 4 - A64_ACCESS_OFFSET / 4 - 6) & 0x7FFFF) << 5),
+    0xD65F03C0                                        /* RET */
+    };
+#define A64_HELPER_OFFSET (A64_ACCESS_OFFSET + sizeof (a64_access_stub))
+
 typedef char a64_layout_check[(offsetof (JIT_STATE, rem) == 0 &&
     offsetof (JIT_STATE, off) == 4 && offsetof (JIT_STATE, ir) == 8 &&
+    offsetof (JIT_STATE, ram) == offsetof (JIT_STATE, pal_limit) + 8 &&
+    offsetof (JIT_STATE, pal_limit) <= 63 * 8 &&
     offsetof (JIT_ROW, rtag) == 0 && offsetof (JIT_ROW, wtag) == 8 &&
     offsetof (JIT_ROW, bias) == 16 && sizeof (JIT_ROW) == 64 &&
     offsetof (JIT_ROW, idx) == 24 && offsetof (JIT_ROW, mini) == 32 &&
     sizeof (TLBENT) == 16 && offsetof (TLBENT, tag) == 0 &&
     offsetof (TLBENT, pfn) == 8 && offsetof (TLBENT, pte) == 12 &&
     DTLB_SIZE == 64 && EV4_ABOX_DTB_RR == (1u << 9) &&
-    A64_MINI_OFFSET + sizeof (a64_mini_refill) <= JIT_SHARED_SIZE &&
+    A64_HELPER_OFFSET + sizeof (uintptr_t) <= JIT_SHARED_SIZE &&
     VA_N_OFF == 13 && PCQ_MASK == 63 && sizeof (void *) == 8) ? 1 : -1];
 
 typedef struct {
     uint32 code[JIT_MAX_LEN * 56 + 96];
+    uint32 access[JIT_MAX_LEN];                        /* ADR fixups for the checked accesses */
     const uint32 *words;
+    const JIT_PAGE *page;
+    uint32 fo, len;                                    /* block offset and event budget */
+    uint32 loop, checked;                              /* body and end of first checked span */
     uint32 used;
     uint32 result;                                      /* guest copy still in X0, or 31 */
     } A64_CODE;
@@ -70,13 +91,20 @@ if (c->used < sizeof (c->code) / sizeof (c->code[0]))
 c->used++;
 }
 
-/* X0-X7 and X16 are scratch. */
+/* X0-X8 and X16 are scratch. */
 static void a64_imm (A64_CODE *c, uint32 rd, t_uint64 value)
 {
-uint32 shift;
+uint32 shift = 0;
 
-a64_emit (c, 0xD2800000 | ((value & 0xFFFF) << 5) | rd);  /* MOVZ */
-for (shift = 16; shift < 64; shift += 16) {
+if ((value >> 16) == (M64 >> 16)) {
+    a64_emit (c, 0x92800000 | ((~value & 0xFFFF) << 5) | rd); /* MOVN */
+    return;
+    }
+if (value)
+    while (!((value >> shift) & 0xFFFF))
+        shift += 16;
+a64_emit (c, 0xD2800000 | (shift << 17) | (((value >> shift) & 0xFFFF) << 5) | rd);
+for (shift += 16; shift < 64; shift += 16) {
     uint32 part = (uint32) (value >> shift) & 0xFFFF;
     if (part)
         a64_emit (c, 0xF2800000 | (shift << 17) | (part << 5) | rd);
@@ -124,7 +152,8 @@ a64_imm (c, 1, off);
 a64_return (c, reason);
 }
 
-/* Fix up a local 19-bit conditional branch or literal load. */
+/* The block fits even the 14-bit local displacement of TBZ/TBNZ.
+   Conditional branches and literal loads all encode it at bit five. */
 static void a64_patch (A64_CODE *c, uint32 at)
 {
 if (at < sizeof (c->code) / sizeof (c->code[0]))
@@ -178,8 +207,9 @@ switch (fn & 15) {
 static void a64_opr (A64_CODE *c, uint32 w)
 {
 uint32 op = I_GETOP (w), fn = I_GETIFNC (w), rc = I_GETRC (w);
+uint32 ra = I_GETRA (w), rb = I_GETRB (w), lit = I_GETLIT8 (w);
 uint32 ins = 0, cond = 0, scale = 0;
-t_bool sext = FALSE;
+t_bool sext = FALSE, immediate = FALSE;
 
 if (rc == 31)
     return;
@@ -205,6 +235,14 @@ switch (op) {
             }
         break;
     case OP_ILOG:
+        /* BIS with a zero operand is the Alpha register move. */
+        if (fn == 0x20 && (ra == 31 || (!(w & I_ILIT) && (rb == 31 || ra == rb)))) {
+            if (w & I_ILIT)
+                a64_imm (c, 0, lit);
+            else a64_read (c, 0, ra == 31 ? rb : ra);
+            a64_write (c, rc);
+            return;
+            }
         switch (fn) {
             case 0x14: cond = 1; break;                 /* CMOVLBS */
             case 0x16: cond = 0; break;                 /* CMOVLBC */
@@ -249,13 +287,31 @@ switch (op) {
         sext = fn == 0;
         break;
     }
+/* Use an immediate operand for integer arithmetic, comparisons and
+   shifts. The Alpha literal is unsigned, and shift counts wrap at 64. */
+if (w & I_ILIT) {
+    if (op == OP_IALU && fn != 0x0F) {
+        if (ins)
+            ins = ((fn & 8) ? 0xD1000000 : 0x91000000) | (lit << 10);
+        immediate = TRUE;
+        }
+    else if (op == OP_ISHFT && ins) {
+        uint32 n = lit & 63;
+
+        if (fn == 0x39)
+            ins = 0xD3400000 | (((0u - n) & 63) << 16) | ((63 - n) << 10);
+        else ins = (fn == 0x34 ? 0xD340FC00 : 0x9340FC00) | (n << 16);
+        immediate = TRUE;
+        }
+    }
 /* Read the other operands before replacing the previous X0 value. */
 if (op == OP_ILOG && !ins)
     a64_read (c, 2, rc);
-if (w & I_ILIT)
-    a64_imm (c, 1, I_GETLIT8 (w));
-else a64_read (c, 1, I_GETRB (w));
-a64_read (c, 0, I_GETRA (w));
+if (!(w & I_ILIT))
+    a64_read (c, 1, rb);
+else if (!immediate)
+    a64_imm (c, 1, lit);
+a64_read (c, 0, ra);
 if (scale)
     a64_emit (c, 0xD3400000 | ((64 - scale) << 16) | ((63 - scale) << 10));
 if (ins)
@@ -290,7 +346,7 @@ else if (op == OP_ILOG) {
     a64_emit (c, 0x9A820020 | (cond << 12));           /* CSEL X0,X1,X2,cond */
     }
 else {
-    a64_emit (c, 0xEB01001F);                          /* CMP X0,X1 */
+    a64_emit (c, immediate ? 0xF100001F | (lit << 10) : 0xEB01001F); /* CMP */
     a64_bool (c, cond);
     }
 if (sext)
@@ -323,30 +379,6 @@ switch (op) {
     case OP_STQ_C: return jit_stq_c (ea, ra, n, off, w, rem);
     case OP_LDBU: case OP_LDWU: case OP_STB: case OP_STW:
         return jit_bwx (ea, w);
-    case OP_PAL1B: case OP_PAL1F: {
-        t_bool quad = (w & 0x1000) != 0;
-        int32 disp = es40_fast || cpu_model == ALPHA_PLATFORM_M300X
-            ? (int32) ((w & 0xFFF) ^ 0x800) - 0x800
-            : (int32) SEXT_HW_LD_DSP (HW_LD_GETDSP (w));
-        uint8 *p;
-
-        ea = (base + disp) & (quad ? ~7ULL : ~3ULL);
-        if (ea >= jit_st.pal_limit)
-            return 0;
-        p = (uint8 *) M + ea;
-        if (op == OP_PAL1F)
-            memcpy (p, &R[ra], quad ? 8 : 4);
-        else if (ra != 31) {
-            if (quad)
-                memcpy (&R[ra], p, 8);
-            else {
-                int32 v;
-                memcpy (&v, p, 4);
-                R[ra] = (t_uint64) (t_int64) v;
-                }
-            }
-        return 1;
-        }
     }
 return 0;
 }
@@ -364,64 +396,90 @@ else {
     }
 }
 
-/* Emit the checked C call for RAM misses, PAL transfers, locked operations
-   and disabled inline accesses. A return code of 2 includes the store. */
-static void a64_access (A64_CODE *c, uint32 w, uint32 i, uint32 fo)
+static void a64_commit (A64_CODE *c, uint32 n)
 {
-uint32 ok, failed;
+a64_emit (c, 0x51000294 | (n << 10));                 /* SUB W20,W20,#n */
+a64_imm (c, 27, c->words[n - 1]);
+}
 
-a64_imm (c, 0, w);
+/* Leave before the faulting instruction with the preceding word in W27. */
+static void a64_slow (A64_CODE *c, uint32 i)
+{
+if (i)
+    a64_commit (c, i);
+a64_exit (c, JIT_SLOW, c->fo + i * 4);
+}
+
+/* The block's immutable instruction copy supplies both the current
+   word and the previous IR, even if a store changed the fetch page. */
+static uint32 a64_checked (const uint32 *word, uint32 n, uint32 off, uint32 rem)
+{
+uint32 status = a64_memory (*word, n, off, rem);
+
+if (status == 1)
+    return 0;
+jit_st.rem = rem;
+jit_st.off = off;
+if (status == 2)                                      /* store already completed */
+    return JIT_STORE_OUT;
+jit_st.rem -= n - 1;
+jit_st.off -= 4;
+if (n > 1)
+    jit_st.ir = word[-1];
+return JIT_SLOW;
+}
+
+/* The common stub keeps fault handling out of each load and store. */
+static void a64_access (A64_CODE *c, uint32 i)
+{
+uint32 back;
+
+c->result = 31;
+c->access[i] = c->used;
+a64_emit (c, 0x10000000);                             /* ADR X0,word */
 a64_imm (c, 1, i + 1);
-a64_imm (c, 2, fo + (i + 1) * 4);
-a64_emit (c, 0x2A1403E3);                             /* MOV W3,W20 */
-a64_call (c, (uintptr_t) a64_memory);
-a64_emit (c, 0x7100041F);                             /* CMP W0,#1 */
-ok = c->used;
-a64_emit (c, 0x54000000);                             /* B.EQ continue */
-if (jit_isstore (w)) {
-    failed = c->used;
-    a64_emit (c, 0x34000000);                         /* CBZ W0,failed */
-    a64_exit (c, JIT_STORE_OUT, fo + (i + 1) * 4);
-    a64_patch (c, failed);
-    }
-if (i) {
-    a64_imm (c, 27, c->words[i - 1]);
-    a64_emit (c, 0x51000294 | (i << 10));             /* SUB W20,W20,#i */
-    }
-a64_exit (c, JIT_SLOW, fo + i * 4);
-a64_patch (c, ok);
+a64_imm (c, 2, c->fo + (i + 1) * 4);
+back = ((uint32) (jit_hot - jit_code) - A64_ACCESS_OFFSET) / 4 + c->used;
+a64_emit (c, 0x94000000 | ((0u - back) & 0x3FFFFFF)); /* BL checked access */
 }
 
 typedef struct {
-    uint32 align, miss, resume;
+    uint32 precheck, align, miss, resume;
+    t_bool more;                                       /* another access uses the group base */
     } A64_REFILL;
+
+/* The same page may execute in and out of PALmode. A zero limit sends
+   unprivileged accesses to the interpreter, as does a device address.
+   fdec_check_mem invalidates the block when the RAM allocation changes. */
+static void a64_pal_physical (A64_CODE *c, uint32 w, A64_REFILL *refill)
+{
+uint32 ra = I_GETRA (w);
+t_bool quad = (w & 0x1000) != 0;
+
+a64_read (c, 0, I_GETRB (w));
+c->result = 31;
+a64_add_offset (c, jit_pal_disp (w));
+a64_emit (c, 0xA9400F02 | (offsetof (JIT_STATE, pal_limit) << 12)); /* LDP X2,X3 */
+a64_emit (c, quad ? 0x927DF000 : 0x927EF400);          /* AND X0,X0,#-8/-4 */
+a64_emit (c, 0xEB02001F);                             /* CMP X0,X2 */
+refill->miss = c->used;
+a64_emit (c, 0x54000002);                             /* B.HS slow */
+if (I_GETOP (w) == OP_PAL1F) {
+    a64_read (c, 1, ra);
+    a64_emit (c, quad ? 0xF8236801 : 0xB8236801);      /* STR X1/W1,[X0,X3] */
+    }
+else if (ra != 31) {
+    a64_emit (c, quad ? 0xF8636800 : 0xB8A36800);      /* LDR/LDRSW X0,[X0,X3] */
+    a64_write (c, ra);
+    }
+}
 
 /* Both CPU families install tags only for complete RAM pages. Legacy
    write tags also require that no platform store hook needs the write.
    A tag miss or alignment fault takes the original checked path. */
-static void a64_ram_access (A64_CODE *c, uint32 w, uint32 i, uint32 fo,
-    A64_REFILL *refill)
+static void a64_ram_row (A64_CODE *c, t_bool store, uint32 shift, A64_REFILL *refill)
 {
-uint32 op = I_GETOP (w), ra = I_GETRA (w), shift;
-t_bool store = jit_isstore (w);
-static const uint32 loads[] = { 0x38636800, 0x78636800, 0xB8A36800, 0xF8636800 };
-static const uint32 stores[] = { 0x38236801, 0x78236801, 0xB8236801, 0xF8236801 };
-
-switch (op) {
-    case OP_LDBU: case OP_STB: shift = 0; break;
-    case OP_LDWU: case OP_STW: shift = 1; break;
-    case OP_LDL: case OP_STL: shift = 2; break;
-    case OP_LDQ: case OP_STQ: case OP_LDQ_U: case OP_STQ_U: shift = 3; break;
-    default:
-        a64_access (c, w, i, fo);
-        return;
-    }
-a64_read (c, 0, I_GETRB (w));
-c->result = 31;                                        /* X0 now holds an address */
-a64_add_offset (c, (int32) SEXT_MDSP (I_GETMDSP (w)));
-if (op == OP_LDQ_U || op == OP_STQ_U)
-    a64_emit (c, 0x927DF000);                          /* AND X0,X0,#-8 */
-else if (shift) {
+if (shift) {
     a64_emit (c, 0xF240001F | ((shift - 1) << 10));   /* TST X0,#alignment-1 */
     refill->align = c->used;
     a64_emit (c, 0x54000001);                          /* B.NE slow */
@@ -444,22 +502,121 @@ if (!es40_fast) {
     back = ((uint32) (jit_hot - jit_code) - A64_MINI_OFFSET) / 4 + c->used;
     a64_emit (c, 0x94000000 | ((0u - back) & 0x3FFFFFF)); /* BL mini refill */
     }
+}
+
+/* Keep the checked host base in X8 for a group of aligned accesses.
+   A page crossing or miss uses the original helpers in program order.
+   Each store still has a separate instruction check and fault exit. */
+static void a64_group_access (A64_CODE *c, const JIT_GROUP *group,
+    uint32 i, A64_REFILL *refill)
+{
+uint32 w = c->words[i], op = I_GETOP (w), ra = I_GETRA (w);
+t_bool store = jit_isstore (w), quad = op == OP_LDQ || op == OP_STQ;
+uint32 off = (int32) SEXT_MDSP (I_GETMDSP (w)) - group->low;
+
+if (i == group->first) {
+    a64_read (c, 0, I_GETRB (w));
+    c->result = 31;
+    a64_add_offset (c, group->low);
+    if (group->high != group->low) {
+        uint32 limit = (VA_M_OFF - (group->high - group->low)) >> 2;
+
+        a64_emit (c, 0xD3423001);                      /* UBFX X1,X0,#2,#11 */
+        a64_emit (c, 0xF100003F | (limit << 10));      /* CMP X1,#last word offset */
+        refill->precheck = c->used;
+        a64_emit (c, 0x54000008);                      /* B.HI slow */
+        }
+    a64_ram_row (c, store, group->size == 8 ? 3 : 2, refill);
+    a64_emit (c, 0x8B030008);                          /* ADD X8,X0,X3 */
+    }
+else {
+    refill->miss = c->used;
+    a64_emit (c, 0xB4000008);                          /* CBZ X8,slow */
+    }
+off >>= quad ? 3 : 2;
+if (store) {
+    a64_read (c, 1, ra);
+    a64_emit (c, (quad ? 0xF9000101 : 0xB9000101) | (off << 10));
+    }
+else {
+    a64_emit (c, (quad ? 0xF9400100 : 0xB9800100) | (off << 10));
+    a64_write (c, ra);
+    }
+refill->more = i + 1 < group->end;
+refill->resume = c->used;
+}
+
+static void a64_ram_access (A64_CODE *c, uint32 w, uint32 i,
+    A64_REFILL *refill)
+{
+uint32 op = I_GETOP (w), ra = I_GETRA (w), shift;
+t_bool store = jit_isstore (w);
+t_bool conditional = op == OP_STL_C || op == OP_STQ_C;
+static const uint32 loads[] = { 0x38636800, 0x78636800, 0xB8A36800, 0xF8636800 };
+static const uint32 stores[] = { 0x38236801, 0x78236801, 0xB8236801, 0xF8236801 };
+
+switch (op) {
+    case OP_LDBU: case OP_STB: shift = 0; break;
+    case OP_LDWU: case OP_STW: shift = 1; break;
+    case OP_LDL: case OP_STL: case OP_LDL_L: case OP_STL_C: shift = 2; break;
+    case OP_LDQ: case OP_STQ: case OP_LDQ_U: case OP_STQ_U:
+    case OP_LDQ_L: case OP_STQ_C: shift = 3; break;
+    default:
+        a64_access (c, i);
+        return;
+    }
+/* A failed conditional store skips address translation entirely. Keep
+   X8 live across the mini TLB refill and consume the reservation only
+   after a successful write. The checked helper owns all miss paths. */
+if (conditional) {
+    a64_emit (c, 0xF9400308 | (offsetof (JIT_STATE, lock) << 7));
+    a64_emit (c, 0xB9400101);                          /* LDR W1,[X8] */
+    refill->precheck = c->used;
+    a64_emit (c, 0x34000001);                          /* CBZ W1,slow */
+    }
+a64_read (c, 0, I_GETRB (w));
+c->result = 31;                                        /* X0 now holds an address */
+a64_add_offset (c, (int32) SEXT_MDSP (I_GETMDSP (w)));
+if (op == OP_LDQ_U || op == OP_STQ_U)
+    a64_emit (c, 0x927DF000);                          /* AND X0,X0,#-8 */
+a64_ram_row (c, store, op == OP_LDQ_U || op == OP_STQ_U ? 0 : shift, refill);
 if (store) {
     a64_read (c, 1, ra);
     a64_emit (c, stores[shift]);                       /* STR [X0,X3] */
+    if (conditional) {
+        a64_emit (c, 0xB900011F);                      /* STR WZR,[X8] */
+        if (ra != 31) {
+            a64_imm (c, 1, 1);
+            a64_emit (c, 0xF9000261 | (ra << 10));     /* STR X1,[X19,#8*ra] */
+            }
+        }
     }
 else {
     a64_emit (c, loads[shift]);                        /* LDR [X0,X3] */
     a64_write (c, ra);
+    if (op == OP_LDL_L || op == OP_LDQ_L) {
+        a64_emit (c, 0xF9400308 | (offsetof (JIT_STATE, lock) << 7));
+        a64_imm (c, 1, 1);
+        a64_emit (c, 0xB9000101);                      /* STR W1,[X8] */
+        }
     }
 refill->resume = c->used;
 }
 
-/* The entry table is updated when a stale block is removed or replaced.
-   Every destination starts with the budget and code checks below. */
+/* Link to known targets at translation time. Their code stays allocated
+   until the whole cache is reset and every entry still checks its words
+   and event budget. Later translations are found through the live table. */
 static void a64_chain (A64_CODE *c, uint32 next, uint32 reason)
 {
 if (next <= VA_M_OFF) {
+    const uint8 *entry = next == c->fo ? jit_hot : c->page->ent[next >> 2];
+
+    if (entry) {
+        uint32 back = (uint32) (jit_hot - entry) / 4 + c->used;
+
+        a64_emit (c, 0x14000000 | ((0u - back) & 0x3FFFFFF));
+        return;
+        }
     a64_emit (c, 0xF94002F0 | ((next >> 2) << 10));    /* LDR X16,[X23,#slot*8] */
     a64_emit (c, 0xB4000050);                          /* CBZ X16,exit */
     a64_emit (c, 0xD61F0200);                          /* BR X16 */
@@ -467,37 +624,15 @@ if (next <= VA_M_OFF) {
 a64_exit (c, reason, next);
 }
 
-/* The shared transfer helper validates the fetch and the native entry.
-   Return the entry table alongside the target in X0/X1 (AAPCS64). */
-typedef struct {
-    const uint8 *entry;
-    const uint8 *const *table;
-    } A64_XRET;
-
-static A64_XRET a64_xfer (t_uint64 target, uint32 rem)
-{
-JIT_XRET nx = jit_xfer (target, rem);
-A64_XRET result = { nx.entry, NULL };
-
-if (nx.entry) {
-    uintptr_t off = (uintptr_t) nx.fmem - (uintptr_t) M;
-
-    jit_st.fmem = nx.fmem;
-    result.table = jit_tab[off >> VA_N_OFF]->ent;
-    }
-else jit_st.abs = target;
-return result;
-}
-
 /* X0 holds the complete target. Publish IR before a possible fetch fault. */
 static void a64_cross (A64_CODE *c, uint32 next)
 {
 a64_emit (c, 0xB9000B1B);                             /* STR W27,[X24,#ir] */
 a64_emit (c, 0x2A1403E1);                             /* MOV W1,W20 */
-a64_call (c, (uintptr_t) a64_xfer);
+a64_call (c, (uintptr_t) (es40_fast ? jit_ev6_xfer_abs : jit_xfer_abs));
 a64_emit (c, 0xB4000080);                             /* CBZ X0,exit */
-a64_emit (c, 0xAA0103F7);                             /* MOV X23,X1 */
-a64_emit (c, 0xF9400316 | (offsetof (JIT_STATE, fmem) << 7));
+a64_emit (c, 0xAA0103F6);                             /* MOV X22,X1 */
+a64_emit (c, 0xF9400317 | (offsetof (JIT_STATE, table) << 7));
 a64_emit (c, 0xD61F0000);                             /* BR X0 */
 a64_exit (c, JIT_ABS, next);
 }
@@ -542,6 +677,13 @@ if (op == OP_JMP) {
     a64_patch (c, cross);
     a64_cross (c, next);
     }
+else if (next + rel == c->fo && next <= c->checked) {
+    /* No store preceded this branch. Device events run outside the
+       chain, so only the full entry budget needs checking again. */
+    a64_emit (c, 0x7100029F | (c->len << 10));         /* CMP W20,#len */
+    a64_emit (c, 0x54000002 | (((c->loop - c->used) & 0x7FFFF) << 5)); /* B.HS body */
+    a64_exit (c, JIT_NEXT_TAKEN, c->fo);
+    }
 else if (next + rel <= VA_M_OFF)
     a64_chain (c, next + rel, JIT_NEXT_TAKEN);
 else {
@@ -553,38 +695,37 @@ else {
 
 /* An earlier store can rewrite the rest of the block. Check words up
    to and including the next store immediately before executing them. */
-static void a64_check (A64_CODE *c, uint32 fo, uint32 i, uint32 len,
-    uint32 *literal, uint32 *changed)
+static void a64_check (A64_CODE *c, uint32 i, uint32 *literal, uint32 *changed)
 {
-uint32 end = i;
+uint32 start = i, end = i;
 
-while (end + 1 < len && !jit_isstore (c->words[end]))
+while (end + 1 < c->len && !jit_isstore (c->words[end]))
     end++;
 for (; i <= end; i++) {
-    uint32 off = fo + i * 4;
+    uint32 off = c->fo + i * 4;
     t_bool pair = !(off & 4) && i < end;
 
     a64_emit (c, (pair ? 0xF94002C1 : 0xB94002C1) | ((off >> (pair ? 3 : 2)) << 10));
     literal[i] = c->used;
     a64_emit (c, pair ? 0x58000002 : 0x18000002);     /* LDR X2/W2,literal */
-    a64_emit (c, 0xEB02003F);                         /* CMP X1,X2 */
-    changed[i] = c->used;
-    a64_emit (c, 0x54000001);                         /* B.NE stale */
+    /* A failed comparison keeps Z clear for the rest of the span. */
+    a64_emit (c, i == start ? 0xEB02003F : 0xFA420020); /* CMP / CCMP X1,X2,#0,EQ */
     if (pair)
         i++;
     }
+changed[start] = c->used;
+a64_emit (c, 0x54000001);                             /* B.NE stale */
+if (!start) {
+    c->loop = c->used;
+    c->checked = c->fo + (end + 1) * 4;
+    }
 }
 
-static void a64_commit (A64_CODE *c, uint32 n)
-{
-a64_emit (c, 0x51000294 | (n << 10));                 /* SUB W20,W20,#n */
-a64_imm (c, 27, c->words[n - 1]);
-}
-
-static t_bool a64_translate (JIT_BLK *b, uint32 fo)
+static t_bool a64_translate (const JIT_PAGE *pg, JIT_BLK *b, uint32 fo)
 {
 A64_CODE c;
-uint32 i, j, w, op, ra, budget, next = fo + b->len * 4;
+JIT_GROUP group = { 0 };
+uint32 i, w, op, ra, budget, next = fo + b->len * 4;
 uint32 literal[JIT_MAX_LEN] = { 0 }, changed[JIT_MAX_LEN], taken[JIT_MAX_LEN] = { 0 };
 A64_REFILL refill[JIT_MAX_LEN] = { { 0 } };
 size_t bytes;
@@ -593,15 +734,19 @@ size_t span;
 uint8 *page;
 #endif
 
+memset (c.access, 0, sizeof (c.access));
 c.used = 0;
 c.result = 31;
 c.words = b->w;
+c.page = pg;
+c.fo = fo;
+c.len = b->len;
 a64_emit (&c, 0x7100029F | (b->len << 10));            /* CMP W20,#len */
 budget = c.used;
 a64_emit (&c, 0x54000003);                             /* B.LO budget */
 for (i = 0; i < b->len; i++) {
     if (i == 0 || jit_isstore (b->w[i - 1]))
-        a64_check (&c, fo, i, b->len, literal, changed);
+        a64_check (&c, i, literal, changed);
     w = b->w[i];
     op = I_GETOP (w);
     ra = I_GETRA (w);
@@ -614,11 +759,18 @@ for (i = 0; i < b->len; i++) {
                                      : (int32) (I_GETMDSP (w) << 16);
             if (ra == 31)
                 break;
-            a64_read (&c, 0, I_GETRB (w));
-            a64_add_offset (&c, imm);
+            if (I_GETRB (w) == 31)
+                a64_imm (&c, 0, (t_uint64) (t_int64) imm);
+            else {
+                a64_read (&c, 0, I_GETRB (w));
+                a64_add_offset (&c, imm);
+                }
             a64_write (&c, ra);
             break;
             }
+        case OP_PAL1B: case OP_PAL1F:
+            a64_pal_physical (&c, w, &refill[i]);
+            break;
         case OP_PAL19: case OP_PAL1D: {
             uint32 allowed;
 
@@ -626,9 +778,7 @@ for (i = 0; i < b->len; i++) {
             a64_emit (&c, 0xF9400302 | (offsetof (JIT_STATE, pal_limit) << 7));
             allowed = c.used;
             a64_emit (&c, 0xB5000002);                  /* CBNZ X2,allowed */
-            if (i)
-                a64_commit (&c, i);
-            a64_exit (&c, JIT_SLOW, fo + i * 4);
+            a64_slow (&c, i);
             a64_patch (&c, allowed);
             a64_imm (&c, 2, (uintptr_t) &ev5_paltemp[w & 31]);
             if (op == OP_PAL1D) {
@@ -645,24 +795,27 @@ for (i = 0; i < b->len; i++) {
             break;
         case OP_BLBC: case OP_BEQ: case OP_BLT: case OP_BLE:
         case OP_BLBS: case OP_BNE: case OP_BGE: case OP_BGT: {
-            static const uint8 cc[] = { 0, 0, 11, 13, 1, 1, 10, 12 };
+            static const uint32 branch[] = {
+                0x36000000, 0xB4000000, 0x5400000B, 0x5400000D, /* TBZ, CBZ, LT, LE */
+                0x37000000, 0xB5000000, 0x5400000A, 0x5400000C  /* TBNZ, CBNZ, GE, GT */
+                };
 
             a64_read (&c, 0, ra);
-            if (op == OP_BLBC || op == OP_BLBS)
-                a64_emit (&c, 0xF240001F);             /* TST X0,#1 */
-            else a64_emit (&c, 0xF100001F);            /* CMP X0,#0 */
+            if (op == OP_BLT || op == OP_BLE || op == OP_BGE || op == OP_BGT)
+                a64_emit (&c, 0xF100001F);             /* CMP X0,#0 */
             taken[i] = c.used;
-            a64_emit (&c, 0x54000000 | cc[op & 7]);
+            a64_emit (&c, branch[op & 7]);
             c.result = ra;
             break;
             }
         default:
-            if (ra == 31 && !jit_isstore (w) && op != OP_PAL1B)
+            if (ra == 31 && !jit_isstore (w))
                 break;
-            if (JIT_NROWS == 256 &&
-                (jit_flags & (jit_isstore (w) ? JF_ST : JF_LD)))
-                a64_ram_access (&c, w, i, fo, &refill[i]);
-            else a64_access (&c, w, i, fo);
+            if (JIT_NROWS != 256 || !(jit_flags & (jit_isstore (w) ? JF_ST : JF_LD)))
+                a64_access (&c, i);
+            else if (i < group.end || (i + 1 < b->len && jit_memory_group (b, i, &group)))
+                a64_group_access (&c, &group, i, &refill[i]);
+            else a64_ram_access (&c, w, i, &refill[i]);
             break;
         }
     }
@@ -682,13 +835,10 @@ for (i = 0; i < b->len; i++) {
     }
 a64_patch (&c, budget);
 a64_exit (&c, JIT_NEXT_TAKEN, fo);
-for (i = 0; i < b->len; i = j) {
-    for (j = i; j < b->len; ) {
-        if (literal[j])
-            a64_patch (&c, changed[j]);
-        if (jit_isstore (b->w[j++]))
-            break;
-        }
+for (i = 0; i < b->len; i++) {
+    if (i && !jit_isstore (b->w[i - 1]))
+        continue;
+    a64_patch (&c, changed[i]);
     /* Drop the original translation, but resume after completed stores. */
     if (i)
         a64_commit (&c, i);
@@ -701,11 +851,19 @@ for (i = 0; i < b->len; i = j) {
 for (i = 0; i < b->len; i++) {
     if (!refill[i].miss)
         continue;
+    if (refill[i].precheck)
+        a64_patch (&c, refill[i].precheck);
     if (refill[i].align)
         a64_patch (&c, refill[i].align);
     a64_patch (&c, refill[i].miss);
     w = b->w[i];
-    a64_access (&c, w, i, fo);
+    if (I_GETOP (w) == OP_PAL1B || I_GETOP (w) == OP_PAL1F) {
+        a64_slow (&c, i);
+        continue;
+        }
+    a64_access (&c, i);
+    if (refill[i].more)
+        a64_emit (&c, 0xAA1F03E8);                     /* MOV X8,XZR: stay on checked path */
     if (!jit_isstore (w))
         a64_read (&c, 0, I_GETRA (w));
     a64_emit (&c, 0x14000000 | ((refill[i].resume - c.used) & 0x3FFFFFF));
@@ -714,6 +872,8 @@ for (i = 0; i < b->len; i++) {
 for (i = 0; i < b->len; i++) {
     if (literal[i])
         a64_patch (&c, literal[i]);
+    if (c.access[i])
+        a64_patch (&c, c.access[i]);
     a64_emit (&c, b->w[i]);
     }
 bytes = c.used * sizeof (uint32);
@@ -734,11 +894,15 @@ if (mprotect (page, span, PROT_READ | PROT_WRITE))
     return FALSE;
 #endif
 if (jit_hot == jit_code + JIT_SHARED_SIZE) {
+    uintptr_t helper = (uintptr_t) a64_checked;
+
     memcpy (jit_code, a64_entry, sizeof (a64_entry));
     memcpy (jit_code + sizeof (a64_entry), a64_leave, sizeof (a64_leave));
     memcpy (jit_code + A64_MINI_OFFSET, a64_mini_refill, sizeof (a64_mini_refill));
+    memcpy (jit_code + A64_ACCESS_OFFSET, a64_access_stub, sizeof (a64_access_stub));
+    memcpy (jit_code + A64_HELPER_OFFSET, &helper, sizeof (helper));
     __builtin___clear_cache ((char *) jit_code,
-        (char *) jit_code + A64_MINI_OFFSET + sizeof (a64_mini_refill));
+        (char *) jit_code + A64_HELPER_OFFSET + sizeof (helper));
     }
 memcpy (jit_hot, c.code, bytes);
 __builtin___clear_cache ((char *) jit_hot, (char *) jit_hot + bytes);
