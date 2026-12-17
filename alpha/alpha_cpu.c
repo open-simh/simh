@@ -6548,16 +6548,23 @@ t_bool alpha_cpu_is_m400 (void)
 return cpu_model == ALPHA_PLATFORM_M300X && cpu_module == ALPHA_CPU_M400;
 }
 
+static t_stat cpu_check_memory (uint32 model, t_uint64 bytes)
+{
+if (model == ALPHA_CPU_M400 && bytes > (512u << 20))
+    return sim_messagef (SCPE_ARG, "Model 400 supports at most 512 MB\n");
+if (model == ALPHA_CPU_M300X && bytes > (256u << 20))
+    return sim_messagef (SCPE_ARG, "M300X supports at most 256 MB\n");
+return SCPE_OK;
+}
+
 t_stat cpu_set_model (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
 const ALPHA_CPU_PROFILE *profile;
 
 if ((val < 0) || ((size_t) val >= sizeof (cpu_profiles) / sizeof (cpu_profiles[0])))
     return SCPE_ARG;
-if (val == ALPHA_CPU_M400 && MEMSIZE > (128u << 20))
-    return sim_messagef (SCPE_ARG, "Model 400 supports at most 128 MB\n");
-if (val == ALPHA_CPU_M300X && MEMSIZE > (256u << 20))
-    return sim_messagef (SCPE_ARG, "M300X supports at most 256 MB; reduce CPU memory first\n");
+if (cpu_check_memory (val, MEMSIZE) != SCPE_OK)
+    return SCPE_ARG;
 cpu_module = (uint32) val;
 profile = &cpu_profiles[cpu_module];
 if (cpu_model == ALPHA_PLATFORM_M300X || profile->platform == ALPHA_PLATFORM_M300X ||
@@ -6621,10 +6628,8 @@ t_uint64 mc = 0;
 uint32 i, clim;
 t_uint64 *nM = NULL;
 
-if (alpha_cpu_is_m400 () && (uint32) val > (128u << 20))
-    return sim_messagef (SCPE_ARG, "Model 400 supports at most 128 MB\n");
-if (cpu_model == ALPHA_PLATFORM_M300X && (uint32) val > (256u << 20))
-    return sim_messagef (SCPE_ARG, "M300X supports at most 256 MB\n");
+if (cpu_check_memory (cpu_module, (uint32) val) != SCPE_OK)
+    return SCPE_ARG;
 for (i = val; i < MEMSIZE; i = i + 8) mc = mc | M[i >> 3];
 if ((mc != 0) && !get_yn ("Really truncate memory [N]?", FALSE))
     return SCPE_OK;

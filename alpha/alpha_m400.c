@@ -6,6 +6,7 @@
 #include "alpha_m400.h"
 
 extern UNIT cpu_unit;
+extern t_uint64 R[32];
 extern uint32 int_req[IPL_HLVL], intr_summ;
 
 static t_uint64 m400_dense (t_uint64 pa)
@@ -149,11 +150,23 @@ memset (m400_mcr, 0, sizeof (m400_mcr));
 
 void m400_configure_memory (void)
 {
-uint32 i;
-/* SROM maps the installed 32 MB banks before entering SYSROM.
-   Map unpopulated banks above installed memory (manual 4.1.4). */
+uint32 i, bank_mb = MEMSIZE > (128u << 20) ? 128 : 32;
+uint32 banks = (MEMSIZE >> 20) / bank_mb;
+uint32 mask = (bank_mb / 8 - 1) << 5;
+
+/* SROM maps four logical banks before entering SYSROM. MCR<15:9>
+   compares the base in 8 MB units and MCR<8:5> masks the low bits.
+   Park unused banks above installed memory (EK-D3SYS-PM, 4.1.4). */
 for (i = 0; i < 4; ++i)
-    m400_mcr[i] = i < (MEMSIZE >> 25) ? (i << 11) | 0x60 : 0xe000;
+    m400_mcr[i] = i < banks ? ((i * bank_mb / 8) << 9) | mask : 0xe000;
+
+/* SYSROM also expects the SROM bank map in R24 (one byte of
+   populated banks per size, largest first) and the size code in
+   bits 7:6 of each bank's byte in R28. */
+R[24] = ((1u << banks) - 1) << (bank_mb == 128 ? 0 : 8);
+R[28] = 0;
+for (i = 0; i < banks; ++i)
+    R[28] |= (bank_mb == 128 ? 0xc0u : 0x80u) << (8 * i);
 }
 
 /* TC slot 6 supplies a virtual DMA byte address when IOSLOT.S is set. */
