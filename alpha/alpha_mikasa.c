@@ -8403,9 +8403,17 @@ uint32 xfer_len;
 
 if ((cdb[0] == 0x12) && ((cdb[1] & 1) == 0) && (cdb[4] != 0) &&
     (data->bytes != 0)) {
+    const SCSI_DEV *dev = dka_scsi_type (&dka_unit[unit]);
+
     memset (buf, 0, sizeof (buf));
-    buf[0] = 0x7F;                         /* no logical unit present */
+    /* An unsupported LUN still returns the target's INQUIRY format
+       and vendor ID. Leave the absent unit's product fields blank. */
+    buf[0] = 0x7F;
+    buf[2] = dev->scsiver;
+    buf[3] = 2;
     buf[4] = 31;
+    snprintf ((char *)&buf[8], 9, "%-8.8s", dev->manufacturer);
+    memset (&buf[16], ' ', sizeof (buf) - 16);
     len = mikasa_ncr_min3 (data->bytes, cdb[4], sizeof (buf));
     xfer_len = (data->bytes < cdb[4]) ? data->bytes : cdb[4];
     sim_debug (MIKASA_DBG_PCI, &mikasa_dev,
