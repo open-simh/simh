@@ -70,12 +70,14 @@
 #define ES40_PERROR_NDS (1ULL << 8)
 #define ES40_PERROR_BITS 0xDFFULL
 #define ES40_FDC        (ES40_ISA_IO + 0x3F0)
+#define ES40_COM2       (ES40_ISA_IO + 0x2F8)
 #define ES40_COM1       0x801FC0003F8ULL
 #define ES40_CMOS_INDEX 0x801FC000070ULL
 #define ES40_CMOS_DATA  0x801FC000071ULL
 #define ES40_UART_DLAB      0x80
 #define ES40_UART_LOOPBACK  0x10
 #define ES40_UART_OUT2      0x08
+#define ES40_UART_IRQ3      0x08
 #define ES40_UART_IRQ4      0x10
 #define ES40_UART_TX_EMPTY  0x60
 #define ES40_MISC_REV   (8ULL << 32)
@@ -139,10 +141,11 @@ static time_t es40_rtc_offset, es40_rtc_last_second;
 static t_uint64 es40_rtc_last_period;
 static double es40_rtc_deadline;
 static const uint8 es40_rtc_calendar[] = { 0, 2, 4, 6, 7, 8, 9 };
-static struct {
+typedef struct {
     uint8 rbr, dll, dlm, ier, lcr, mcr, scr;
     t_bool rx_ready, overrun, tx_pending, irq_level;
-    } es40_uart;
+    } ES40_UART;
+static ES40_UART es40_com1, es40_com2;
 typedef struct {
     uint8 mask, request, in_service, vector, init_step;
     t_bool single, icw4, auto_eoi, read_isr;
@@ -319,8 +322,9 @@ es40_cmos_selector = 0;
 es40_cmos[ES40_RTC_C] = 0;
 es40_rtc_last_second = sim_get_time (NULL) + es40_rtc_offset;
 es40_rtc_last_period = 0;
-memset (&es40_uart, 0, sizeof (es40_uart));
-es40_uart.tx_pending = TRUE;
+memset (&es40_com1, 0, sizeof (es40_com1));
+memset (&es40_com2, 0, sizeof (es40_com2));
+es40_com1.tx_pending = es40_com2.tx_pending = TRUE;
 sim_cancel (&es40_units[1]);
 memset (es40_pic, 0, sizeof (es40_pic));
 es40_wss_irq = 0;
@@ -1108,121 +1112,136 @@ if (index == ES40_RTC_A || index == ES40_RTC_B)
     es40_rtc_schedule ();
 }
 
-static void es40_uart_poll (void)
+/* Only COM1 is connected to the host console. COM2 still has its
+   own interrupt identification, loopback and transmitter state. */
+static ES40_UART *es40_uart_address (t_uint64 pa)
+{
+if (pa - ES40_COM1 < 8)
+    return &es40_com1;
+if (pa - ES40_COM2 < 8)
+    return &es40_com2;
+return NULL;
+}
+
+static void es40_uart_poll (ES40_UART *uart)
 {
 t_stat c;
 
-if (es40_uart.rx_ready || (es40_uart.mcr & ES40_UART_LOOPBACK))
+if (uart != &es40_com1 || uart->rx_ready || (uart->mcr & ES40_UART_LOOPBACK))
     return;
 c = sim_poll_kbd ();
 if (c & SCPE_KFLAG) {
-    es40_uart.rbr = (uint8) c;
-    es40_uart.rx_ready = TRUE;
+    uart->rbr = (uint8) c;
+    uart->rx_ready = TRUE;
     }
 }
 
-static void es40_uart_update_irq (void)
+static void es40_uart_update_irq (ES40_UART *uart)
 {
-t_bool asserted = (es40_uart.mcr & ES40_UART_OUT2) &&
-    ((es40_uart.rx_ready && (es40_uart.ier & 1)) ||
-     (es40_uart.tx_pending && (es40_uart.ier & 2)) ||
-     (es40_uart.overrun && (es40_uart.ier & 4)));
+t_bool asserted = (uart->mcr & ES40_UART_OUT2) &&
+    ((uart->rx_ready && (uart->ier & 1)) ||
+     (uart->tx_pending && (uart->ier & 2)) ||
+     (uart->overrun && (uart->ier & 4)));
 
-if (asserted && !es40_uart.irq_level)
-    es40_pic[0].request |= ES40_UART_IRQ4;
-es40_uart.irq_level = asserted;
+if (asserted && !uart->irq_level)
+    es40_pic[0].request |= uart == &es40_com1 ? ES40_UART_IRQ4 : ES40_UART_IRQ3;
+uart->irq_level = asserted;
 }
 
 static t_stat es40_console_service (UNIT *uptr)
 {
-if (cpu_model == ALPHA_PLATFORM_ES40 && (es40_uart.ier & 1)) {
-    es40_uart_poll ();
-    es40_uart_update_irq ();
+ES40_UART *uart = &es40_com1;
+
+if (cpu_model == ALPHA_PLATFORM_ES40 && (uart->ier & 1)) {
+    es40_uart_poll (uart);
+    es40_uart_update_irq (uart);
     return sim_activate_after (uptr, 1000);
     }
 return SCPE_OK;
 }
 
-static uint8 es40_uart_read (uint32 reg)
+static uint8 es40_uart_read (ES40_UART *uart, uint32 reg)
 {
 uint8 value;
 
 switch (reg) {
     case 0:
-        if (es40_uart.lcr & ES40_UART_DLAB)
-            return es40_uart.dll;
-        es40_uart_poll ();
-        es40_uart.rx_ready = FALSE;
-        return es40_uart.rbr;
+        if (uart->lcr & ES40_UART_DLAB)
+            return uart->dll;
+        es40_uart_poll (uart);
+        uart->rx_ready = FALSE;
+        return uart->rbr;
     case 1:
-        return (es40_uart.lcr & ES40_UART_DLAB) ? es40_uart.dlm : es40_uart.ier;
+        return (uart->lcr & ES40_UART_DLAB) ? uart->dlm : uart->ier;
     case 2:
-        es40_uart_poll ();
-        if (es40_uart.overrun && (es40_uart.ier & 4))
+        es40_uart_poll (uart);
+        if (uart->overrun && (uart->ier & 4))
             return 6;
-        if (es40_uart.rx_ready && (es40_uart.ier & 1))
+        if (uart->rx_ready && (uart->ier & 1))
             return 4;
-        if (es40_uart.tx_pending && (es40_uart.ier & 2)) {
-            es40_uart.tx_pending = FALSE;
+        if (uart->tx_pending && (uart->ier & 2)) {
+            uart->tx_pending = FALSE;
             return 2;
             }
         return 1;
-    case 3: return es40_uart.lcr;
-    case 4: return es40_uart.mcr;
+    case 3: return uart->lcr;
+    case 4: return uart->mcr;
     case 5:
-        es40_uart_poll ();
-        value = ES40_UART_TX_EMPTY | es40_uart.rx_ready | (es40_uart.overrun << 1);
-        es40_uart.overrun = FALSE;
+        es40_uart_poll (uart);
+        value = ES40_UART_TX_EMPTY | uart->rx_ready | (uart->overrun << 1);
+        uart->overrun = FALSE;
         return value;
     case 6:
-        if (es40_uart.mcr & ES40_UART_LOOPBACK)
-            return ((es40_uart.mcr & 1) << 5) | ((es40_uart.mcr & 2) << 3) |
-                ((es40_uart.mcr & 0xC) << 4);
-        return 0xB0;                                   /* CTS, DSR and carrier asserted */
-    default: return es40_uart.scr;
+        if (uart->mcr & ES40_UART_LOOPBACK)
+            return ((uart->mcr & 1) << 5) | ((uart->mcr & 2) << 3) |
+                ((uart->mcr & 0xC) << 4);
+        return uart == &es40_com1 ? 0xB0 : 0;          /* Only COM1 has carrier */
+    default: return uart->scr;
     }
 }
 
-static void es40_uart_write (uint32 reg, uint8 value)
+static void es40_uart_write (ES40_UART *uart, uint32 reg, uint8 value)
 {
 switch (reg) {
     case 0:
-        if (es40_uart.lcr & ES40_UART_DLAB)
-            es40_uart.dll = value;
+        if (uart->lcr & ES40_UART_DLAB)
+            uart->dll = value;
         else {
-            if (es40_uart.mcr & ES40_UART_LOOPBACK) {
-                if (es40_uart.rx_ready)
-                    es40_uart.overrun = TRUE;
+            if (uart->mcr & ES40_UART_LOOPBACK) {
+                if (uart->rx_ready)
+                    uart->overrun = TRUE;
                 else {
-                    es40_uart.rbr = value;
-                    es40_uart.rx_ready = TRUE;
+                    uart->rbr = value;
+                    uart->rx_ready = TRUE;
                     }
                 }
-            else
+            else if (uart == &es40_com1)
                 sim_putchar (value);
-            es40_uart.tx_pending = TRUE;
+            uart->tx_pending = TRUE;
             }
         break;
     case 1:
-        if (es40_uart.lcr & ES40_UART_DLAB)
-            es40_uart.dlm = value;
+        if (uart->lcr & ES40_UART_DLAB)
+            uart->dlm = value;
         else {
-            if ((value & ~es40_uart.ier) & 2)
-                es40_uart.tx_pending = TRUE;
-            es40_uart.ier = value & 0xF;
-            if (es40_uart.ier & 1)
-                sim_activate_after (&es40_units[1], 1000);
-            else
-                sim_cancel (&es40_units[1]);
+            if ((value & ~uart->ier) & 2)
+                uart->tx_pending = TRUE;
+            uart->ier = value & 0xF;
+            if (uart == &es40_com1) {
+                if (uart->ier & 1)
+                    sim_activate_after (&es40_units[1], 1000);
+                else
+                    sim_cancel (&es40_units[1]);
+                }
             }
         break;
     case 2:
         if (value & 2)
-            es40_uart.rx_ready = FALSE;
+            uart->rx_ready = FALSE;
         break;
-    case 3: es40_uart.lcr = value; break;
-    case 4: es40_uart.mcr = value & 0x1F; break;
-    case 7: es40_uart.scr = value; break;
+    case 3: uart->lcr = value; break;
+    case 4: uart->mcr = value & 0x1F; break;
+    case 7: uart->scr = value; break;
     }
 }
 
@@ -1313,6 +1332,7 @@ t_bool es40_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
 {
 uint32 index, hose;
 ES40_PIC *pic;
+ES40_UART *uart;
 uint8 byte;
 
 pa = es40_pio_address (pa);
@@ -1346,9 +1366,9 @@ if (length == L_BYTE && pa - ES40_FDC < 8 && !(es40_pci_reset & 0x20)) {
     *value = alpha_fdc_read ((uint32) (pa - ES40_FDC));
     return TRUE;
     }
-if (length == L_BYTE && pa >= ES40_COM1 && pa < ES40_COM1 + 8) {
-    *value = es40_uart_read ((uint32) (pa - ES40_COM1));
-    es40_uart_update_irq ();
+if (length == L_BYTE && (uart = es40_uart_address (pa)) != NULL) {
+    *value = es40_uart_read (uart, (uint32) (pa & 7));
+    es40_uart_update_irq (uart);
     return TRUE;
     }
 if (length == L_BYTE && (pic = es40_pic_address (pa)) != NULL) {
@@ -1440,6 +1460,7 @@ t_bool es40_write_io (t_uint64 pa, t_uint64 value, uint32 length)
 {
 uint32 index, hose;
 ES40_PIC *pic;
+ES40_UART *uart;
 
 pa = es40_pio_address (pa);
 if (length == L_BYTE && pa - ES40_ISA_IO < 0x10000 &&
@@ -1474,9 +1495,9 @@ if (length == L_BYTE && pa - ES40_FDC < 8 && !(es40_pci_reset & 0x20)) {
     alpha_fdc_write ((uint32) (pa - ES40_FDC), (uint8) value);
     return TRUE;
     }
-if (length == L_BYTE && pa >= ES40_COM1 && pa < ES40_COM1 + 8) {
-    es40_uart_write ((uint32) (pa - ES40_COM1), (uint8) value);
-    es40_uart_update_irq ();
+if (length == L_BYTE && (uart = es40_uart_address (pa)) != NULL) {
+    es40_uart_write (uart, (uint32) (pa & 7), (uint8) value);
+    es40_uart_update_irq (uart);
     return TRUE;
     }
 if (length == L_BYTE && (pic = es40_pic_address (pa)) != NULL) {
