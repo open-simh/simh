@@ -1297,12 +1297,20 @@ if (irq == 2) {
 return pic->vector | (uint8)(irq < 8 ? irq : 7);       /* Spurious acknowledge */
 }
 
+/* Typhoon HRM 10.1.1. CPU PIO uses PA<43> and ignores PA<42:35>,
+   including the sign extension produced by EV6 43-bit superpages. */
+static t_uint64 es40_pio_address (t_uint64 pa)
+{
+return (pa & (1ULL << 43)) ? pa & ~(0xFFULL << 35) : pa;
+}
+
 t_bool es40_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
 {
 uint32 index, hose;
 ES40_PIC *pic;
 uint8 byte;
 
+pa = es40_pio_address (pa);
 if (length == L_BYTE && pa - ES40_ISA_IO < 0x10000 &&
     !(es40_pci_reset & 0x20) && wss_io_read ((uint32)(pa - ES40_ISA_IO), &byte)) {
     *value = byte;
@@ -1424,6 +1432,7 @@ t_bool es40_write_io (t_uint64 pa, t_uint64 value, uint32 length)
 uint32 index, hose;
 ES40_PIC *pic;
 
+pa = es40_pio_address (pa);
 if (length == L_BYTE && pa - ES40_ISA_IO < 0x10000 &&
     !(es40_pci_reset & 0x20) && wss_io_write ((uint32)(pa - ES40_ISA_IO), (uint8)value))
     return TRUE;
