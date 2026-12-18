@@ -34,31 +34,41 @@ static VID_DISPLAY *screen;
 static UNIT *display_unit;
 static t_bool dirty;
 static uint8 cmap[256][3], pixel_mask;
-static uint8 dac_command2, dac_test;
+static uint8 dac_command0, dac_command2, dac_test;
+static uint32 dac_signature;
+static t_bool dac_seeded, dac_dirty;
 static uint16 dac_address;
 static unsigned dac_component;
 
-static uint8 cursor_regs[5], cursor_ram[1024], cursor_colors[3][3];
+static uint8 cursor_regs[13], cursor_ram[1024], cursor_colors[3][3];
+static void sfb_schedule (void);
 
 static uint8 dac_byte (uint8 *reg, uint8 value, t_bool write)
 {
     if (write && *reg != value) {
         *reg = value;
-        dirty = TRUE;
+        dirty = dac_dirty = TRUE;
         }
     return *reg;
+}
+
+static int cursor_pair (unsigned reg)
+{
+    return cursor_regs[reg] | ((cursor_regs[reg + 1] & 15) << 8);
 }
 
 static void sfb_cursor_position (int *x, int *y)
 {
     uint32 h = sfb_regs[0x64 / 4], v = sfb_regs[0x68 / 4];
 
-    *x = cursor_regs[1] | ((cursor_regs[2] & 15) << 8);
-    *y = cursor_regs[3] | ((cursor_regs[4] & 15) << 8);
+    *x = cursor_pair (1);
+    *y = cursor_pair (3);
     if (*x & 2048) *x -= 4096;
     if (*y & 2048) *y -= 4096;
     *x -= 4 * (int)(((h >> 14) & 127) + ((h >> 21) & 127)) - 24;
-    *y -= (int)(((v >> 11) & 31) + ((v >> 16) & 63) + ((v >> 22) & 63)) - 1;
+    /* The vertical reference is the second sync pulse, and the cursor
+       intersection is at pixel (31,31) within the 64 by 64 bitmap. */
+    *y -= (int)(((v >> 11) & 31) + ((v >> 16) & 63) + ((v >> 22) & 63)) - 2;
 }
 
 /* The cursor's left edge strobes the analog comparator. At that point
@@ -96,6 +106,112 @@ static uint8 sfb_dac_test_read (void)
     return dac_test | (greater ? 8 : 0);
 }
 
+/* The crosshair has its own clipping window and two independent
+   enables. Both the display and the signature registers see the mix. */
+static SIM_INLINE unsigned cursor_pixel (int x, int y)
+{
+    uint8 cmd = cursor_regs[0];
+    unsigned code = 0;
+
+    if ((unsigned)x < 64 && (unsigned)y < 64)
+        code = (cursor_ram[y * 16 + x / 4] >> (6 - 2 * (x & 3))) & (cmd >> 6);
+    if (cmd & 0x30) {
+        int radius = (cmd >> 1) & 3;
+        if (abs (x - 31) <= radius || abs (y - 31) <= radius) {
+            unsigned cross = (cmd >> 4) & 3;
+            int wx = cursor_pair (5) - cursor_pair (1);
+            int wy = cursor_pair (7) - cursor_pair (3) - 1;
+            /* The SFB loads four pixels at a time. The window includes
+               two additional load groups and two additional lines. */
+            if (x >= wx && x < wx + cursor_pair (9) + 8 &&
+                y >= wy && y < wy + cursor_pair (11) + 2)
+                code = (cmd & 8) ? code | cross : code ^ cross;
+            }
+        }
+    return code;
+}
+
+/* Brooktree 1991, Bt459 figure 16. Red is the low byte of the
+   concatenated register. The feedback bit enters red bit 0. */
+#define BT459_TAPS 0xd55554u
+static SIM_INLINE uint32 dac_shift (uint32 state)
+{
+    uint32 taps = state & BT459_TAPS;
+    taps ^= taps >> 16;
+    taps ^= taps >> 8;
+    taps ^= taps >> 4;
+    return ((state << 1) & 0xffffff) | ((0x6996u >> (taps & 15)) & 1);
+}
+
+static uint32 dac_rgb (const uint8 *color)
+{
+    return color[0] | (color[1] << 8) | (color[2] << 16);
+}
+
+/* A frame contributes its zero-seed signature XOR the incoming seed
+   shifted by the number of active samples. Cache both contributions
+   so a static display need not be scanned again on every retrace. */
+static void dac_capture (void)
+{
+    static const unsigned group_size[] = { 0, 4, 1, 5 };
+    static uint32 frame, bit0;
+    unsigned stride = group_size[dac_command0 >> 6];
+    unsigned phase = dac_test & 7;
+    unsigned width = (sfb_regs[0x64 / 4] & 511) * 4;
+    unsigned height = sfb_regs[0x68 / 4] & 2047;
+    unsigned base = sfb_regs[0x6c / 4] * 4096;
+    unsigned planes = cursor_regs[0] & 0xf0;
+    uint32 bit, state, shifted;
+    int x0, y0;
+    unsigned x, y, first_row = 0;
+
+    if (phase >= stride || phase >= width || !height)
+        return;
+    if (dac_dirty) {
+        frame = 0;
+        bit0 = 1;
+        sfb_cursor_position (&x0, &y0);
+        /* Data strobe mode holds just the last selected DAC input. */
+        if (dac_command2 & 1) {
+            phase += ((width - 1 - phase) / stride) * stride;
+            first_row = height - 1;
+            base += first_row * width;
+            }
+        for (y = first_row; y < height; y++) {
+            for (x = phase; x < width; x += stride) {
+                unsigned pos = (base + x) & (SFB_VRAM_SIZE - 1);
+                unsigned index = (vram[pos / 4] >> (8 * (pos & 3))) & pixel_mask;
+                const uint8 *color = cmap[index];
+
+                if (planes) {
+                    unsigned code = cursor_pixel ((int)x - x0, (int)y - y0);
+                    if (code)
+                        color = cursor_colors[code - 1];
+                    }
+                /* The signature XOR inputs have active-low polarity. */
+                frame = dac_shift (frame) ^ (dac_rgb (color) ^ 0xffffff);
+                bit0 = dac_shift (bit0);
+                }
+            base += width;
+            }
+        dac_dirty = FALSE;
+        }
+    if (dac_command2 & 1) {
+        dac_signature = frame ^ 0xffffff;
+        return;
+        }
+    /* Derive the remaining shifted seed bits from shifted bit zero.
+       Cancel the feedback for each tap to advance to the next bit. */
+    state = frame;
+    shifted = bit0;
+    for (bit = 1; bit <= 0x800000; bit <<= 1) {
+        if (dac_signature & bit)
+            state ^= shifted;
+        shifted = dac_shift (shifted) ^ ((BT459_TAPS & bit) ? bit0 : 0);
+        }
+    dac_signature = state;
+}
+
 /* Bt459 address and color ports (manual 6.5). Color data advances
    from red to green to blue, then to the following palette entry. */
 static uint8 sfb_dac (uint32 port, uint8 value, t_bool write)
@@ -111,19 +227,28 @@ static uint8 sfb_dac (uint32 port, uint8 value, t_bool write)
                 }
             return (port & 4) ? dac_address >> 8 : dac_address & 0xff;
         case 8:
+            if (write && (dac_address == 0x201 || dac_address == 0x203 || dac_address == 0x20b))
+                dac_dirty = TRUE;
             if (dac_address >= 0x181 && dac_address <= 0x183) {
                 value = dac_byte (&cursor_colors[dac_address - 0x181][dac_component], value, write);
                 if (++dac_component < 3)
                     return value;
                 dac_component = 0;
                 }
-            else if (dac_address >= 0x300 && dac_address <= 0x304)
+            else if (dac_address >= 0x300 && dac_address <= 0x30c)
                 value = dac_byte (&cursor_regs[dac_address - 0x300], value, write);
             else if (dac_address >= 0x400 && dac_address <= 0x7ff)
                 value = dac_byte (&cursor_ram[dac_address - 0x400], value, write);
-            else if (dac_address == 0x203) {
+            else if (dac_address == 0x201) {
                 if (write)
+                    dac_command0 = value;
+                value = dac_command0;
+                }
+            else if (dac_address == 0x203) {
+                if (write) {
                     dac_command2 = value;
+                    sfb_schedule ();
+                    }
                 value = dac_command2;
                 }
             else if (dac_address == 0x204)
@@ -133,6 +258,15 @@ static uint8 sfb_dac (uint32 port, uint8 value, t_bool write)
                     dac_test = value & ~8u;
                 value = sfb_dac_test_read ();
                 }
+            else if (dac_address >= 0x20c && dac_address <= 0x20e) {
+                unsigned shift = 8 * (dac_address - 0x20c);
+                if (write && !(dac_command2 & 1)) {
+                    dac_signature = (dac_signature & ~(0xffu << shift)) | ((uint32)value << shift);
+                    dac_seeded = TRUE;
+                    sfb_schedule ();
+                    }
+                value = (uint8)(dac_signature >> shift);
+                }
             else
                 value = dac_address == 0x200 ? 0x4a : 0;
             dac_address++;
@@ -141,7 +275,7 @@ static uint8 sfb_dac (uint32 port, uint8 value, t_bool write)
             component = &cmap[dac_address & 255][dac_component];
             if (write) {
                 *component = value;
-                dirty = TRUE;
+                dirty = dac_dirty = TRUE;
                 }
             value = *component;
             if (++dac_component == 3) {
@@ -157,7 +291,7 @@ static uint8 sfb_dac (uint32 port, uint8 value, t_bool write)
 static void draw_cursor (uint32 *pixels)
 {
     uint32 rgb[3];
-    unsigned planes = cursor_regs[0] >> 6;
+    unsigned planes = cursor_regs[0] & 0xf0;
     int x, y, x0, y0;
     if (!planes)
         return;
@@ -165,12 +299,18 @@ static void draw_cursor (uint32 *pixels)
     for (x = 0; x < 3; x++)
         rgb[x] = vid_map_rgb_window (screen, cursor_colors[x][0],
                                      cursor_colors[x][1], cursor_colors[x][2]);
-    for (y = 0; y < 64; y++)
-        for (x = 0; x < 64; x++) {
-            unsigned index = (cursor_ram[y * 16 + x / 4] >> (6 - 2 * (x & 3))) & planes;
-            if (index && (unsigned)(x0 + x) < SFB_WIDTH && (unsigned)(y0 + y) < SFB_HEIGHT)
-                pixels[(y0 + y) * SFB_WIDTH + x0 + x] = rgb[index - 1];
+    for (y = 0; y < SFB_HEIGHT; y++) {
+        int dy = y - y0;
+        int left = (planes & 0x30) || x0 < 0 ? 0 : x0;
+        int right = (planes & 0x30) || x0 + 64 > SFB_WIDTH ? SFB_WIDTH : x0 + 64;
+        if (!(planes & 0x30) && (unsigned)dy >= 64)
+            continue;
+        for (x = left; x < right; x++) {
+            unsigned index = cursor_pixel (x - x0, dy);
+            if (index)
+                pixels[y * SFB_WIDTH + x] = rgb[index - 1];
             }
+        }
 }
 
 t_stat m300x_display_service (UNIT *uptr)
@@ -228,7 +368,7 @@ t_stat m300x_set_display (UNIT *uptr, int32 enable, CONST char *cptr, void *desc
                                   SFB_HEIGHT, SIM_VID_INPUTCAPTURED);
         if (status != SCPE_OK)
             return status;
-        dirty = TRUE;
+        dirty = dac_dirty = TRUE;
         sim_activate (display_unit, 1);
         }
     if (!enable && screen) {
@@ -296,7 +436,7 @@ static void sfb_schedule (void)
                    ((v >> 16) & 63) + ((v >> 22) & 63);
     if (!scan_unit)
         return;
-    if (sfb_regs[0x70 / 4] && sfb_regs[0x74 / 4] && row && lines) {
+    if (sfb_regs[0x70 / 4] && (sfb_regs[0x74 / 4] || dac_seeded || (dac_command2 & 1)) && row && lines) {
         double cycles = (double)row * lines * alpha_cpu_get_profile ()->frequency_hz /
                         SFB_PIXEL_HZ;
         sim_activate (scan_unit, cycles < 1 ? 1 : (int32)cycles);
@@ -307,7 +447,10 @@ static void sfb_schedule (void)
 
 t_stat m300x_sfb_vblank (UNIT *uptr)
 {
-    m300x_sfb_irq (TRUE);
+    if (dac_seeded || (dac_command2 & 1))
+        dac_capture ();
+    if (sfb_regs[0x74 / 4])
+        m300x_sfb_irq (TRUE);
     sfb_schedule ();
     return SCPE_OK;
 }
@@ -322,9 +465,11 @@ void m300x_sfb_reset (UNIT *uptr, UNIT *display)
     memset (cursor_colors, 0, sizeof (cursor_colors));
     memset (cmap, 0, sizeof (cmap));
     pixel_mask = 0xff;
-    dac_command2 = dac_test = 0;
+    dac_command0 = dac_command2 = dac_test = 0;
+    dac_seeded = FALSE;
+    dac_signature = 0;
     dac_address = dac_component = 0;
-    dirty = TRUE;
+    dirty = dac_dirty = TRUE;
     if (screen)
         sim_activate (display, 1);
     scan_unit = uptr;
@@ -402,7 +547,8 @@ static t_bool sfb_register (uint32 offset, uint32 *data, t_bool write)
                     count_start = sim_gtime ();
                 }
             else if (offset == 0x78)
-                *data = ticks < 256 ? 0 : 0xff;
+                /* SRM and the HX driver poll for zero on completion. */
+                *data = ticks < 256 ? 0xff : 0;
             else
                 *data = (uint32)((ticks < 256 ? ticks : 256) *
                                  SFB_PIXEL_HZ / (4.0 * SFB_TC_HZ));
@@ -411,7 +557,7 @@ static t_bool sfb_register (uint32 offset, uint32 *data, t_bool write)
         }
     if (write) {
         if (offset >= 0x64 && offset <= 0x70 && sfb_regs[offset / 4] != (*data & mask))
-            dirty = TRUE;
+            dirty = dac_dirty = TRUE;
         sfb_regs[offset / 4] = *data & mask;
         if (offset == 0x74 && !(*data & 1))
             m300x_sfb_irq (FALSE);
@@ -464,7 +610,7 @@ static uint32 sfb_raster (uint32 src, uint32 dst)
 
 static void sfb_write_pixels (uint32 *word, uint32 src, uint32 mask)
 {
-    dirty = TRUE;
+    dirty = dac_dirty = TRUE;
     mask &= sfb_regs[0x28 / 4];
     *word = (*word & ~mask) | (sfb_raster (src, *word) & mask);
 }
