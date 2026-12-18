@@ -1821,8 +1821,11 @@ static void mikasa_update_boot_fetch_plain (void)
 extern void mikasa_mmu_update_quiet (void);
 extern t_uint64 ifc_fast_vpage;
 
+/* After the OSF handoff SRM no longer supplies instruction overrides.
+   Allow the same translated-page fetch and JIT paths as SYSBOOT. */
 mikasa_boot_fetch_plain = mikasa_reference_boot_active &&
-    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING);
+    (mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING ||
+     (mikasa_srm_os_handoff && pal_type == PAL_UNIX));
 ifc_fast_vpage = M64;                                   /* fetch fast path */
 mikasa_mmu_update_quiet ();                             /* follows ref boot */
 }
@@ -2508,6 +2511,8 @@ static char mikasa_boot_osflags[MIKASA_SRM_EV_MAX + 1] = "0,0";
 static char mikasa_booted_osflags[MIKASA_SRM_EV_MAX + 1] = "0,0";
 static char mikasa_srm_boot_file[MIKASA_SRM_EV_MAX + 1];
 static char mikasa_srm_booted_file[MIKASA_SRM_EV_MAX + 1];
+static t_bool mikasa_srm_has_boot_file;
+static t_bool mikasa_srm_has_booted_file;
 static char mikasa_boot_file[64] = "SYS0.SYSCOMMON.SYSEXE.SYSBOOT.EXE";
 static char mikasa_boot_reset[] = "OFF";
 static char mikasa_enable_audit[] = "ON";
@@ -30881,8 +30886,8 @@ return;
 static void mikasa_set_boot_env (uint32 target, uint32 osflags)
 {
 mikasa_boot_disk = target;
-mikasa_srm_boot_file[0] = 0;
-mikasa_srm_booted_file[0] = 0;
+mikasa_srm_has_boot_file = FALSE;
+mikasa_srm_has_booted_file = FALSE;
 snprintf (mikasa_booted_dev, sizeof (mikasa_booted_dev),
     "SCSI 0 %u 0 %u %u 0 0", MIKASA_SCSI_SLOT, target,
     target * MIKASA_DKA_UNIT_STRIDE);
@@ -31003,10 +31008,14 @@ for (slot = first; end - slot >= 16; slot += 16) {
         sim_debug (MIKASA_DBG_BOOT, &mikasa_dev,
             "SRM booted_dev=\"%s\"\n", value);
         }
-    else if (key == HWRPB_CRB_K_BOOT_FILE)
+    else if (key == HWRPB_CRB_K_BOOT_FILE) {
         strcpy (mikasa_srm_boot_file, value);
-    else if (key == HWRPB_CRB_K_BOOTED_FILE)
+        mikasa_srm_has_boot_file = TRUE;
+        }
+    else if (key == HWRPB_CRB_K_BOOTED_FILE) {
         strcpy (mikasa_srm_booted_file, value);
+        mikasa_srm_has_booted_file = TRUE;
+        }
     else if (key == HWRPB_CRB_K_BOOT_OSFLAGS)
         strcpy (mikasa_boot_osflags, value);
     else {
@@ -31039,10 +31048,11 @@ switch (env) {
         return mikasa_booted_dev;
 
     case HWRPB_CRB_K_BOOT_FILE:
-        return mikasa_srm_boot_file[0] ? mikasa_srm_boot_file : mikasa_boot_file;
+        /* An empty SRM value lets the loader choose its default file. */
+        return mikasa_srm_has_boot_file ? mikasa_srm_boot_file : mikasa_boot_file;
 
     case HWRPB_CRB_K_BOOTED_FILE:
-        return mikasa_srm_booted_file[0] ? mikasa_srm_booted_file : mikasa_boot_file;
+        return mikasa_srm_has_booted_file ? mikasa_srm_booted_file : mikasa_boot_file;
 
     case HWRPB_CRB_K_BOOT_OSFLAGS:
         return mikasa_boot_osflags;
@@ -37193,7 +37203,10 @@ t_uint64 lbn;
 t_uint64 addr;
 t_bool ok = FALSE;
 
-if (pa < MIKASA_APB_IO_CMD_OFF)
+/* Only the OpenVMS bootstrap uses this mailbox.  After SWPPAL to
+   OSF/1, the kernel can reuse the bootstrap pages for ordinary data.
+   Treating a longword store there as an I/O request corrupts memory. */
+if ((pal_type != PAL_VMS) || (pa < MIKASA_APB_IO_CMD_OFF))
     return;
 if ((cmd != MIKASA_APB_IO_CMD_READ) && (cmd != MIKASA_APB_IO_CMD_WRITE))
     return;
@@ -44003,6 +44016,7 @@ mikasa_pal_set_vptptr (R[19]);
 tlb_ia (TLB_CI | TLB_CD | TLB_CA);
 mikasa_pal_mark_pal_swapped ();
 mikasa_srm_os_handoff = TRUE;
+mikasa_update_boot_fetch_plain ();
 dmapen = 1;
 pal_mode = ev4_state.pal_mode = 0;
 lock_flag = 0;

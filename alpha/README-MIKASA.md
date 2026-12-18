@@ -73,13 +73,43 @@ before booting SRM.
 ```
 set cpu 128m
 set mikasa srmbanks=full
+set mikasa rtc=osf
 set dka100 rrd42
 attach -r dka100 du40d.iso
 ```
 
 The full bank map lets SRM place its page tables above the kernel load
-area. At the `>>>` prompt enter `BOOT DKA100 -FI VMUNIX -FL A`. Press
-Return at the pager to see the installation menu.
+area. `RTC=OSF` supplies UTC with a year count starting in 1952. Keep
+this setting when booting the installed system. The default `RTC=LOCAL`
+uses host local time and the last two digits of the calendar year.
+
+With an empty SRM `boot_file`, enter `BOOT DKA100 -FL A`. Press Return
+at the pager to see the installation menu. The installer may reset the
+date to the CD timestamp if the clock differs from it by several years.
+Enter the current date and time when prompted.
+
+After installation, boot the target with `BOOT DKA0 -FL A`. On the
+first disk boot, the system configures the installed subsets and builds
+a kernel. If SIMH stops at HALT after the disks have synced, restart
+with `BOOT CPU` and repeat the SRM disk boot command. To select the
+kernel explicitly, use `BOOT DKA0 -FI VMUNIX -FL A`.
+
+For a graphical console, select the on-board Cirrus adapter before
+booting and use a SIMH build with SDL video support.
+
+```
+set mikasa vga=cirrus5422
+set mikasa vgarom=gd5422.rom
+```
+
+Supply the CL-GD5422 option ROM separately. The generic graphics
+driver on V4.0D uses 640×480 with 256 colours. The serial console
+remains available while the desktop login screen is active.
+
+The installer probes the ISA floppy controller as `fdi0` and finds
+`fd0` on unit 0. The drive is empty. The controller handles reset,
+IRQ6, drive status, seek and recalibration. Data commands return a
+missing address mark. Floppy images and DMA transfers are not supported.
 
 To check the installer shell automatically with both drives read-only, run
 
