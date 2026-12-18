@@ -66,17 +66,14 @@ static t_bool nvr_initialized;
 
 static void m300x_init_nvram (void)
 {
-/* Use the defaults produced by SRM V7.0 when it initializes a new
-   battery. The signature is at RTC bytes 0x1e-0x21. RTC byte 0x2f packs
-   the two SCSI initiator IDs. SRM starts at its console prompt. */
-if (alpha_cpu_is_m400 ()) {
-    static const uint8 defaults[sizeof (nvr)] = {
-        [0x00] = 0x77, [0x01] = 0x7f, [0x05] = 0x7f, [0x06] = 0x7f,
-        [0x10] = 0x55, [0x11] = 0xaa, [0x12] = 0x33, [0x13] = 0x0f,
-        [0x17] = 0x20, [0x20] = 0xb4, [0x21] = 0x3f
-        };
-    memcpy (nvr, defaults, sizeof (nvr));
-    }
+/* SRM V7.0 initializes the same battery signature (RTC 0x1e-0x21)
+   and console defaults on the 300X and 400. Seed only a new battery. */
+static const uint8 defaults[sizeof (nvr)] = {
+    [0x00] = 0x77, [0x01] = 0x7f, [0x05] = 0x7f, [0x06] = 0x7f,
+    [0x10] = 0x55, [0x11] = 0xaa, [0x12] = 0x33, [0x13] = 0x0f,
+    [0x17] = 0x20, [0x20] = 0xb4, [0x21] = 0x3f
+    };
+memcpy (nvr, defaults, sizeof (nvr));
 nvr_initialized = TRUE;
 }
 
@@ -783,8 +780,10 @@ return TRUE;
 
 /* Each IOCTL Dallas address selects one eight-bit register on D<7:0>
    (manual 9.5.2.7). A sparse quadword still performs one chip access.
-   OSF's kn16aa clock driver uses byte read-modify-write instructions, so
-   the upper longword of its store contains the old register value. */
+   The Dallas chip receives D<7:0> on both models. OSF/1 uses a byte
+   read-modify-write sequence that leaves the previous register value
+   in the high longword. Applying a byte mask here loses updates when
+   the old value is odd. */
 static t_bool rtc_access (t_uint64 pa, uint32 length, t_uint64 *value, t_bool write)
 {
 t_uint64 dense = dense_address (pa);
@@ -1352,10 +1351,6 @@ if (length == L_LONG || (length == L_QUAD && sparse_address (pa))) {
         return TRUE;
     }
 
-if (alpha_cpu_is_m400 () && sparse_address (pa) && length == L_QUAD &&
-    dense >= RTC_BASE && dense < NVR_BASE + sizeof (nvr) * 4 &&
-    !(m300x_write_lanes (value, length) & 0xff))
-    return TRUE;
 if (rtc_access (pa, length, &value, TRUE))
     return TRUE;
 if (length == L_QUAD && sparse_address (pa)) {
@@ -1628,7 +1623,6 @@ if (size != 0 && size != sizeof (image))
     return SCPE_FMT;
 if (size == 0) {
     memset (rtc, 0, sizeof (rtc));
-    memset (nvr, 0, sizeof (nvr));
     m300x_init_nvram ();
     rtc[RTC_CSRA] = 0x26;
     rtc[RTC_CSRB] = RTC_24H;
