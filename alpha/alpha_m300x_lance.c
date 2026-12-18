@@ -479,6 +479,11 @@ t_bool m300x_lance_read (t_uint64 dense, uint32 *value)
 
 t_bool m300x_lance_write (t_uint64 dense, uint32 value, uint32 lanes)
 {
+    /* Sandpiper drives the IOCTL DMA pointer as a longword and the
+       Am7990 ports as 16-bit cycles. The TC sparse byte mask does not
+       split these registers into individually writable bytes. */
+    if (alpha_cpu_is_m400 () && (dense == LDP || dense == RAP || dense == RDP))
+        lanes = M32;
     if (dense == LDP)
         ldp = (ldp & ~lanes) | (value & lanes);
     else if (dense == SLOT)
