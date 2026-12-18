@@ -2673,6 +2673,7 @@ static uint32 mikasa_clock_service_hz = MIKASA_CLOCK_HZ;
 static uint32 mikasa_poll_accum = 0;
 static time_t mikasa_rtc_last_update = 0;
 static time_t mikasa_rtc_last_alarm = 0;
+static t_bool mikasa_rtc_osf = FALSE;
 static char mikasa_nvram_path[CBUFSIZE] = "";
 static t_bool mikasa_nvram_loaded = FALSE;
 static uint8 mikasa_sio_index = 0;
@@ -2861,6 +2862,23 @@ fprintf (st, "SRMBANKS=%s on reset", mikasa_full_srm_banks ? "FULL" : "LEGACY");
 return SCPE_OK;
 }
 
+static t_stat mikasa_set_rtc (UNIT *uptr, int32 val, CONST char *cptr,
+    void *desc)
+{
+if (cptr && strcmp (cptr, "OSF") == 0)
+    mikasa_rtc_osf = TRUE;
+else if (cptr && strcmp (cptr, "LOCAL") == 0)
+    mikasa_rtc_osf = FALSE;
+else return SCPE_ARG;
+return SCPE_OK;
+}
+
+static t_stat mikasa_show_rtc (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+fprintf (st, "RTC=%s", mikasa_rtc_osf ? "OSF" : "LOCAL");
+return SCPE_OK;
+}
+
 static t_stat mikasa_show_eisanvram (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
 fprintf (st, "EISA NVRAM %s", mikasa_eisa_file ? mikasa_eisa_path : "in memory");
@@ -2875,6 +2893,9 @@ return SCPE_OK;
 }
 
 MTAB mikasa_mod[] = {
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, "RTC", "RTC",
+      &mikasa_set_rtc, &mikasa_show_rtc, NULL,
+      "Use local calendar time (LOCAL) or UTC with a 1952 year base (OSF)" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, "SRMBANKS", "SRMBANKS",
       &mikasa_set_srm_banks, &mikasa_show_srm_banks, NULL,
       "Select FULL or LEGACY firmware memory bank layout on reset" },
@@ -3576,7 +3597,7 @@ struct tm *tm = NULL;
 /* Status and CMOS RAM accesses need no host calendar conversion. */
 if (index <= 0x09 || index == MIKASA_RTC_CENTURY) {
     now = time (NULL);
-    tm = localtime (&now);
+    tm = mikasa_rtc_osf ? gmtime (&now) : localtime (&now);
     if (tm == NULL)
         return mikasa_rtc_reg[index];
     }
@@ -3607,7 +3628,10 @@ switch (index) {
         break;
 
     case 0x09:
-        val = mikasa_rtc_encode ((uint32) (tm->tm_year % 100));
+        /* Digital UNIX stores the number of years since 1952 in the
+           two-digit year register. tm_year counts from 1900. */
+        val = mikasa_rtc_encode ((uint32) ((tm->tm_year -
+            (mikasa_rtc_osf ? 52 : 0)) % 100));
         break;
 
     case MIKASA_RTC_STATUSA:
@@ -3681,7 +3705,7 @@ if (now != mikasa_rtc_last_update) {
     mikasa_rtc_last_update = now;
     events |= MIKASA_RTC_UF;
     if (now != mikasa_rtc_last_alarm) {
-        tm = localtime (&now);
+        tm = mikasa_rtc_osf ? gmtime (&now) : localtime (&now);
         if ((tm != NULL) && mikasa_rtc_alarm_match (tm)) {
             mikasa_rtc_last_alarm = now;
             events |= MIKASA_RTC_AF;
