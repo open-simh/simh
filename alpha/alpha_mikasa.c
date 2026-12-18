@@ -26589,8 +26589,11 @@ uint32 cluster = 0;
 uint32 max_clusters = (MIKASA_MEMDSC_SIZE - 0x18) / MIKASA_PMR_SIZE;
 uint32 i;
 t_bool truncated = FALSE;
-t_bool osf_map = pal_type == PAL_UNIX && mikasa_full_srm_banks &&
-    mikasa_srm_bootstrap_pal && !mikasa_direct_apb;
+t_uint64 apb_pa;
+t_bool srm_map = mikasa_full_srm_banks && mikasa_srm_bootstrap_pal &&
+    !mikasa_direct_apb && (pal_type == PAL_UNIX ||
+    (mikasa_boot_state == MIKASA_BOOT_STATE_APB_RUNNING &&
+    !mikasa_boot_pt_walk (MIKASA_APB_PFNMAP_VA, &apb_pa)));
 
 if (!mikasa_pal_valid_phys (hwrpb_pa + HWRPB_CHECKSUM_OFF,
     sizeof (t_uint64)))
@@ -26613,10 +26616,11 @@ bitmap_pa = MIKASA_PMR_BITMAP_PA;
 if (system_bitmap && ((bitmap_storage_bytes == 0) ||
     !ADDR_IS_MEM (bitmap_pa + bitmap_storage_bytes - 1)))
     return FALSE;
-if (osf_map) {
-    /* SRM loads the bootstrap at the start of the first free cluster.
-       The low console area must remain reserved after SWPPAL. The OSF
-       loader has no use for the VMS SYSBOOT scratch allocations. */
+if (srm_map) {
+    /* The small SRM loader needs its image in the first free cluster
+       before SWPPAL. When SRM has already mapped the APB bitmap window,
+       use the full reservations below. APB snapshots them before READ
+       stages SYSBOOT, so rebuilding the map after READ is too late. */
     resv_count = 0;
     mikasa_add_boot_reservation (resv, MIKASA_BOOT_MAX_RESERVATIONS, &resv_count,
         0, mikasa_boot_image_pa, HWRPB_PMR_USAGE_CONSOLE, "srm-console");
@@ -26657,7 +26661,7 @@ for (i = 0; i < resv_count; i++) {
         t_uint64 pfn_count = (resv[i].end - resv[i].start) /
             MIKASA_PAGE_SIZE;
 
-        if ((resv[i].end == MEMSIZE) && (pfn_count > 0) && !osf_map)
+        if ((resv[i].end == MEMSIZE) && (pfn_count > 0) && !srm_map)
             pfn_count--;
         if (pfn_count != 0)
             mikasa_write_mem_cluster (mddt_pa, cluster++, start_pfn,
