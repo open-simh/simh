@@ -1427,9 +1427,10 @@ if (es40_flash_address (pa, &index)) {
     return TRUE;
     }
 if (pa == ES40_TIG_SMIR) {
-    /* SMIR reports system and PCI reset inputs after inversion. Bit 1
-       reports the asserted front-panel/RMC Halt request. */
-    *value = (0xE0 ^ es40_pci_reset) | (es40_halt_switch ? 2 : 0);
+    /* TIG SMIR reports the inverted, active-low reset inputs. Bits 5
+       and 6 are set while the respective PCI buses are in reset.
+       Bit 3 reads as one in ES40 console logout frames. */
+    *value = 0x08 | es40_pci_reset | (es40_halt_switch ? 2 : 0);
     return TRUE;
     }
 if (pa == ES40_TIG_CLR_PWR) {
