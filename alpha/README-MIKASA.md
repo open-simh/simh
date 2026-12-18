@@ -64,6 +64,29 @@ BIN/alpha alpha/mikasa-v73-install.ini install.iso target.img mksrmrom.payload.b
 Use paths without spaces for the target disk and SRM payload. The script keeps
 the RTC/NVRAM image alongside the target as `target.img.rtc`.
 
+## Digital UNIX installation media
+
+For Digital UNIX V4.0D, use the 4/266 setup above with a separate target
+disk and fresh NVRAM files. Replace `SET CPU 1G` with the following commands
+before booting SRM.
+
+```
+set cpu 128m
+set mikasa srmbanks=full
+set dka100 rrd42
+attach -r dka100 du40d.iso
+```
+
+The full bank map lets SRM place its page tables above the kernel load
+area. At the `>>>` prompt enter `BOOT DKA100 -FI VMUNIX -FL A`. Press
+Return at the pager to see the installation menu.
+
+To check the installer shell automatically with both drives read-only, run
+
+```sh
+BIN/alpha alpha/tests/mikasa-du40d.ini du40d.iso blank.img mksrmrom.payload.bin
+```
+
 ## Optional ISA audio
 
 Place `SET WSS ENABLED` before `SET MIKASA EISANVRAM=system-audio.eisa`
@@ -107,6 +130,6 @@ The 500au test checks that switching models changes which hardware responds
 at the Mikasa memory controller address. The NCR test checks DMA across a
 scatter/gather boundary. The idle test exercises timer and interrupt wakeups.
 
-The SRM and OpenVMS CD integration scripts in `alpha/tests/` list their
+The SRM, Digital UNIX and OpenVMS integration scripts in `alpha/tests/` list their
 firmware and media arguments in the first comment. These scripts attach disk
 and CD fixtures read-only.

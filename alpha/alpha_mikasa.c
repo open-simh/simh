@@ -25471,7 +25471,7 @@ static void mikasa_add_boot_reservation (MIKASA_BOOT_RESERVATION *resv,
 t_uint64 end;
 uint32 i;
 
-if ((resv == NULL) || (count == NULL) || (*count >= max_resv) ||
+if ((resv == NULL) || (count == NULL) ||
     (bytes == 0) || (start >= MEMSIZE))
     return;
 end = start + bytes;
@@ -25493,8 +25493,20 @@ for (i = 0; i < *count; i++) {
     if (resv[i].usage != usage)
         resv[i].usage = HWRPB_PMR_USAGE_CONSOLE;
     resv[i].name = "reserved";
+    /* A larger interval can cover several previously reserved regions.
+       Keep the map disjoint so the free-page cursor never moves backwards. */
+    while (i + 1 < *count && resv[i + 1].start <= resv[i].end) {
+        if (resv[i + 1].end > resv[i].end)
+            resv[i].end = resv[i + 1].end;
+        if (resv[i + 1].usage != resv[i].usage)
+            resv[i].usage = HWRPB_PMR_USAGE_CONSOLE;
+        --*count;
+        memmove (&resv[i + 1], &resv[i + 2], (*count - i - 1) * sizeof (*resv));
+        }
     return;
     }
+if (*count >= max_resv)
+    return;
 for (i = *count; (i != 0) && (resv[i - 1].start > start); i--)
     resv[i] = resv[i - 1];
 resv[i].start = start;
@@ -26320,6 +26332,8 @@ uint32 cluster = 0;
 uint32 max_clusters = (MIKASA_MEMDSC_SIZE - 0x18) / MIKASA_PMR_SIZE;
 uint32 i;
 t_bool truncated = FALSE;
+t_bool osf_map = pal_type == PAL_UNIX && mikasa_full_srm_banks &&
+    mikasa_srm_bootstrap_pal && !mikasa_direct_apb;
 
 if (!mikasa_pal_valid_phys (hwrpb_pa + HWRPB_CHECKSUM_OFF,
     sizeof (t_uint64)))
@@ -26342,12 +26356,23 @@ bitmap_pa = MIKASA_PMR_BITMAP_PA;
 if (system_bitmap && ((bitmap_storage_bytes == 0) ||
     !ADDR_IS_MEM (bitmap_pa + bitmap_storage_bytes - 1)))
     return FALSE;
-resv_count = mikasa_build_boot_reservations (resv,
-    MIKASA_BOOT_MAX_RESERVATIONS,
-    mikasa_round_page_up (mikasa_boot_pfnmap_bytes ()),
-    mikasa_sysboot_allocmap_storage_bytes (),
-    bitmap_storage_bytes, TRUE, FALSE,
-    getenv ("MIKASA_HWRPB_LEAN_RESERVATIONS") == NULL);
+if (osf_map) {
+    /* SRM loads the bootstrap at the start of the first free cluster.
+       The low console area must remain reserved after SWPPAL. The OSF
+       loader has no use for the VMS SYSBOOT scratch allocations. */
+    resv_count = 0;
+    mikasa_add_boot_reservation (resv, MIKASA_BOOT_MAX_RESERVATIONS, &resv_count,
+        0, mikasa_boot_image_pa, HWRPB_PMR_USAGE_CONSOLE, "srm-console");
+    mikasa_add_boot_reservation (resv, MIKASA_BOOT_MAX_RESERVATIONS, &resv_count,
+        hwrpb_pa, MEMSIZE - hwrpb_pa, HWRPB_PMR_USAGE_CONSOLE, "srm-heap");
+    }
+else
+    resv_count = mikasa_build_boot_reservations (resv,
+        MIKASA_BOOT_MAX_RESERVATIONS,
+        mikasa_round_page_up (mikasa_boot_pfnmap_bytes ()),
+        mikasa_sysboot_allocmap_storage_bytes (),
+        bitmap_storage_bytes, TRUE, FALSE,
+        getenv ("MIKASA_HWRPB_LEAN_RESERVATIONS") == NULL);
 if (resv_count == 0)
     return FALSE;
 
@@ -26375,7 +26400,7 @@ for (i = 0; i < resv_count; i++) {
         t_uint64 pfn_count = (resv[i].end - resv[i].start) /
             MIKASA_PAGE_SIZE;
 
-        if ((resv[i].end == MEMSIZE) && (pfn_count > 0))
+        if ((resv[i].end == MEMSIZE) && (pfn_count > 0) && !osf_map)
             pfn_count--;
         if (pfn_count != 0)
             mikasa_write_mem_cluster (mddt_pa, cluster++, start_pfn,
@@ -41380,7 +41405,9 @@ static t_bool mikasa_pal_bootstrap_pte_fallback (t_uint64 va, t_uint64 *pte)
 {
 t_uint64 pa;
 
-if (pte == NULL)
+/* OSF owns the entire address space after SWPPAL, including low user
+   pages that would otherwise alias the SRM bootstrap image. */
+if (pte == NULL || (pal_type == PAL_UNIX && mikasa_srm_os_handoff))
     return FALSE;
 if ((mikasa_boot_state == MIKASA_BOOT_STATE_SYSBOOT_RUNNING) &&
     mikasa_sysboot_stable_alias_to_recorded_pa (va, &pa, NULL, NULL)) {
@@ -41515,6 +41542,14 @@ if (!mikasa_pal_valid_phys (l3ptea, sizeof (t_uint64))) {
     goto fallback;
     }
 *pte = ReadPQ (l3ptea);
+if (pal_type == PAL_UNIX) {
+    /* Alpha ARM III, table 3-3. OSF uses bits 9 and 13 for user
+       permissions. The shared TLB indexes user mode as mode 3. */
+    t_uint64 user = *pte & (PTE_ERE | PTE_EWE);
+
+    *pte &= ~((t_uint64) (PTE_ERE | PTE_EWE | PTE_SRE | PTE_SWE | PTE_URE | PTE_UWE));
+    *pte |= user << (PTE_V_URE - PTE_V_ERE);
+    }
 /* A nonzero invalid leaf can hold the guest's paging state. Preserve
    its access bits so the fault handler can bring the page into memory. */
 if (process_va || (mikasa_reference_boot_active && *pte != 0) ||
@@ -43703,6 +43738,16 @@ static t_stat mikasa_pal_switch_to_osf (void)
 if ((R[17] & 3) || !mikasa_osf_valid_pcbb (R[18]))
     ABORT (EXC_RSVO);
 pal_type = PAL_UNIX;
+if (mikasa_full_srm_banks && mikasa_srm_bootstrap_pal && !mikasa_direct_apb &&
+    !mikasa_srm_os_handoff) {
+    /* OSF uses a physical address for the EISA header, unlike the
+       HWRPB-relative address consumed by the OpenVMS bootstrap. */
+    if (ReadPQ (mikasa_hwrpb_pa + HWRPB_CONFIG_DATA_OFF) == MIKASA_SRM_CONFIG_OFF)
+        WritePQ (mikasa_hwrpb_pa + HWRPB_CONFIG_DATA_OFF,
+            mikasa_hwrpb_pa + MIKASA_SRM_CONFIG_OFF);
+    if (!mikasa_normalize_hwrpb_memory (mikasa_hwrpb_pa, TRUE, TRUE))
+        return STOP_NSPAL;
+    }
 /* Alpha Architecture Reference Manual, Table 27-3. */
 mikasa_pal_ps = 0;
 mikasa_pal_mces = 0;
