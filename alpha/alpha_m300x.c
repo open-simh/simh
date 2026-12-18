@@ -851,6 +851,7 @@ static struct {
     uint8 d_tx[16], d_rx[32];
     uint8 d_tx_count, d_rx_count, d_rx_pos, dsr1, dsr2, asr;
     uint16 d_rx_length;
+    double d_tx_deadline;
     uint8 tx[2], rx[2];
     t_bool dma_next[2];
 } isdn;
@@ -1036,6 +1037,12 @@ static const uint8 address_registers[4][2] = {{0, 1}, {0, 1}, {0, 1}, {7, 8}};
 
 if (!(ssr & SSR_ISDN_RUN) || (isdn.init & 3) != 2)
     return SCPE_OK;
+/* In real-time mode the line clock runs independently of CPU throughput.
+   Recheck at sample boundaries while the packet is in flight. A single
+   instruction count based on the previous RTC calibration can be several
+   times too long when the workload changes. */
+if (m300x_rt && sim_timenow_double () < isdn.d_tx_deadline)
+    return isdn_activate (uptr, 125);
 isdn.dsr1 |= 0x40;
 isdn.dsr2 |= 0x18;
 if (isdn.dlc[9][0] & 0x30)
@@ -1166,7 +1173,9 @@ static t_bool isdn_access (t_uint64 dense, uint32 length, t_uint64 *value, t_boo
                         /* The LIU supplies a 16 kbit/s D channel. Include the
                            frame delimiters and checksum in the transfer time. */
                         sim_cancel (&m300x_unit[ISDN_DLC_UNIT]);
-                        isdn_activate (&m300x_unit[ISDN_DLC_UNIT], frames * 500);
+                        if (m300x_rt)
+                            isdn.d_tx_deadline = sim_timenow_double () + frames * 0.0005;
+                        isdn_activate (&m300x_unit[ISDN_DLC_UNIT], m300x_rt ? 125 : frames * 500);
                         }
                     if (isdn.command == 0x21 || (isdn.command >= 0x41 && isdn.command <= 0x45))
                         isdn_schedule ();
