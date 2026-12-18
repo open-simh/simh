@@ -137,6 +137,7 @@ static t_bool es40_de500;
 static uint16 es40_ali_command;
 static uint8 es40_cmos[128] = { [ES40_RTC_A] = 0x26, [ES40_RTC_B] = ES40_RTC_24HR };
 static uint8 es40_cmos_selector;
+static t_bool es40_rtc_osf;
 static time_t es40_rtc_offset, es40_rtc_last_second;
 static t_uint64 es40_rtc_last_period;
 static double es40_rtc_deadline;
@@ -979,6 +980,41 @@ else if ((offset & 0xFF) == 4 || (length == L_QUAD && (offset & 0xFF) == 0)) {
     }
 }
 
+static t_stat es40_set_rtc (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+if (cptr && !strcmp (cptr, "OSF"))
+    es40_rtc_osf = TRUE;
+else if (cptr && !strcmp (cptr, "LOCAL"))
+    es40_rtc_osf = FALSE;
+else
+    return SCPE_ARG;
+return SCPE_OK;
+}
+
+static t_stat es40_show_rtc (FILE *stream, UNIT *uptr, int32 val, CONST void *desc)
+{
+fprintf (stream, "RTC=%s", es40_rtc_osf ? "OSF" : "LOCAL");
+return SCPE_OK;
+}
+
+/* OSF stores UTC and counts years from 1952. Decode the two-digit
+   calendar without applying the host time zone or daylight saving. */
+static time_t es40_rtc_osf_time (const struct tm *tm)
+{
+static const int days[] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+int year = tm->tm_year + 1952;
+int n;
+
+if (tm->tm_year < 0 || tm->tm_year > 99 || tm->tm_mon < 0 || tm->tm_mon > 11)
+    return (time_t) -1;
+/* In 1952-2051 every year divisible by four is a leap year. */
+n = (year - 1970) * 365 + (year - 1) / 4 - 1969 / 4;
+n += days[tm->tm_mon] + tm->tm_mday - 1;
+if (tm->tm_mon > 1 && year % 4 == 0)
+    n++;
+return (time_t) ((t_int64) n * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec);
+}
+
 static uint8 es40_rtc_encode (uint32 value, uint8 control)
 {
 return (uint8) ((control & ES40_RTC_BINARY) ? value : ((value / 10) << 4) | (value % 10));
@@ -1005,7 +1041,7 @@ switch (index) {
     case 6: return es40_rtc_encode (tm->tm_wday + 1, control);
     case 7: return es40_rtc_encode (tm->tm_mday, control);
     case 8: return es40_rtc_encode (tm->tm_mon + 1, control);
-    default: return es40_rtc_encode (tm->tm_year % 100, control);
+    default: return es40_rtc_encode ((tm->tm_year + 100 - (es40_rtc_osf ? 52 : 0)) % 100, control);
     }
 }
 
@@ -1041,7 +1077,7 @@ if (index == ES40_RTC_C) {
         guest != es40_rtc_last_second) {
         flags |= ES40_RTC_UF;
         es40_rtc_last_second = guest;
-        tm = localtime (&guest);
+        tm = es40_rtc_osf ? gmtime (&guest) : localtime (&guest);
         if (tm) {
             for (i = 1; i < 6; i += 2)
                 if ((es40_cmos[i] & 0xC0) != 0xC0 &&
@@ -1057,7 +1093,7 @@ if (index == ES40_RTC_C) {
 if (!(control & ES40_RTC_SET) && (es40_cmos[ES40_RTC_A] & 0x70) == 0x20) {
     for (i = 0; i < sizeof (es40_rtc_calendar); i++)
         if (index == es40_rtc_calendar[i]) {
-            tm = localtime (&guest);
+            tm = es40_rtc_osf ? gmtime (&guest) : localtime (&guest);
             if (tm)
                 return es40_rtc_calendar_read (index, tm, control);
             break;
@@ -1078,7 +1114,7 @@ if (index == ES40_RTC_A) {
     }
 if (index == ES40_RTC_B && ((control ^ value) & ES40_RTC_SET)) {
     time_t host = sim_get_time (NULL), guest = host + es40_rtc_offset;
-    struct tm *tm = localtime (&guest);
+    struct tm *tm = es40_rtc_osf ? gmtime (&guest) : localtime (&guest);
 
     if (tm && (value & ES40_RTC_SET)) {
         uint32 i;
@@ -1100,9 +1136,14 @@ if (index == ES40_RTC_B && ((control ^ value) & ES40_RTC_SET)) {
             requested.tm_hour = requested.tm_hour % 12 + ((hour & 0x80) ? 12 : 0);
         requested.tm_mday = es40_rtc_decode (es40_cmos[7], control);
         requested.tm_mon = (int) es40_rtc_decode (es40_cmos[8], control) - 1;
-        requested.tm_year = (requested.tm_year / 100) * 100 + es40_rtc_decode (es40_cmos[9], control);
-        requested.tm_isdst = -1;
-        guest = mktime (&requested);
+        requested.tm_year = es40_rtc_decode (es40_cmos[9], control);
+        if (es40_rtc_osf)
+            guest = es40_rtc_osf_time (&requested);
+        else {
+            requested.tm_year += (tm->tm_year / 100) * 100;
+            requested.tm_isdst = -1;
+            guest = mktime (&requested);
+            }
         if (guest != (time_t) -1)
             es40_rtc_offset = guest - host;
         }
@@ -1593,6 +1634,8 @@ return SCPE_OK;
 }
 
 static MTAB es40_mod[] = {
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "RTC", "RTC",
+      es40_set_rtc, es40_show_rtc, NULL, "Use LOCAL time or OSF UTC with a 1952 year base" },
     { MTAB_XTD | MTAB_VDV, 1, "DE500", "DE500",
       es40_set_de500, es40_show_de500, NULL, "Install the DE500-BA on PCI hose 1" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NODE500",
