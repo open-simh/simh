@@ -390,8 +390,6 @@ MOUSE_EVENT_QUEUE vid_mouse_events;                     /* mouse events */
 
 static VID_DISPLAY *vid_get_event_window (SDL_Event *ev, Uint32 windowID)
 {
-static Uint32 lastID = 0xffffffff;
-static VID_DISPLAY *last_display = NULL;
 VID_DISPLAY *vptr;
 SDL_KeyboardEvent *kev;
 SDL_MouseButtonEvent *bev;
@@ -400,14 +398,11 @@ SDL_WindowEvent *wev;
 SDL_UserEvent *uev;
 SDL_version ver;
 
-if (windowID == lastID)
-    return last_display;
-
+/* SDL can reuse a window ID after the last display closes. Resolve
+   events against the current window list, including after a mode switch. */
 for (vptr = &vid_first; vptr != NULL; vptr = vptr->next) {
-    if (windowID == vptr->vid_windowID) {
-        lastID = windowID;
-        return last_display = vptr;
-        }
+    if (windowID == vptr->vid_windowID)
+        return vptr;
     }
 
 switch (ev->type) {
@@ -2691,6 +2686,11 @@ t_stat vid_screenshot (const char *filename)
 {
 SDL_Event user_event;
 
+/* No window means no screenshot event handler can signal completion. */
+if (!vid_active) {
+    sim_printf ("No video display is active\n");
+    return SCPE_UDIS | SCPE_NOMESSAGE;
+    }
 _screenshot_stat = -1;
 _screenshot_filename = filename;
 
