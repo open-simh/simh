@@ -43996,7 +43996,8 @@ if (!mikasa_osf_valid_pcbb (R[16]) || !mikasa_pal_valid_phys (old_pcbb, MIKASA_O
 WritePQ (old_pcbb, SP);
 WritePQ (old_pcbb + MIKASA_OSF_PCB_USP, mikasa_pal_usp);
 WritePL (old_pcbb + MIKASA_OSF_PCB_PCC, (pcc_h + PCC_L) & M32);
-WritePQ (old_pcbb + MIKASA_OSF_PCB_UNIQUE, mikasa_pal_thread);
+/* The kernel can update UNIQUE in the running HWPCB. WRUNIQUE
+   already writes through, so saving a cached value would undo it. */
 mikasa_osf_load_context (R[16]);
 R[0] = old_pcbb;
 return SCPE_OK;
@@ -47299,18 +47300,23 @@ switch (fnc) {
         break;
 
     case MPAL_RD_UNQ:
-        if (pal_type != PAL_UNIX && mikasa_pal_valid_phys (mikasa_pal_pcbb + MIKASA_PCB_THREAD,
-            sizeof (t_uint64)))
-            mikasa_pal_thread = ReadPQ (mikasa_pal_pcbb + MIKASA_PCB_THREAD);
-        R[0] = mikasa_pal_thread;
-        break;
-
     case MPAL_WR_UNQ:
-        mikasa_pal_thread = R[16];
-        if (pal_type != PAL_UNIX && mikasa_pal_valid_phys (mikasa_pal_pcbb + MIKASA_PCB_THREAD,
-            sizeof (t_uint64)))
-            WritePQ (mikasa_pal_pcbb + MIKASA_PCB_THREAD, mikasa_pal_thread);
+        {
+        t_uint64 addr = mikasa_pal_pcbb + (pal_type == PAL_UNIX ?
+            MIKASA_OSF_PCB_UNIQUE : MIKASA_PCB_THREAD);
+
+        if (fnc == MPAL_RD_UNQ) {
+            if (mikasa_pal_valid_phys (addr, sizeof (t_uint64)))
+                mikasa_pal_thread = ReadPQ (addr);
+            R[0] = mikasa_pal_thread;
+            }
+        else {
+            mikasa_pal_thread = R[16];
+            if (mikasa_pal_valid_phys (addr, sizeof (t_uint64)))
+                WritePQ (addr, mikasa_pal_thread);
+            }
         break;
+        }
 
     case MPAL_CLRFEN:
         fpen = 0;
