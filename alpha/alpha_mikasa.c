@@ -1287,6 +1287,13 @@ return enabled != 0;
 #define MIKASA_KBC_OUT_NORMAL       0x03
 #define MIKASA_KBC_CCB_TRANSLATE    0x40
 
+#define MIKASA_FDC_IRQ              6
+#define MIKASA_FDC_DOR_RUN          0x04
+#define MIKASA_FDC_DOR_GATE         0x08
+#define MIKASA_FDC_DSR_POWERDOWN    0x40
+#define MIKASA_FDC_DSR_RESET        0x80
+#define MIKASA_FDC_MSR_BUSY         0x10
+#define MIKASA_FDC_MSR_DIO          0x40
 #define MIKASA_FDC_MSR_RQM          0x80
 
 #define MIKASA_RTC_STATUSA          0x0A
@@ -2670,7 +2677,15 @@ static char mikasa_nvram_path[CBUFSIZE] = "";
 static t_bool mikasa_nvram_loaded = FALSE;
 static uint8 mikasa_sio_index = 0;
 static uint8 mikasa_sio_reg[256] = { 0 };
-static uint8 mikasa_fdc_reg[8] = { 0 };
+static struct {
+    uint8 dor, dsr, config, pretrk, perpendicular;
+    uint8 cmd[9], count, length;
+    uint8 result[10], index, remaining;
+    uint32 position[4];                    /* PCN reports only the low byte */
+    uint8 st0[4], pending;
+    uint8 specify[2];
+    t_bool irq;
+    } mikasa_fdc;
 static uint8 mikasa_nmi_ctrl = 0;
 static uint8 mikasa_eisa_cram_page = 0;
 static uint8 mikasa_eisa_cram[MIKASA_EISA_NVRAM_BYTES];
@@ -9790,11 +9805,218 @@ sim_debug (MIKASA_DBG_IO, &mikasa_dev, "VGA write %03X=%02X\n", port, val);
 return;
 }
 
+/* PC/AT floppy controller with an empty drive A. The command FIFO and
+   result FIFO share port 3F5, but writes to the data rate register must
+   never appear in the main status register at port 3F4. */
+static void mikasa_fdc_irq (t_bool asserted)
+{
+mikasa_fdc.irq = asserted;
+mikasa_pic_set_irq (MIKASA_FDC_IRQ,
+    asserted && (mikasa_fdc.dor & MIKASA_FDC_DOR_GATE));
+}
+
+static void mikasa_fdc_reset (void)
+{
+uint32 i;
+
+mikasa_fdc_irq (FALSE);
+mikasa_fdc.dsr &= ~MIKASA_FDC_DSR_POWERDOWN;
+mikasa_fdc.count = mikasa_fdc.remaining = 0;
+mikasa_fdc.config = 0x20;                   /* FIFO disabled, polling enabled */
+mikasa_fdc.pretrk = 0;
+mikasa_fdc.perpendicular &= 0x3C;           /* Reset GAP and WGATE */
+/* One interrupt announces four drive status changes after reset. */
+mikasa_fdc.pending = 0x0F;
+for (i = 0; i < 4; i++) {
+    mikasa_fdc.position[i] = 0;
+    mikasa_fdc.st0[i] = 0xC0 | i;
+    }
+mikasa_fdc_irq (TRUE);
+}
+
+static void mikasa_fdc_command (uint8 val)
+{
+uint8 *cmd = mikasa_fdc.cmd, *result = mikasa_fdc.result;
+uint32 drive, op;
+
+if (mikasa_fdc.remaining)
+    return;
+cmd[mikasa_fdc.count++] = val;
+/* Preserve the direction and relative bits on seek commands. */
+op = cmd[0] & 0x1F;
+if (op != 0x02 && op != 0x05 && op != 0x06 && op != 0x09 &&
+    op != 0x0A && op != 0x0C && op != 0x0D)
+    op = cmd[0];
+if (mikasa_fdc.count == 1) {
+    switch (op) {
+        case 0x04: case 0x07: case 0x0A: case 0x12:
+            mikasa_fdc.length = 2;
+            break;
+        case 0x03: case 0x0F: case 0x8F: case 0xCF:
+            mikasa_fdc.length = 3;
+            break;
+        case 0x13: mikasa_fdc.length = 4; break;
+        case 0x0D: mikasa_fdc.length = 6; break;
+        case 0x02: case 0x05: case 0x06: case 0x09: case 0x0C:
+            mikasa_fdc.length = 9;
+            break;
+        default: mikasa_fdc.length = 1; break;
+        }
+    }
+if (mikasa_fdc.count < mikasa_fdc.length)
+    return;
+mikasa_fdc.count = mikasa_fdc.index = 0;
+drive = cmd[1] & 3;
+sim_debug (MIKASA_DBG_IO, &mikasa_dev, "FDC command %02X\n", cmd[0]);
+switch (op) {
+    case 0x03:                              /* Specify */
+        memcpy (mikasa_fdc.specify, cmd + 1, 2);
+        break;
+    case 0x04:                              /* Sense drive status */
+        result[0] = 0x28 | (cmd[1] & 7);
+        if (drive == 0 && mikasa_fdc.position[0] == 0)
+            result[0] |= 0x10;
+        mikasa_fdc.remaining = 1;
+        break;
+    case 0x07:                              /* Recalibrate */
+    case 0x0F:                              /* Seek */
+    case 0x8F: case 0xCF: {                 /* Relative seek */
+        uint32 *position = &mikasa_fdc.position[drive];
+        uint32 steps = cmd[2] ? cmd[2] : 256;
+
+        mikasa_fdc.st0[drive] = 0x20 | (cmd[1] & 7);
+        if (op == 0x07) {
+            *position = 0;
+            if (drive != 0)
+                mikasa_fdc.st0[drive] |= 0x50;  /* No track zero signal */
+            }
+        else if (op == 0x0F)
+            *position = cmd[2];
+        else if (op == 0xCF)
+            *position += steps;
+        else if (steps <= *position)
+            *position -= steps;
+        else {
+            *position = 0;
+            mikasa_fdc.st0[drive] |= 0x50;  /* Seek past track zero */
+            }
+        mikasa_fdc.pending |= 1u << drive;
+        mikasa_fdc_irq (TRUE);
+        break;
+        }
+    case 0x08:                              /* Sense interrupt status */
+        mikasa_fdc_irq (FALSE);
+        if (!mikasa_fdc.pending) {
+            result[0] = 0x80;
+            mikasa_fdc.remaining = 1;
+            break;
+            }
+        for (drive = 0; !(mikasa_fdc.pending & (1u << drive)); drive++)
+            ;
+        mikasa_fdc.pending &= ~(1u << drive);
+        result[0] = mikasa_fdc.st0[drive];
+        result[1] = (uint8) mikasa_fdc.position[drive];
+        mikasa_fdc.remaining = 2;
+        break;
+    case 0x0E:                              /* Dump registers */
+        for (drive = 0; drive < 4; drive++)
+            result[drive] = (uint8) mikasa_fdc.position[drive];
+        memcpy (result + 4, mikasa_fdc.specify, 2);
+        result[6] = 0;
+        result[7] = mikasa_fdc.perpendicular;
+        result[8] = mikasa_fdc.config;
+        result[9] = mikasa_fdc.pretrk;
+        mikasa_fdc.remaining = 10;
+        break;
+    case 0x10:                              /* Version */
+        result[0] = 0x90;
+        mikasa_fdc.remaining = 1;
+        break;
+    case 0x12:                              /* Perpendicular mode */
+        if (cmd[1] & 0x80)
+            mikasa_fdc.perpendicular = cmd[1] & 0x3F;
+        else
+            mikasa_fdc.perpendicular = (mikasa_fdc.perpendicular & 0x3C) | (cmd[1] & 3);
+        break;
+    case 0x13:                              /* Configure */
+        mikasa_fdc.config = cmd[2];
+        mikasa_fdc.pretrk = cmd[3];
+        break;
+    case 0x02: case 0x05: case 0x06: case 0x09: case 0x0A: case 0x0C: case 0x0D:
+        /* No medium. Terminate data commands without requesting DMA. */
+        memset (result, 0, 7);
+        result[0] = 0x40 | (cmd[1] & 7);
+        result[1] = 0x01;                   /* Missing address mark */
+        if (mikasa_fdc.length == 9)
+            memcpy (result + 3, cmd + 2, 4);
+        mikasa_fdc.remaining = 7;
+        mikasa_fdc_irq (TRUE);
+        break;
+    default:
+        result[0] = 0x80;                   /* Invalid command */
+        mikasa_fdc.remaining = 1;
+        break;
+    }
+}
+
+static uint8 mikasa_fdc_read (uint32 reg)
+{
+switch (reg) {
+    case 2: return mikasa_fdc.dor;
+    case 4:
+        if (!(mikasa_fdc.dor & MIKASA_FDC_DOR_RUN) ||
+            (mikasa_fdc.dsr & MIKASA_FDC_DSR_POWERDOWN))
+            return 0;
+        return MIKASA_FDC_MSR_RQM |
+            (mikasa_fdc.remaining ? MIKASA_FDC_MSR_DIO | MIKASA_FDC_MSR_BUSY :
+            (mikasa_fdc.count ? MIKASA_FDC_MSR_BUSY : 0));
+    case 5:
+        if (!mikasa_fdc.remaining)
+            return 0xFF;
+        if (mikasa_fdc.irq)
+            mikasa_fdc_irq (FALSE);
+        mikasa_fdc.remaining--;
+        return mikasa_fdc.result[mikasa_fdc.index++];
+    case 7: return 0x80;                    /* Disk change */
+    default: return 0;
+    }
+}
+
+static void mikasa_fdc_write (uint32 reg, uint8 val)
+{
+uint8 old = mikasa_fdc.dor;
+
+switch (reg) {
+    case 2:
+        mikasa_fdc.dor = val;
+        if (!(val & MIKASA_FDC_DOR_RUN)) {
+            mikasa_fdc.count = mikasa_fdc.remaining = mikasa_fdc.pending = 0;
+            mikasa_fdc_irq (FALSE);
+            }
+        else if (!(old & MIKASA_FDC_DOR_RUN))
+            mikasa_fdc_reset ();
+        else if ((old ^ val) & MIKASA_FDC_DOR_GATE)
+            mikasa_fdc_irq (mikasa_fdc.irq);
+        break;
+    case 4:
+        mikasa_fdc.dsr = val & ~MIKASA_FDC_DSR_RESET;
+        if ((val & MIKASA_FDC_DSR_RESET) && (old & MIKASA_FDC_DOR_RUN))
+            mikasa_fdc_reset ();
+        break;
+    case 5:
+        if ((old & MIKASA_FDC_DOR_RUN) && !(mikasa_fdc.dsr & MIKASA_FDC_DSR_POWERDOWN))
+            mikasa_fdc_command (val);
+        break;
+    case 7:
+        mikasa_fdc.dsr = (mikasa_fdc.dsr & ~3) | (val & 3);
+        break;
+    }
+}
+
 static uint8 mikasa_isa_read (uint32 port)
 {
 uint32 irr = mikasa_irq_summary;
 uint32 imr = mikasa_irq_mask | MIKASA_ISA_ICU_PRESENT;
-uint32 reg;
 uint8 val;
 
 irr = (~irr) & M16;
@@ -9835,13 +10057,8 @@ if (port == MIKASA_ISA_SIO_INDEX)
     return mikasa_sio_index;
 if (port == MIKASA_ISA_SIO_DATA)
     return mikasa_sio_reg[mikasa_sio_index];
-if ((port >= MIKASA_ISA_FDC) && (port < (MIKASA_ISA_FDC + 8))) {
-    reg = port - MIKASA_ISA_FDC;
-
-    if (reg == 4)
-        return mikasa_fdc_reg[reg] | MIKASA_FDC_MSR_RQM;
-    return mikasa_fdc_reg[reg];
-    }
+if ((port >= MIKASA_ISA_FDC) && (port < (MIKASA_ISA_FDC + 8)))
+    return mikasa_fdc_read (port - MIKASA_ISA_FDC);
 if ((port >= MIKASA_ISA_COM1) && (port < (MIKASA_ISA_COM1 + 8)))
     return mikasa_uart_read (port);
 if (port == MIKASA_ISA_NMI_CTRL)
@@ -9939,7 +10156,7 @@ if (port == MIKASA_ISA_SIO_DATA) {
     return;
     }
 if ((port >= MIKASA_ISA_FDC) && (port < (MIKASA_ISA_FDC + 8))) {
-    mikasa_fdc_reg[port - MIKASA_ISA_FDC] = val;
+    mikasa_fdc_write (port - MIKASA_ISA_FDC, val);
     return;
     }
 if ((port >= MIKASA_ISA_COM1) && (port < (MIKASA_ISA_COM1 + 8))) {
@@ -47472,7 +47689,7 @@ else {
     }
 mikasa_sio_index = 0;
 memset (mikasa_sio_reg, 0, sizeof (mikasa_sio_reg));
-memset (mikasa_fdc_reg, 0, sizeof (mikasa_fdc_reg));
+memset (&mikasa_fdc, 0, sizeof (mikasa_fdc));
 mikasa_nmi_ctrl = 0;
 mikasa_eisa_cram_page = 0;
 /* Reset the page selector only; configuration RAM is battery-backed. */
