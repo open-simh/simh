@@ -1,22 +1,34 @@
-"""Check Mikasa floppy controller phases and IRQ6 through sparse ISA I/O."""
+"""Check floppy controller phases and IRQ6 through sparse and linear ISA I/O."""
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 
-def run(simulator):
+def run(simulator, es40):
     commands = ["set on", "on error exit 1", "on step ignore",
-                "set cpu alphaserver1000-4/266",
-                "dep -m 1000 STL R1,0(R2)", "dep -m 1004 LDL R1,0(R2)"]
+                "set cpu es40" if es40 else "set cpu alphaserver1000-4/266"]
+    if es40:
+        # Byte accesses through the EV6 43-bit kernel superpage.
+        commands.extend(("reset es40", "dep cpu palmode 1", "dep R13 4",
+                         "dep -l FFC 77ED2800", "dep PC FFC", "step 1",
+                         "dep -l 1000 38220000", "dep -l 1004 28220000"))
+    else:
+        commands.extend(("dep -m 1000 STL R1,0(R2)", "dep -m 1004 LDL R1,0(R2)"))
+
+    def address(port):
+        return 0xfffffd01fc000000 + port if es40 else 0x1c0000000 + port * 32
+
+    def lane(port):
+        return 0 if es40 else 8 * (port & 3)
 
     def write(port, value):
-        commands.extend((f"dep R2 {0x1C0000000 + port * 32:X}",
-                         f"dep R1 {value << (8 * (port & 3)):X}", "dep PC 1000", "step 1"))
+        commands.extend((f"dep R2 {address(port):X}",
+                         f"dep R1 {value << lane(port):X}", "dep PC 1000", "step 1"))
 
     def check(port, value, mask=0xff):
-        shift = 8 * (port & 3)
-        commands.extend((f"dep R2 {0x1C0000000 + port * 32:X}", "dep PC 1004", "step 1",
+        shift = lane(port)
+        commands.extend((f"dep R2 {address(port):X}", "dep PC 1004", "step 1",
                          f"if R1&{mask << shift:X}!={value << shift:X} exit 1"))
 
     def irq(active):
@@ -98,8 +110,10 @@ def run(simulator):
                               capture_output=True, timeout=30)
         if proc.returncode or "%SIM-ERROR" in proc.stdout:
             raise RuntimeError(proc.stdout[-1000:] + proc.stderr[-500:])
-    print("PASS Mikasa FDC reset, IRQ6, command phases and empty drive")
+    print("PASS", "ES40" if es40 else "Mikasa", "FDC reset, IRQ6, command phases and empty drive")
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[2] / "BIN/alpha")
+    sim = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[2] / "BIN/alpha"
+    run(sim, False)
+    run(sim, True)

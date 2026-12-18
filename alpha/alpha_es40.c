@@ -69,6 +69,7 @@
 #define ES40_TULIP_IRQ  36
 #define ES40_PERROR_NDS (1ULL << 8)
 #define ES40_PERROR_BITS 0xDFFULL
+#define ES40_FDC        (ES40_ISA_IO + 0x3F0)
 #define ES40_COM1       0x801FC0003F8ULL
 #define ES40_CMOS_INDEX 0x801FC000070ULL
 #define ES40_CMOS_DATA  0x801FC000071ULL
@@ -162,6 +163,8 @@ static uint8 es40_pic_requests (const ES40_PIC *pic)
 {
 uint8 requests = pic->request;
 
+if (pic == &es40_pic[0] && !(es40_pci_reset & 0x20) && alpha_fdc_irq_pending ())
+    requests |= 1u << 6;
 if (es40_wss_irq && ((es40_wss_irq >> 3) == (pic == &es40_pic[1])))
     requests |= 1u << (es40_wss_irq & 7);
 if (pic == &es40_pic[0] && es40_pic_pending (&es40_pic[1]))
@@ -321,6 +324,8 @@ es40_uart.tx_pending = TRUE;
 sim_cancel (&es40_units[1]);
 memset (es40_pic, 0, sizeof (es40_pic));
 es40_wss_irq = 0;
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    alpha_fdc_clear ();
 es40_pic[0].mask = es40_pic[1].mask = 0xFF;
 if (!es40_env_initialized) {
     memset (es40_env, 0xFF, sizeof (es40_env));
@@ -1337,6 +1342,10 @@ if (length == L_BYTE && pa == ES40_CMOS_DATA) {
     *value = es40_rtc_read (es40_cmos_selector & 0x7F);
     return TRUE;
     }
+if (length == L_BYTE && pa - ES40_FDC < 8 && !(es40_pci_reset & 0x20)) {
+    *value = alpha_fdc_read ((uint32) (pa - ES40_FDC));
+    return TRUE;
+    }
 if (length == L_BYTE && pa >= ES40_COM1 && pa < ES40_COM1 + 8) {
     *value = es40_uart_read ((uint32) (pa - ES40_COM1));
     es40_uart_update_irq ();
@@ -1459,6 +1468,10 @@ if (length == L_BYTE && pa == ES40_CMOS_INDEX) {
     }
 if (length == L_BYTE && pa == ES40_CMOS_DATA) {
     es40_rtc_write (es40_cmos_selector & 0x7F, (uint8) value);
+    return TRUE;
+    }
+if (length == L_BYTE && pa - ES40_FDC < 8 && !(es40_pci_reset & 0x20)) {
+    alpha_fdc_write ((uint32) (pa - ES40_FDC), (uint8) value);
     return TRUE;
     }
 if (length == L_BYTE && pa >= ES40_COM1 && pa < ES40_COM1 + 8) {

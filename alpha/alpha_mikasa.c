@@ -9845,11 +9845,21 @@ return;
 /* PC/AT floppy controller with an empty drive A. The command FIFO and
    result FIFO share port 3F5, but writes to the data rate register must
    never appear in the main status register at port 3F4. */
+void alpha_fdc_clear (void)
+{
+memset (&mikasa_fdc, 0, sizeof (mikasa_fdc));
+}
+
+t_bool alpha_fdc_irq_pending (void)
+{
+return mikasa_fdc.irq && (mikasa_fdc.dor & MIKASA_FDC_DOR_GATE);
+}
+
 static void mikasa_fdc_irq (t_bool asserted)
 {
 mikasa_fdc.irq = asserted;
-mikasa_pic_set_irq (MIKASA_FDC_IRQ,
-    asserted && (mikasa_fdc.dor & MIKASA_FDC_DOR_GATE));
+if (cpu_model == ALPHA_PLATFORM_MIKASA)
+    mikasa_pic_set_irq (MIKASA_FDC_IRQ, alpha_fdc_irq_pending ());
 }
 
 static void mikasa_fdc_reset (void)
@@ -9996,7 +10006,7 @@ switch (op) {
     }
 }
 
-static uint8 mikasa_fdc_read (uint32 reg)
+uint8 alpha_fdc_read (uint32 reg)
 {
 switch (reg) {
     case 2: return mikasa_fdc.dor;
@@ -10019,7 +10029,7 @@ switch (reg) {
     }
 }
 
-static void mikasa_fdc_write (uint32 reg, uint8 val)
+void alpha_fdc_write (uint32 reg, uint8 val)
 {
 uint8 old = mikasa_fdc.dor;
 
@@ -10095,7 +10105,7 @@ if (port == MIKASA_ISA_SIO_INDEX)
 if (port == MIKASA_ISA_SIO_DATA)
     return mikasa_sio_reg[mikasa_sio_index];
 if ((port >= MIKASA_ISA_FDC) && (port < (MIKASA_ISA_FDC + 8)))
-    return mikasa_fdc_read (port - MIKASA_ISA_FDC);
+    return alpha_fdc_read (port - MIKASA_ISA_FDC);
 if ((port >= MIKASA_ISA_COM1) && (port < (MIKASA_ISA_COM1 + 8)))
     return mikasa_uart_read (port);
 if (port == MIKASA_ISA_NMI_CTRL)
@@ -10193,7 +10203,7 @@ if (port == MIKASA_ISA_SIO_DATA) {
     return;
     }
 if ((port >= MIKASA_ISA_FDC) && (port < (MIKASA_ISA_FDC + 8))) {
-    mikasa_fdc_write (port - MIKASA_ISA_FDC, val);
+    alpha_fdc_write (port - MIKASA_ISA_FDC, val);
     return;
     }
 if ((port >= MIKASA_ISA_COM1) && (port < (MIKASA_ISA_COM1 + 8))) {
@@ -47745,7 +47755,8 @@ else {
     }
 mikasa_sio_index = 0;
 memset (mikasa_sio_reg, 0, sizeof (mikasa_sio_reg));
-memset (&mikasa_fdc, 0, sizeof (mikasa_fdc));
+if (cpu_model == ALPHA_PLATFORM_MIKASA)
+    alpha_fdc_clear ();
 mikasa_nmi_ctrl = 0;
 mikasa_eisa_cram_page = 0;
 /* Reset the page selector only; configuration RAM is battery-backed. */
