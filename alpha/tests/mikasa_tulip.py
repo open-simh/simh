@@ -129,7 +129,7 @@ def run():
                     if data == packet:
                         break
                     assert data[12:14] == bytes.fromhex("9000"), data.hex()
-                assert examine(0x2000) & 0xffffffff == 0
+                assert examine(0x2000) & 0xffffffff == 0x7fffffff
                 assert examine(0x2010) & 0xffffffff == 0
                 rx_control = (mem(0x2c, 9, 2, 0x30), mem(0x28, 7, 2, 0x28),
                               mem(0x2c, 6, 2, 0x30), 0xc3ffffff)

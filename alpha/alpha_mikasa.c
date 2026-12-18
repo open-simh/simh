@@ -5108,6 +5108,9 @@ for (count = 0; count < MIKASA_TULIP_DESC_BUDGET; count++) {
                 MIKASA_TULIP_SETUP_BYTES);
             mikasa_tulip_filter_mode = flags;
             mikasa_tulip_filter_valid = TRUE;
+            /* A completed setup frame clears OWN and sets all other
+               TDES0 bits on both the 21040 and the 21143. */
+            result = ~MIKASA_TULIP_DESC_OWNER;
             }
         else
             result = MIKASA_TULIP_DESC_ERROR;

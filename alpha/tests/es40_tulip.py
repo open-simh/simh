@@ -156,6 +156,8 @@ def run():
                     assert received[12:14] == bytes.fromhex("9000"), received.hex()
                 else:
                     raise AssertionError("Guest frame did not reach UDP peer")
+                assert examine(0x2000) & 0xffffffff == 0x7fffffff
+                assert examine(0x2010) & 0xffffffff == 0
                 assert io(requests,quad=True)&(1<<36)
                 io(bar+0x28,0x1ffff)
                 assert io(requests,quad=True)&(1<<36)==0
