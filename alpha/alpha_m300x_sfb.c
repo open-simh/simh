@@ -9,6 +9,7 @@
 #define SFB_VRAM_SIZE 0x200000u
 #define SFB_TC_HZ 25000000u
 #define SFB_PIXEL_HZ 130808000u
+#define BT459_PIPELINE_CLOCKS 6
 #define HX_ROM_CAPACITY 0x20000u
 #define HX_ROM_HEADER 0xf8u
 
@@ -60,9 +61,9 @@ static void sfb_cursor_position (int *x, int *y)
     *y -= (int)(((v >> 11) & 31) + ((v >> 16) & 63) + ((v >> 22) & 63)) - 1;
 }
 
-/* Bt459 test-register comparator. Sample the palette at the cursor's
-   left edge and use the nominal voltages for a terminated monitor. The
-   data book's video output tables give the pedestal and sync currents. */
+/* The cursor's left edge strobes the analog comparator. At that point
+   the DAC still presents an earlier pixel (Bt459 AC characteristics).
+   Use nominal voltages for a terminated monitor. */
 static uint8 sfb_dac_test_read (void)
 {
     uint32 width = (sfb_regs[0x64 / 4] & 511) * 4;
@@ -72,6 +73,7 @@ static uint8 sfb_dac_test_read (void)
     t_bool greater;
 
     sfb_cursor_position (&x, &y);
+    x -= BT459_PIPELINE_CLOCKS;
     if (sfb_regs[0x70 / 4] && (unsigned)x < width && (unsigned)y < height) {
         uint32 pos = (sfb_regs[0x6c / 4] * 4096 + y * width + x) & (SFB_VRAM_SIZE - 1);
         uint8 index = (vram[pos / 4] >> (8 * (pos & 3))) & pixel_mask;
