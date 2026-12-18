@@ -1,5 +1,5 @@
 /* On-board Cirrus Logic CL-GD5422 on the AlphaServer 1000 EISA bus.
-   Packed 256-colour mode, as used by the OpenVMS GQ display server. */
+   Packed 256-colour mode, as used by OpenVMS and Digital UNIX. */
 
 #include "alpha_cirrus.h"
 #include "sim_video.h"
@@ -7,8 +7,8 @@
 
 #define VRAM_BYTES (512u * 1024)
 #define VRAM_MASK (VRAM_BYTES - 1)
-#define WIDTH 800
-#define HEIGHT 600
+#define MAX_WIDTH 800
+#define MAX_HEIGHT 600
 #define ROM_BASE 0xC0000u
 #define ROM_CAPACITY 65536u
 
@@ -21,6 +21,7 @@ static uint8 dac[256][3], cursor_dac[16][3], dac_read, dac_write, dac_component;
 static uint32 cursor_pos[2];            /* SR10 (X) and SR11 (Y) */
 static t_bool attr_data, attr_video, dirty, video_failed;
 static VID_DISPLAY *screen;
+static uint32 screen_width, screen_height;
 
 t_bool cirrus_display_open (void)
 {
@@ -271,18 +272,18 @@ uint32 x, y;
 
 /* D3: the 32-pixel cursor has two contiguous planes. The 64-pixel
    format interleaves the two planes on every scanline. */
-for (y = 0; y < size && cursor_pos[1] + y < HEIGHT; ++y) {
+for (y = 0; y < size && cursor_pos[1] + y < screen_height; ++y) {
     uint32 row = cursor_pos[1] + y;
-    for (x = 0; x < size && cursor_pos[0] + x < WIDTH; ++x) {
+    for (x = 0; x < size && cursor_pos[0] + x < screen_width; ++x) {
         uint32 col = cursor_pos[0] + x;
         uint32 byte = y * stride + x / 8;
         uint8 bit = 0x80 >> (x & 7);
         t_bool ink = (pattern[byte] & bit) != 0;
         if (pattern[byte + mask_offset] & bit)
-            pixels[row * WIDTH + col] = ink ? foreground : background;
+            pixels[row * screen_width + col] = ink ? foreground : background;
         else if (ink) {
             uint8 index = vram[(start + row * pitch + col) & VRAM_MASK];
-            pixels[row * WIDTH + col] = palette[(index ^ 0xFF) & dac_mask];
+            pixels[row * screen_width + col] = palette[(index ^ 0xFF) & dac_mask];
             }
         }
     }
@@ -290,21 +291,30 @@ for (y = 0; y < size && cursor_pos[1] + y < HEIGHT; ++y) {
 
 void cirrus_refresh (DEVICE *dptr)
 {
-static uint32 pixels[WIDTH * HEIGHT];
+static uint32 pixels[MAX_WIDTH * MAX_HEIGHT];
 uint32 palette[256], x, y, i, start, pitch;
 uint32 lines = crtc[0x12] | ((crtc[7] & 2) << 7) | ((crtc[7] & 0x40) << 3);
+uint32 width = (crtc[1] + 1) * 8, height = lines + 1;
 t_bool visible;
 
 if (!dirty || video_failed)
     return;
 visible = (seq[7] & 0x0F) == 1 && !(seq[1] & 0x20) && attr_video &&
-    (crtc[1] + 1) * 8 == WIDTH && lines + 1 == HEIGHT;
+    ((width == 800 && height == 600) || (width == 640 && height == 480));
+/* Keep the current window while the display is blanked or the CRTC
+   is being programmed. Reopen only on a complete mode change. */
+if (screen && visible && (width != screen_width || height != screen_height)) {
+    vid_close_window (screen);
+    screen = NULL;
+    }
 if (!screen) {
     if (!visible) {
         dirty = FALSE;
         return;
         }
-    if (vid_open_window (&screen, dptr, "Cirrus GD5422", WIDTH, HEIGHT,
+    screen_width = width;
+    screen_height = height;
+    if (vid_open_window (&screen, dptr, "Cirrus GD5422", width, height,
         SIM_VID_INPUTCAPTURED) != SCPE_OK) {
         video_failed = TRUE;
         sim_messagef (SCPE_NOFNC, "MIKASA: cannot open Cirrus GD5422 display\n");
@@ -317,15 +327,15 @@ if (visible) {
     pitch = (crtc[0x13] | ((crtc[0x1B] & 0x10) << 4)) * 8;
     start = ((crtc[0x1B] & 1) << 16) | ((crtc[0x1B] & 4) << 15) |
         (crtc[0x0C] << 8) | crtc[0x0D];
-    for (y = 0; y < HEIGHT; ++y)
-        for (x = 0; x < WIDTH; ++x)
-            pixels[y * WIDTH + x] = palette[vram[(start * 4 + y * pitch + x) & VRAM_MASK] & dac_mask];
+    for (y = 0; y < screen_height; ++y)
+        for (x = 0; x < screen_width; ++x)
+            pixels[y * screen_width + x] = palette[vram[(start * 4 + y * pitch + x) & VRAM_MASK] & dac_mask];
     if (seq[0x12] & 1)
         draw_cursor (pixels, palette, start * 4, pitch);
     }
 else
     memset (pixels, 0, sizeof (pixels));
-vid_draw_window (screen, 0, 0, WIDTH, HEIGHT, pixels);
+vid_draw_window (screen, 0, 0, screen_width, screen_height, pixels);
 vid_refresh_window (screen);
 dirty = FALSE;
 }

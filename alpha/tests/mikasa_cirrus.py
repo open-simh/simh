@@ -10,7 +10,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sim", type=Path, nargs="?",
                         default=Path(__file__).resolve().parents[2] / "BIN/alpha")
-    parser.add_argument("--screenshot", type=Path, help="verify 800x600 scanout in an SDL build (.bmp)")
+    parser.add_argument("--screenshot", type=Path, help="verify 800x600 and 640x480 scanout in an SDL build (.bmp)")
     args = parser.parse_args()
     commands = ["set cpu alphaserver1000-4/266",
                 "set mikasa VGA=CIRRUS5422", "dep -l 1000 B0220000",  # STL R1,0(R2)
@@ -127,7 +127,13 @@ def main():
         store(0x30017FC10, 0x20)
         store(0x30017FC18, 0x70)            # last scanline, third bit at x=799
         commands.extend(("dep PC 1100", "set runlimit 1000000 instructions", "go",
-                         "screenshot cursor64.bmp"))
+                         "screenshot cursor64.bmp", "set runlimit 1000000 instructions"))
+        # Switch to the Digital UNIX packed mode with the cursor off screen.
+        for index, value in ((1, 79), (7, 0x3E), (0x12, 0xDF), (0x13, 80)):
+            indexed(0x3D4, index, value)
+        store(0x300100000 + 4 + 640, 2)
+        commands.extend(("dep PC 1100", "set runlimit 1000000 instructions", "go",
+                         "screenshot vga.bmp"))
     commands.append("exit 0")
     with tempfile.TemporaryDirectory() as work:
         rom = bytearray(512)
@@ -142,6 +148,7 @@ def main():
         if args.screenshot:
             bmp = (Path(work) / "scanout.bmp").read_bytes()
             bmp64 = (Path(work) / "cursor64.bmp").read_bytes()
+            vga = (Path(work) / "vga.bmp").read_bytes()
     if args.screenshot:
         assert bmp[:2] == b"BM"
         offset, = struct.unpack_from("<I", bmp, 10)
@@ -161,6 +168,11 @@ def main():
         assert pixel(bmp64, 0, 599) == b"\0\0\0"
         assert pixel(bmp64, 798, 599) == b"\0\xff\0"
         assert pixel(bmp64, 799, 599) == b"\xff\0\xff"
+        width, height = struct.unpack_from("<ii", vga, 18)
+        assert (width, abs(height)) == (640, 480)
+        pitch = ((width * bits + 31) // 32) * 4
+        assert pixel(vga, 0, 0) == b"\0\0\xff"
+        assert pixel(vga, 0, 1) == b"\xff\0\0"
         args.screenshot.write_bytes(bmp)
     print("PASS Mikasa Cirrus GD5422")
 
