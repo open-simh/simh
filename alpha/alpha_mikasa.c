@@ -2625,6 +2625,7 @@ static uint8 mikasa_uart_dlm = 0;
 static uint8 mikasa_uart_rbr = 0;
 static t_bool mikasa_uart_rbr_valid = FALSE;
 static t_bool mikasa_uart_thre_irq = TRUE;
+static t_bool mikasa_uart_thr_full = FALSE;
 static uint8 mikasa_uart_msr_delta = 0;
 static uint8 mikasa_com2_lcr = 0;
 static uint8 mikasa_com2_mcr = 0;
@@ -2745,12 +2746,15 @@ uint32 mikasa_scc_scale = 1;
 t_uint64 mikasa_pcc_step = 0;
 
 static t_stat mikasa_ncr_script_svc (UNIT *uptr);
+static t_stat mikasa_uart_tx_svc (UNIT *uptr);
 static UNIT mikasa_units[] = {
     { UDATA (&mikasa_svc, UNIT_IDLE, 0) },
-    { UDATA (&mikasa_ncr_script_svc, 0, 0) }
+    { UDATA (&mikasa_ncr_script_svc, 0, 0) },
+    { UDATA (&mikasa_uart_tx_svc, 0, 0) }
     };
 #define mikasa_unit mikasa_units[0]
 #define mikasa_script_unit mikasa_units[1]
+#define mikasa_uart_tx_unit mikasa_units[2]
 static t_bool mikasa_ncr_resume_carry;
 
 DIB mikasa_dib = {
@@ -2890,7 +2894,7 @@ MTAB mikasa_mod[] = {
 
 DEVICE mikasa_dev = {
     "MIKASA", mikasa_units, mikasa_reg, mikasa_mod,
-    2, 16, 32, 1, 16, 8,
+    3, 16, 32, 1, 16, 8,
     NULL, NULL, &mikasa_reset,
     NULL, NULL, NULL, &mikasa_dib,
     DEV_DIB|DEV_DEBUG, 0, mikasa_debug
@@ -2953,7 +2957,7 @@ static void mikasa_uart_rearm (uint8 enables)
 mikasa_uart_ier = 0;
 mikasa_uart_update_irq ();
 mikasa_uart_ier = enables;
-if (enables & MIKASA_UART_IER_THRE)
+if ((enables & MIKASA_UART_IER_THRE) && !mikasa_uart_thr_full)
     mikasa_uart_thre_irq = TRUE;
 mikasa_uart_update_irq ();
 }
@@ -2962,6 +2966,40 @@ static void mikasa_uart_transmit_complete (void)
 {
 mikasa_uart_thre_irq = TRUE;
 mikasa_uart_update_irq ();
+}
+
+/* The holding register empties as soon as the shift register accepts a
+   character. Only a second character has to wait for the current frame. */
+static void mikasa_uart_shift (void)
+{
+uint32 divisor = ((uint32) mikasa_uart_dlm << 8) | mikasa_uart_dll;
+uint32 bits = 1 + 5 + (mikasa_uart_lcr & 3) +
+    ((mikasa_uart_lcr & 4) ? 2 : 1) + ((mikasa_uart_lcr & 8) ? 1 : 0);
+
+mikasa_uart_thr_full = FALSE;
+if (divisor)
+    sim_activate_after (&mikasa_uart_tx_unit,
+        (uint32) (((t_uint64) bits * divisor * 1000000 + 115199) / 115200));
+mikasa_uart_transmit_complete ();
+}
+
+static t_stat mikasa_uart_tx_svc (UNIT *uptr)
+{
+if (mikasa_uart_thr_full)
+    mikasa_uart_shift ();
+return SCPE_OK;
+}
+
+static void mikasa_uart_transmit (void)
+{
+mikasa_uart_thre_irq = FALSE;
+mikasa_uart_update_irq ();
+if (sim_is_active (&mikasa_uart_tx_unit))
+    mikasa_uart_thr_full = TRUE;
+else if (mikasa_uart_ier & MIKASA_UART_IER_THRE)
+    mikasa_uart_shift ();
+else
+    mikasa_uart_transmit_complete ();
 }
 
 static uint8 mikasa_uart_iir (void)
@@ -3050,7 +3088,8 @@ switch (reg) {
 
     case 5:
         mikasa_uart_poll ();
-        return MIKASA_UART_LSR_THRE | MIKASA_UART_LSR_TEMT |
+        return (mikasa_uart_thr_full ? 0 : MIKASA_UART_LSR_THRE) |
+            (sim_is_active (&mikasa_uart_tx_unit) ? 0 : MIKASA_UART_LSR_TEMT) |
             (mikasa_uart_rbr_valid? MIKASA_UART_LSR_DR: 0);
 
     case 6:
@@ -3100,7 +3139,7 @@ switch (reg) {
             if (c >= 0)
                 (void) sim_putchar_s (c);
             mikasa_note_boot_console_char (val);
-            mikasa_uart_transmit_complete ();
+            mikasa_uart_transmit ();
             }
         break;
 
@@ -3108,9 +3147,10 @@ switch (reg) {
         if (mikasa_uart_lcr & MIKASA_UART_LCR_DLAB)
             mikasa_uart_dlm = val;
         else {
-            mikasa_uart_ier = val;
-            if (val & MIKASA_UART_IER_THRE)
+            if ((val & ~mikasa_uart_ier & MIKASA_UART_IER_THRE) &&
+                !mikasa_uart_thr_full)
                 mikasa_uart_thre_irq = TRUE;
+            mikasa_uart_ier = val;
             sim_debug (MIKASA_DBG_UART, &mikasa_dev,
                 "COM1 write pc=%llX ra=%llX fra=%llX pra=%llX IER=%02X\n",
                 (unsigned long long) PC, (unsigned long long) R[26],
@@ -3916,8 +3956,9 @@ for (chan = 0; chan < MIKASA_PIT_CHANNELS; chan++) {
     if (chan == 0) {
         sim_debug (MIKASA_DBG_IO, &mikasa_dev,
             "PIT0 IRQ reload=%u remain=%u\n", pit->reload, remain);
-        mikasa_pic_set_irq (MIKASA_PIT_IRQ, TRUE);
+        /* Model the rising edge and leave OUT high until the next pulse. */
         mikasa_pic_set_irq (MIKASA_PIT_IRQ, FALSE);
+        mikasa_pic_set_irq (MIKASA_PIT_IRQ, TRUE);
         }
     if ((pit->mode == MIKASA_PIT_MODE_TERMINAL) ||
         (pit->mode == MIKASA_PIT_MODE_ONESHOT) ||
@@ -5826,8 +5867,10 @@ if (state) {
     }
 else {
     mikasa_pic_level[which] &= ~bit;
-    if (level)
-        mikasa_pic_irr[which] &= ~bit;
+    /* 8259A, IR triggering timing. Even an edge-triggered input must
+       stay high until INTA. A driver may have serviced the source by
+       polling it while handling an earlier request on the same line. */
+    mikasa_pic_irr[which] &= ~bit;
     }
 mikasa_irq_update ();
 sim_debug (MIKASA_DBG_IO, &mikasa_dev,
@@ -39718,13 +39761,11 @@ if (lvl >= IPL_HMIN) {
             pal_type == PAL_VMS ? MIKASA_VMS_CLOCK_IPL : MIKASA_IPL_K_CLK);
         }
     if (lvl == (IPL_HMIN + MIKASA_PIC_HWRE_LEVEL)) {
-        if (pal_type == PAL_VMS) {
-            /* Acknowledge the 8259 before entering the per-vector SCB handler. */
-            vec = MIKASA_SCB_IO + ((uint32) mikasa_pic_iack () << 4);
-            return mikasa_pal_interrupt_post (MIKASA_INT_K_DEV, vec, 0, lvl);
-            }
-        lvl = MIKASA_IPL_K_DEV;
-        vec = MIKASA_SCB_IO;
+        /* Both PAL variants must acknowledge the 8259 and report the
+           selected vector. Otherwise an ISA request stays pending. */
+        vec = MIKASA_SCB_IO + ((uint32) mikasa_pic_iack () << 4);
+        return mikasa_pal_interrupt_post (MIKASA_INT_K_DEV, vec, 0,
+            pal_type == PAL_VMS ? lvl : MIKASA_IPL_K_DEV);
         }
     else if (lvl == IPL_HMIN + MIKASA_ICU_HWRE_LEVEL) {
         /* Mikasa hw_pio takes the lowest numbered unmasked ICU request. */
@@ -47247,6 +47288,8 @@ mikasa_refresh_mmu_trace_flags ();
 mikasa_irq_mask = 0;
 mikasa_irq_summary = 0;
 sim_cancel (&mikasa_unit);
+sim_cancel (&mikasa_uart_tx_unit);
+mikasa_uart_thr_full = FALSE;
 mikasa_direct_apb = FALSE;
 mikasa_reference_boot_active = FALSE;
 mikasa_update_boot_fetch_plain ();
