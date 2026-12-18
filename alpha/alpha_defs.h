@@ -128,7 +128,7 @@ t_uint64 ev6_translate (t_uint64 va, uint32 acc, t_bool instruction, uint32 mode
 t_stat ev6_hw_instruction (uint32 instruction);
 t_stat ev6_call_pal (uint32 function);
 t_stat ev6_exception (uint32 reason);
-t_stat ev6_trap (void);
+t_stat ev6_trap (uint32 summ);
 
 /* The PAL and MMU select the platform independently of the CPU module. */
 #define ALPHA_MODEL_500AU           ALPHA_PLATFORM_500AU

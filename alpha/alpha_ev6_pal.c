@@ -757,8 +757,27 @@ ev6_set_pal_mode (1);
 return SCPE_OK;
 }
 
-t_stat ev6_trap (void)
+/* EV6 HRM, tables 5-9 and 6-8. ARITH is precise. PALcode advances
+   EXC_ADDR after collecting the destination register and FPCR flags. */
+t_stat ev6_trap (uint32 summ)
 {
-ev6_exc_addr = PC | pal_mode;
-return ev6_unimplemented ("arithmetic trap", ev6_exc_addr);
+uint32 op = I_GETOP (ir);
+
+ev6_exc_addr = (PC - 4) | pal_mode;
+ev6_exc_sum = I_GETRC (ir) << 8;
+if (op == OP_IALU || op == OP_IMUL)
+    ev6_exc_sum |= 0x80 | TRAP_IOV;                     /* Ebox, no FPCR update */
+else {
+    uint32 flags = summ & (TRAP_SUMM_RW & ~TRAP_SWC);
+
+    ev6_exc_sum |= flags | ((t_uint64) flags << 41);
+    if (ir & I_FTRP_S)                                  /* Fbox /S qualifier */
+        ev6_exc_sum |= TRAP_SWC;
+    if (summ & TRAP_IOV)                                /* SET_IOV sign extends */
+        ev6_exc_sum |= ~EV6_VA_MASK;
+    }
+PCQ_ENTRY;
+PC = ev6_pal_base + 0x600;
+ev6_set_pal_mode (1);
+return SCPE_OK;
 }

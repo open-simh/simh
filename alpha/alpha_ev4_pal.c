@@ -272,7 +272,7 @@ return ev5_pal_proc_intr (lvl);
 t_stat pal_proc_trap (uint32 summ)
 {
 if (cpu_model == ALPHA_PLATFORM_ES40)
-    return ev6_trap ();
+    return ev6_trap (summ);
 if (cpu_model == ALPHA_PLATFORM_M300X)
     return ev4_palent (PC, EV4_PAL_OFF_ARITH);
 if (cpu_model == ALPHA_MODEL_MIKASA_4_266) {
