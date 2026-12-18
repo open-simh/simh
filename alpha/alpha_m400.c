@@ -40,8 +40,10 @@ intr_summ = ev4_m300x_intr_summary ();
 
 void m400_option_timeout (t_uint64 pa)
 {
-/* Physical connectors 0-2 occupy TURBOchannel slots 3-5. */
-if (pa < 0x160000000ULL || pa >= 0x1c0000000ULL)
+/* The ASIC decodes six option slots (EK-D3SYS-PM, tables 7 and 65).
+   Only slots 3-5 have physical connectors on the 400. An access to
+   an unwired slot times out just like one to an empty connector. */
+if (pa < 0x100000000ULL || pa >= 0x1c0000000ULL)
     return;
 if (m400_error)
     m400_error |= 1u << 19;
