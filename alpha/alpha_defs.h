@@ -214,7 +214,7 @@ const ALPHA_CPU_PROFILE *alpha_cpu_get_profile (void);
 #define I_FSRC          (I_M_FSRC << I_V_FSRC)
 #define  I_FSRC_X       0x0200                          /* data type X */
 #define I_V_FFNC        5                               /* floating function */
-#define I_M_FFNC        0x7F
+#define I_M_FFNC        0x3F                            /* bits 10:5, below rounding mode */
 #define I_V_LIT8        13                              /* integer 8b literal */
 #define I_M_LIT8        0xFF
 #define I_V_ILIT        12                              /* literal flag */

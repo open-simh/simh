@@ -347,8 +347,8 @@ if (b.sign) {                                           /* minus? */
     arith_trap (TRAP_INV, ir);                          /* invalid operand */
     return 0;
     }
-b.exp = ((b.exp + 1 - G_BIAS) >> 1) + G_BIAS;           /* result exponent */
 b.frac = fsqrt64 (b.frac, b.exp);                       /* result fraction */
+b.exp = ((b.exp + 1 - G_BIAS) >> 1) + G_BIAS;           /* result exponent */
 return vax_rpack (&b, ir, dp);                          /* round and pack */
 }
 

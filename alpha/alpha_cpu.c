@@ -6024,7 +6024,7 @@ while (reason == 0) {
     case OP_FP:                                         /* other fp */
         if (fpen == 0) ABORT (EXC_FPDIS);               /* flt point disabled? */
         rc = I_GETRC (ir);                              /* get rc */
-        fnc = I_GETFFNC (ir);                           /* get function */
+        fnc = I_GETIFNC (ir);                           /* no rounding field */
         switch (fnc) {                                  /* case on function */
 
         case 0x10:                                      /* CVTLQ */
