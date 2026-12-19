@@ -1410,6 +1410,7 @@ extern t_uint64 p1;
 extern int32 pcq_p;
 extern uint32 ir;
 extern uint32 lock_flag;
+extern uint32 vax_flag;
 extern t_uint64 FR[32];
 extern uint32 pal_mode;
 extern uint32 pal_type;
@@ -44288,6 +44289,34 @@ lock_flag = 0;
 return SCPE_OK;
 }
 
+/* Tru64 URTI uses a user frame with AT and SP preceding the normal
+   six quadwords. Validate it before changing any register. */
+static t_stat mikasa_osf_urti (void)
+{
+t_uint64 frame = SP + 16;
+t_uint64 ps, pc, sp;
+
+if (mikasa_pal_current_mode () == MODE_K)
+    return mikasa_pal_mchk_logout (MIKASA_MCHK_K_OS_BUGCHECK);
+if (SP & 63)
+    ABORT (EXC_RSVO);
+ps = ReadQ (frame + 8 * OSF_FRAME_PS);
+if (!(ps & 8) || (ps & 7))
+    ABORT (EXC_RSVO);
+sp = ReadQ (SP + 8);
+pc = ReadQ (frame + 8 * OSF_FRAME_PC);
+R[28] = ReadQ (SP);
+R[29] = ReadQ (frame + 8 * OSF_FRAME_GP);
+R[16] = ReadQ (frame + 8 * OSF_FRAME_A0);
+R[17] = ReadQ (frame + 8 * OSF_FRAME_A1);
+R[18] = ReadQ (frame + 8 * OSF_FRAME_A2);
+SP = sp;
+mikasa_pal_set_pc (pc & ~((t_uint64) 3));
+vax_flag = 0;
+lock_flag = 0;
+return SCPE_OK;
+}
+
 static t_stat mikasa_osf_return (t_bool syscall)
 {
 t_uint64 ps, pc;
@@ -47137,6 +47166,8 @@ switch (fnc) {
             mikasa_pal_current_mode (), mikasa_pal_ipl);
 
     case MPAL_REI:
+        if (pal_type == PAL_UNIX)
+            return mikasa_osf_urti ();
         return mikasa_pal_rei ();
 
     case MPAL_RETSYS:
