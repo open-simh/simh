@@ -131,6 +131,20 @@ The environment file is separate from the firmware and disk images.
 
 ### Optional ES40 peripherals
 
+Use `SET ES40 TGA` before `BOOT CPU` to install a DEC ZLXp-E1
+(DECchip 21030) on PCI hose 0, slot 3, with PS/2 keyboard and mouse.
+The default is `SET ES40 NOTGA`. Local graphics require a video-enabled
+SIMH build. The SRM console remains serial. The board starts in
+1024 x 768 packed 8-bit mode with 2 MB of video memory. It does not
+run a graphics option ROM or emulate the 24-bit boards.
+
+On Tru64 UNIX, install X11 and CDE. If the installed kernel lacks the
+TGA driver, boot the generic kernel with `boot dka0 -file genvmunix -fl a`,
+check for `tga0` and rebuild the system kernel with `doconfig -m -s`.
+Save the original kernel before installing the new one as `/vmunix`.
+After a normal reboot, Xdec drives the SIMH window. Click inside the
+window to capture input. Right Ctrl and Right Shift release it.
+
 Use `SET ES40 DE500` before `BOOT CPU` to install a DE500-BA on PCI
 hose 1, slot 4. Attach the `TULIP` device to a host network backend.
 For example, the following attaches an isolated UDP link with a peer

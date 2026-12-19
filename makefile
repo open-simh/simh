@@ -2222,7 +2222,7 @@ ALPHAD = ${SIMHD}/alpha
 ALPHA = ${ALPHAD}/alpha_500au_syslist.c ${ALPHAD}/alpha_cpu.c ${ALPHAD}/alpha_cirrus.c \
     ${ALPHAD}/alpha_dka.c \
     ${ALPHAD}/alpha_ev5_cons.c ${ALPHAD}/alpha_ev4_ipr.c ${ALPHAD}/alpha_ev4_pal.c ${ALPHAD}/alpha_ev5_pal.c \
-    ${ALPHAD}/alpha_ev6_pal.c ${ALPHAD}/alpha_es40.c \
+    ${ALPHAD}/alpha_ev6_pal.c ${ALPHAD}/alpha_es40.c ${ALPHAD}/alpha_tga.c \
     ${ALPHAD}/alpha_ev5_tlb.c ${ALPHAD}/alpha_fpi.c \
     ${ALPHAD}/alpha_fpv.c ${ALPHAD}/alpha_io.c \
     ${ALPHAD}/alpha_m300x.c ${ALPHAD}/alpha_m400.c ${ALPHAD}/alpha_m300x_tcds.c ${ALPHAD}/alpha_m300x_lance.c ${ALPHAD}/alpha_mikasa.c ${ALPHAD}/alpha_mikasa_eisa.c ${ALPHAD}/alpha_mikasa_eth.c ${ALPHAD}/alpha_mikasa_keyboard.c \
@@ -2931,7 +2931,7 @@ ${BIN}DEC3000.ini : DEC3000.ini
 	${MKDIRBIN}
 	-cp DEC3000.ini ${BIN}DEC3000.ini
 
-${BIN}alpha${EXE} : ${ALPHA} ${SIM} ${SCSI} ${SIMHD}/sim_scsi.h ${ALPHAD}/alpha_m300x_tcds.h ${ALPHAD}/alpha_m300x_lance.h ${ALPHAD}/alpha_mikasa_pal_layout.h ${ALPHAD}/alpha_ev5_defs.h ${ALPHAD}/alpha_jit_x64.h ${ALPHAD}/alpha_jit_arm64.h ${ALPHAD}/alpha_mikasa_eisa.h ${ALPHAD}/alpha_mikasa_eth.h ${ALPHAD}/alpha_mikasa_keyboard.h ${ALPHAD}/alpha_mikasa_mouse.h makefile
+${BIN}alpha${EXE} : ${ALPHA} ${SIM} ${SCSI} ${SIMHD}/sim_scsi.h ${ALPHAD}/alpha_m300x_tcds.h ${ALPHAD}/alpha_m300x_lance.h ${ALPHAD}/alpha_tga.h ${ALPHAD}/alpha_mikasa_pal_layout.h ${ALPHAD}/alpha_ev5_defs.h ${ALPHAD}/alpha_jit_x64.h ${ALPHAD}/alpha_jit_arm64.h ${ALPHAD}/alpha_mikasa_eisa.h ${ALPHAD}/alpha_mikasa_eth.h ${ALPHAD}/alpha_mikasa_keyboard.h ${ALPHAD}/alpha_mikasa_mouse.h makefile
 	${MKDIRBIN}
 	${CC} ${ALPHA} ${SIM} ${SCSI} ${ALPHA_OPT} ${CC_OUTSPEC} ${LDFLAGS}
 ifneq (,$(call find_test,${ALPHAD},alpha))

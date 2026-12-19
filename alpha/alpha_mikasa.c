@@ -2484,7 +2484,6 @@ static void mikasa_note_sysboot_xdelta_input (int c);
 static t_stat mikasa_console_callback (void);
 static void mikasa_uart_update_irq (void);
 static void mikasa_uart_poll (void);
-static void mikasa_kbc_poll (void);
 static uint8 mikasa_uart_read (uint32 port);
 static void mikasa_uart_write (uint32 port, uint8 val);
 static void mikasa_rtc_update_irq (void);
@@ -3731,7 +3730,7 @@ if (mikasa_poll_accum >= mikasa_clock_service_hz) {
     if (mikasa_vga_model == VGA_GD5422) {
         cirrus_refresh (&mikasa_dev);
         if (cirrus_display_open ())
-            mikasa_kbc_poll ();
+            alpha_kbc_poll (&mikasa_dev);
         }
     }
 if ((mikasa_rtc_reg[MIKASA_RTC_STATUSB] & MIKASA_RTC_PIE) && hz > next_hz)
@@ -9525,7 +9524,15 @@ mikasa_pci_conf_write_l (reg, data);
 return;
 }
 
-static void mikasa_kbc_reset (void)
+static void alpha_kbc_irq (uint32 irq, t_bool asserted)
+{
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    es40_kbc_irq (irq, asserted);
+else
+    mikasa_pic_set_irq (irq, asserted);
+}
+
+void alpha_kbc_reset (void)
 {
 mikasa_kbc_cmd_byte = 0;
 mikasa_kbc_out_port = MIKASA_KBC_OUT_NORMAL;
@@ -9536,8 +9543,8 @@ memset (mikasa_kbc_resp, 0, sizeof (mikasa_kbc_resp));
 memset (mikasa_kbc_resp_aux, 0, sizeof (mikasa_kbc_resp_aux));
 mikasa_kbc_resp_head = 0;
 mikasa_kbc_resp_count = 0;
-mikasa_pic_set_irq (MIKASA_KBD_IRQ, FALSE);
-mikasa_pic_set_irq (MIKASA_MOUSE_IRQ, FALSE);
+alpha_kbc_irq (MIKASA_KBD_IRQ, FALSE);
+alpha_kbc_irq (MIKASA_MOUSE_IRQ, FALSE);
 return;
 }
 
@@ -9547,9 +9554,9 @@ t_bool full = mikasa_kbc_resp_count != 0;
 t_bool aux = full && mikasa_kbc_resp_aux[mikasa_kbc_resp_head];
 
 /* Only the byte presented at port 60 can request an interrupt. */
-mikasa_pic_set_irq (MIKASA_KBD_IRQ, full && !aux &&
+alpha_kbc_irq (MIKASA_KBD_IRQ, full && !aux &&
     (mikasa_kbc_cmd_byte & MIKASA_KBC_CCB_KBD_INT));
-mikasa_pic_set_irq (MIKASA_MOUSE_IRQ, aux &&
+alpha_kbc_irq (MIKASA_MOUSE_IRQ, aux &&
     (mikasa_kbc_cmd_byte & MIKASA_KBC_CCB_AUX_INT));
 }
 
@@ -9574,7 +9581,7 @@ static void mikasa_kbc_queue (uint8 val)
 mikasa_kbc_enqueue (&val, 1, FALSE);
 }
 
-static void mikasa_kbc_poll (void)
+void alpha_kbc_poll (DEVICE *dptr)
 {
 SIM_KEY_EVENT key;
 SIM_MOUSE_EVENT mouse;
@@ -9586,13 +9593,13 @@ t_bool translate = (mikasa_kbc_cmd_byte & MIKASA_KBC_CCB_TRANSLATE) != 0;
    Leave room for a complete command reply after both. */
 if (mikasa_kbc_resp_count + sizeof (bytes) + 3 + 5 > MIKASA_KBC_RESP_SIZE)
     return;
-if (vid_poll_kb (&key) == SCPE_OK && key.dev == &mikasa_dev &&
+if (vid_poll_kb (&key) == SCPE_OK && key.dev == dptr &&
     !(mikasa_kbc_cmd_byte & MIKASA_KBC_CCB_KBD_DISABLE)) {
     n = mikasa_keyboard_event (&key, translate, bytes);
     mikasa_kbc_enqueue (bytes, n, FALSE);
     }
 if (vid_poll_mouse (&mouse) == SCPE_OK) {
-    if (mouse.dev != &mikasa_dev || (mikasa_kbc_cmd_byte & MIKASA_KBC_CCB_AUX_DISABLE))
+    if (mouse.dev != dptr || (mikasa_kbc_cmd_byte & MIKASA_KBC_CCB_AUX_DISABLE))
         return;
     n = mikasa_mouse_event (&mouse, bytes);
     }
@@ -9610,7 +9617,7 @@ uint8 val = 0;
 
 if (mikasa_kbc_resp_count != 0) {
     /* Drop the old output-buffer IRQ before presenting the next byte. */
-    mikasa_pic_set_irq (mikasa_kbc_resp_aux[mikasa_kbc_resp_head] ?
+    alpha_kbc_irq (mikasa_kbc_resp_aux[mikasa_kbc_resp_head] ?
         MIKASA_MOUSE_IRQ : MIKASA_KBD_IRQ, FALSE);
     val = mikasa_kbc_resp[mikasa_kbc_resp_head];
     mikasa_kbc_resp_aux[mikasa_kbc_resp_head] = FALSE;
@@ -9623,7 +9630,7 @@ sim_debug (MIKASA_DBG_INPUT | MIKASA_DBG_IO, &mikasa_dev, "KBC data read %02X\n"
 return val;
 }
 
-static uint8 mikasa_kbc_read (uint32 port)
+uint8 alpha_kbc_read (uint32 port)
 {
 uint8 status;
 
@@ -9673,7 +9680,7 @@ sim_debug (MIKASA_DBG_INPUT | MIKASA_DBG_IO, &mikasa_dev,
 return;
 }
 
-static void mikasa_kbc_write (uint32 port, uint8 val)
+void alpha_kbc_write (uint32 port, uint8 val)
 {
 if (port == MIKASA_ISA_KBD_DATA) {
     mikasa_kbc_write_data (val);
@@ -10093,7 +10100,7 @@ if (port == MIKASA_ISA_CFG_DATA)
 if ((port >= MIKASA_ISA_PIT) && (port < (MIKASA_ISA_PIT + 4)))
     return mikasa_pit_read (port);
 if ((port == MIKASA_ISA_KBD_DATA) || (port == MIKASA_ISA_KBD_CMD))
-    return mikasa_kbc_read (port);
+    return alpha_kbc_read (port);
 if (port == MIKASA_ISA_PORTB)
     return mikasa_portb_read ();
 if (port == MIKASA_ISA_RTC_INDEX)
@@ -10173,7 +10180,7 @@ if ((port >= MIKASA_ISA_PIT) && (port < (MIKASA_ISA_PIT + 4))) {
     return;
     }
 if ((port == MIKASA_ISA_KBD_DATA) || (port == MIKASA_ISA_KBD_CMD)) {
-    mikasa_kbc_write (port, val);
+    alpha_kbc_write (port, val);
     return;
     }
 if (port == MIKASA_ISA_PORTB) {
@@ -39174,14 +39181,14 @@ switch (fnc) {
             mikasa_sysboot_synch_int_ret (R[26]))
             return mikasa_sysboot_synch_int_op1 (R[26]);
         if (R[17] == 2 || R[17] == 3) {
-            uint8 status = mikasa_kbc_read (MIKASA_ISA_KBD_CMD);
+            uint8 status = alpha_kbc_read (MIKASA_ISA_KBD_CMD);
             uint8 expected = MIKASA_KBC_STATUS_OBF |
                 (R[17] == 3 ? MIKASA_KBC_STATUS_AUX : 0);
 
             R[0] = R[17] << 32;
             /* A poll on the other channel must leave its byte and IRQ pending. */
             if ((status & (MIKASA_KBC_STATUS_OBF | MIKASA_KBC_STATUS_AUX)) == expected)
-                R[0] |= mikasa_kbc_read (MIKASA_ISA_KBD_DATA);
+                R[0] |= alpha_kbc_read (MIKASA_ISA_KBD_DATA);
             else
                 R[0] |= HWRPB_CRB_GETC_STS_CNR;
             break;
@@ -39233,8 +39240,8 @@ switch (fnc) {
             R[0] = 0;
             if (R[19] && mikasa_read_io_buffer (R[18], &command, 1)) {
                 if (R[17] == 3)
-                    mikasa_kbc_write (MIKASA_ISA_KBD_CMD, MIKASA_KBC_CMD_WRITE_AUX);
-                mikasa_kbc_write (MIKASA_ISA_KBD_DATA, command);
+                    alpha_kbc_write (MIKASA_ISA_KBD_CMD, MIKASA_KBC_CMD_WRITE_AUX);
+                alpha_kbc_write (MIKASA_ISA_KBD_DATA, command);
                 R[0] = 1;
                 }
             break;
@@ -47776,7 +47783,7 @@ mikasa_cfg_index = 0;
 memset (mikasa_cfg_reg, 0, sizeof (mikasa_cfg_reg));
 mikasa_portb = 0;
 mikasa_pit_reset ();
-mikasa_kbc_reset ();
+alpha_kbc_reset ();
 mikasa_rtc_index = 0;
 mikasa_rtc_periodic_accum = 0;
 mikasa_poll_accum = 0;

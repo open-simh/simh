@@ -6,6 +6,7 @@
 
 #include "alpha_defs.h"
 #include "alpha_wss.h"
+#include "alpha_tga.h"
 #if defined (HAVE_ZLIB)
 #include <zlib.h>
 #endif
@@ -60,6 +61,9 @@
 #define ES40_PCI0_IACK  0x801F8000000ULL
 #define ES40_ISA_IO     0x801FC000000ULL
 #define ES40_PCI1_IO    0x803FC000000ULL
+#define ES40_PCI0_MEM   0x80000000000ULL
+#define ES40_TGA_SLOT   3
+#define ES40_TGA_IRQ    16
 #define ES40_PCI1_MEM   0x80200000000ULL
 #define ES40_PCI_CFG_SIZE 0x1000000
 #define ES40_ALI_SLOT   7
@@ -153,12 +157,27 @@ typedef struct {
     } ES40_PIC;
 static ES40_PIC es40_pic[2];
 static uint8 es40_wss_irq;
+static uint16 es40_kbc_level;
+static t_bool es40_tga;
+
+void es40_kbc_irq (uint32 irq, t_bool asserted)
+{
+uint16 bit = 1u << irq;
+
+if (asserted && !(es40_kbc_level & bit))
+    es40_pic[irq >> 3].request |= 1u << (irq & 7);
+if (asserted)
+    es40_kbc_level |= bit;
+else
+    es40_kbc_level &= ~bit;
+}
 
 static t_stat es40_rtc_service (UNIT *uptr);
 static t_stat es40_console_service (UNIT *uptr);
 static UNIT es40_units[] = {
     { UDATA (es40_rtc_service, 0, 0) },
-    { UDATA (es40_console_service, 0, 0) }
+    { UDATA (es40_console_service, 0, 0) },
+    { UDATA (tga_service, 0, 0) }
     };
 
 static uint8 es40_pic_pending (const ES40_PIC *pic);
@@ -196,6 +215,7 @@ es40_wss_irq = asserted && irq < 16 ? (uint8)irq : 0;
 static t_uint64 es40_device_requests (void)
 {
 return (es40_pic_pending (&es40_pic[0]) ? ES40_ISA_IRQ : 0) |
+    (es40_tga && tga_irq () ? 1ULL << ES40_TGA_IRQ : 0) |
     (es40_scsi_pending ? ES40_SCSI_IRQ : 0) |
     (es40_tulip_pending ? 1ULL << ES40_TULIP_IRQ : 0);
 }
@@ -329,6 +349,10 @@ es40_com1.tx_pending = es40_com2.tx_pending = TRUE;
 sim_cancel (&es40_units[1]);
 memset (es40_pic, 0, sizeof (es40_pic));
 es40_wss_irq = 0;
+es40_kbc_level = 0;
+tga_reset (&es40_units[2], es40_tga && cpu_model == ALPHA_PLATFORM_ES40);
+if (cpu_model == ALPHA_PLATFORM_ES40 && es40_tga)
+    alpha_kbc_reset ();
 if (cpu_model == ALPHA_PLATFORM_ES40)
     alpha_fdc_clear ();
 es40_pic[0].mask = es40_pic[1].mask = 0xFF;
@@ -820,6 +844,12 @@ if (address >= ES40_PCI_CFG_SIZE)
 return TRUE;
 }
 
+static t_bool es40_tga_selected (uint32 hose, uint32 offset)
+{
+return es40_tga && hose == 0 && (offset >> 8) == (ES40_TGA_SLOT << 3) &&
+    !(es40_pci_reset & 0x20);
+}
+
 static t_bool es40_ali_config_selected (uint32 hose, uint32 offset)
 {
 return hose == 0 && (offset >> 8) == (ES40_ALI_SLOT << 3) && !(es40_pci_reset & 0x20);
@@ -866,6 +896,11 @@ for (i = 0; i < 4; i++) {
     return ADDR_IS_MEM (*pa);
     }
 return FALSE;
+}
+
+t_bool es40_tga_dma_pa (uint32 addr, t_uint64 *pa)
+{
+return es40_tga && !(es40_pci_reset & 0x20) && es40_pci_dma_pa (0, addr, pa);
 }
 
 t_bool es40_scsi_dma_pa (uint32 addr, t_uint64 *pa)
@@ -931,6 +966,10 @@ uint32 reg = offset & 0xFC;
 /* A configuration read with no DEVSEL returns all ones and raises no
    Pchip error (Typhoon Hardware Reference Manual, sections 8.8 and 10.1). */
 *value = masks[length];
+if (es40_tga_selected (hose, offset)) {
+    *value = tga_config_read (offset & 255, length);
+    return;
+    }
 if (es40_scsi_config_selected (hose, offset)) {
     *value = alpha_ncr_config_read (offset & 0xFF, length);
     return;
@@ -954,7 +993,9 @@ if (es40_ali_config_selected (hose, offset)) {
 
 static void es40_pci_config_write (uint32 hose, uint32 offset, uint32 length, t_uint64 value)
 {
-if (es40_scsi_config_selected (hose, offset))
+if (es40_tga_selected (hose, offset))
+    tga_config_write (offset & 255, value, length);
+else if (es40_scsi_config_selected (hose, offset))
     alpha_ncr_config_write (offset & 0xFF, value, length);
 else if (es40_tulip_config_selected (hose, offset)) {
     uint32 reg = offset & 0xFC;
@@ -1377,6 +1418,15 @@ ES40_UART *uart;
 uint8 byte;
 
 pa = es40_pio_address (pa);
+if (es40_tga && !(es40_pci_reset & 0x20)) {
+    if (pa - ES40_PCI0_MEM < 0x100000000ULL &&
+        tga_access ((uint32)pa, length, value, FALSE))
+        return TRUE;
+    if (length == L_BYTE && (pa == ES40_ISA_IO + 0x60 || pa == ES40_ISA_IO + 0x64)) {
+        *value = alpha_kbc_read ((uint32)(pa - ES40_ISA_IO));
+        return TRUE;
+        }
+    }
 if (length == L_BYTE && pa - ES40_ISA_IO < 0x10000 &&
     !(es40_pci_reset & 0x20) && wss_io_read ((uint32)(pa - ES40_ISA_IO), &byte)) {
     *value = byte;
@@ -1505,6 +1555,15 @@ ES40_PIC *pic;
 ES40_UART *uart;
 
 pa = es40_pio_address (pa);
+if (es40_tga && !(es40_pci_reset & 0x20)) {
+    if (pa - ES40_PCI0_MEM < 0x100000000ULL &&
+        tga_access ((uint32)pa, length, &value, TRUE))
+        return TRUE;
+    if (length == L_BYTE && (pa == ES40_ISA_IO + 0x60 || pa == ES40_ISA_IO + 0x64)) {
+        alpha_kbc_write ((uint32)(pa - ES40_ISA_IO), (uint8)value);
+        return TRUE;
+        }
+    }
 if (length == L_BYTE && pa - ES40_ISA_IO < 0x10000 &&
     !(es40_pci_reset & 0x20) && wss_io_write ((uint32)(pa - ES40_ISA_IO), (uint8)value))
     return TRUE;
@@ -1574,6 +1633,8 @@ if (es40_pchip_address (pa, &hose, &index)) {
     else if (index == 0x20) {
         /* Each SPRST write toggles the PCI bus reset signal (section 8.7). */
         es40_pci_reset ^= 0x20u << hose;
+        if (hose == 0 && es40_tga)
+            tga_reset (&es40_units[2], !(es40_pci_reset & 0x20));
         if (hose == 1 && (es40_pci_reset & 0x40)) {
             alpha_tulip_reset (ES40_TULIP_IRQ);
             return alpha_ncr_reset (32) == SCPE_OK;
@@ -1634,7 +1695,28 @@ fprintf (stream, "DE500=%s", es40_de500 ? "enabled" : "disabled");
 return SCPE_OK;
 }
 
+static t_stat es40_set_tga (UNIT *uptr, int32 enable, CONST char *cptr, void *desc)
+{
+if (cptr && *cptr)
+    return SCPE_ARG;
+es40_tga = enable != 0;
+tga_reset (&es40_units[2], es40_tga && cpu_model == ALPHA_PLATFORM_ES40);
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    alpha_kbc_reset ();
+return SCPE_OK;
+}
+
+static t_stat es40_show_tga (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+fprintf (st, "%s", es40_tga ? "TGA" : "NOTGA");
+return SCPE_OK;
+}
+
 static MTAB es40_mod[] = {
+    { MTAB_XTD | MTAB_VDV, 1, "TGA", "TGA",
+      es40_set_tga, es40_show_tga, NULL, "Install a DECchip 21030 and PS/2 input on hose 0" },
+    { MTAB_XTD | MTAB_VDV, 0, NULL, "NOTGA",
+      es40_set_tga, NULL, NULL, "Remove the graphics adapter and PS/2 input" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "RTC", "RTC",
       es40_set_rtc, es40_show_rtc, NULL, "Use LOCAL time or OSF UTC with a 1952 year base" },
     { MTAB_XTD | MTAB_VDV, 1, "DE500", "DE500",
@@ -1659,7 +1741,7 @@ static MTAB es40_mod[] = {
     };
 
 DEVICE es40_dev = {
-    .name = "ES40", .units = es40_units, .numunits = 2,
+    .name = "ES40", .units = es40_units, .numunits = 3,
     .modifiers = es40_mod, .aradix = 16, .awidth = 44, .aincr = 1,
     .dradix = 16, .dwidth = 64, .reset = es40_reset
     };
