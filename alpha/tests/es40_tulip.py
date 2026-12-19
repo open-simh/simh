@@ -128,6 +128,16 @@ def run():
                 assert rom_word(15) == 0x0100          # 10BASE-T with NWay
                 assert rom_word(24) == 0x0304          # 100BASE-TX half-duplex media
                 assert rom_word(28) == 0x0488          # second SYM media block
+                # The 21143 SYM selection sequence leaves the 10 Mb/s SIA in reset.
+                io(bar+0x30, 0)
+                io(bar+0x68, 0)
+                io(bar+0x70, 0)
+                assert io(bar+0x60) & 6 == 6
+                for mode in (0x01840000, 0x01840200):
+                    io(bar+0x30, mode)                # PS, PCS, SCR and optional FD
+                    assert io(bar+0x60) & 0x7006 == 4
+                    io(bar+0x30, 0)
+                    assert io(bar+0x60) & 6 == 6
                 io(bar+0x68, 1)
                 io(bar+0x30, 0x40000)                # forced SYM, 100BASE-TX
                 assert io(bar+0x60) & 6 == 4

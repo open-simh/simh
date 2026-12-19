@@ -889,6 +889,7 @@ return enabled != 0;
 #define TULIP_21143_LINK_FAIL       0x00001000u
 #define TULIP_21143_CSR6_PS         0x00040000u
 #define TULIP_21143_CSR6_FD         0x00000200u
+#define TULIP_21143_CSR6_PCS        0x00800000u
 #define TULIP_21143_CSR13_RESET_N   0x00000001u
 #define TULIP_21143_CSR14_ANE       0x00000080u
 #define TULIP_21143_CSR14_TH        0x00000040u
@@ -4886,17 +4887,21 @@ uint32 csr14 = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_SIA_TXRX);
 uint32 csr15 = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_SIA_GEN);
 uint32 status = mikasa_tulip_reg_l (MIKASA_TULIP_CSR_SIA_STATUS);
 uint32 old_speed = tulip_21143_speed;
+t_bool sia_enabled = (csr13 & TULIP_21143_CSR13_RESET_N) != 0;
+t_bool sym = (csr6 & TULIP_21143_CSR6_PS) && (csr6 & TULIP_21143_CSR6_PCS);
 t_bool negotiated = FALSE;
 uint32 event = 0;
 
 status &= 0x00000FF9u;                 /* retain activity and control bits */
 status |= TULIP_21143_CSR12_LS10 | TULIP_21143_CSR12_LS100;
-if (!mikasa_eth_attached () || !(csr13 & TULIP_21143_CSR13_RESET_N) ||
+/* Forced 100BASE-TX uses the SYM port with the 10 Mb/s SIA in reset
+   (21143 hardware reference, Appendix D.2). */
+if (!mikasa_eth_attached () || (!sia_enabled && !sym) ||
     (csr15 & TULIP_21143_CSR15_FORCE_FAIL)) {
     tulip_21143_negotiation_ticks = 0;
     tulip_21143_speed = 0;
     }
-else if (csr14 & TULIP_21143_CSR14_ANE) {
+else if (sia_enabled && (csr14 & TULIP_21143_CSR14_ANE)) {
     if (restart) {
         tulip_21143_negotiation_ticks = 20;
         tulip_21143_speed = 0;
