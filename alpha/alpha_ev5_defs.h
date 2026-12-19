@@ -55,10 +55,11 @@
 #define VA_GETOFF(x)    (((uint32) (x)) & VA_M_OFF)
 #define VA_GETVPN(x)    (((uint32) ((x) >> VA_V_VPN)) & VA_M_VPN)
 #define VA_GETSEXT(x)   (((uint32) ((x) >> VA_V_SEXT)) & VA_M_SEXT)
-#define PHYS_ADDR(p,v)  (((((t_uint64) (p)) < VA_N_OFF) | VA_GETOFF (v)) & EV5_PA_MASK)
+#define PHYS_ADDR(p,v)  (((((t_uint64) (p)) << VA_N_OFF) | VA_GETOFF (v)) & EV5_PA_MASK)
 
 /* 43b and 32b superpages - present in all implementations */
 
+#define SPEN_48                 0x4                    /* EV6 only */
 #define SPEN_43                 0x2
 #define SPEN_32                 0x1
 #define SP43_MASK               (EV5_PA_MASK)
@@ -86,6 +87,91 @@ typedef struct {
     uint32                      pfn;                    /* pfn */
     uint32                      pte;                    /* swre/pte */
     } TLBENT;
+
+extern t_uint64 itlb_gen, itlb_cgen, dtlb_gen;
+extern TLBENT i_mini_tlb;
+extern uint32 itlb_nlu;
+
+uint32 itlb_xfer_index (uint32 vpn);
+
+/* The EV4 instruction buffers use not-last-used replacement.
+   A cached hit must consult the current victim, just like a fresh search. */
+static inline void itlb_hit (uint32 idx)
+{
+if (idx == itlb_nlu ||
+    (cpu_model != ALPHA_PLATFORM_M300X && cpu_model != ALPHA_PLATFORM_MIKASA))
+    itlb_nlu = (idx + 1 < ITLB_SIZE) ? idx + 1 : 0;
+}
+
+/* Replay a successful instruction TLB search on a page transfer. */
+static inline t_uint64 itlb_select_xfer (uint32 vpn, uint32 pte, uint32 pfn, uint32 idx)
+{
+i_mini_tlb.tag = vpn;
+i_mini_tlb.pte = pte;
+i_mini_tlb.pfn = pfn;
+i_mini_tlb.gh_mask = 0;
+itlb_hit (idx);
+return ++itlb_gen;
+}
+
+/* trans_i_kind result classes, used by the ReadI translation cache */
+
+#define TRANS_I_NOCACHE         0
+#define TRANS_I_TLB             1
+#define TRANS_I_SPAGE           2
+#define TRANS_I_EV6             3
+
+/* Translation of the last instruction page fetched outside PAL mode */
+
+typedef struct {
+    t_uint64                    vpage;                  /* va >> VA_N_OFF */
+    t_uint64                    pbase;                  /* page base pa */
+    t_uint64                    *mem;                   /* &M[pbase >> 3] or NULL */
+    t_uint64                    gen;                    /* itlb_gen at fill */
+    uint32                      cm;                     /* itlb_cm at fill */
+    uint32                      eacc;                   /* cm_eacc at fill */
+    uint32                      spage;                  /* itlb_spage at fill */
+    uint32                      tag;                    /* i_mini_tlb.tag at fill */
+    uint32                      kind;                   /* TRANS_I_xxx */
+    } IFETCH_CACHE;
+
+/* A TLB-derived entry is reused only while the instruction mini TLB still
+   holds the same entry, so itlb_search side effects are unchanged.
+   Changes to address controls and the mini TLB advance itlb_gen. Mode
+   changes advance itlb_gen or invalidate ifc.vpage directly on EV6. */
+
+#define IFC_HIT(va) \
+    ((((va) >> VA_N_OFF) == ifc.vpage) && (ifc.gen == itlb_gen))
+
+/* Page of the sim_instr fetch fast path.  sim_instr sets it to ifc.vpage
+   after a fetch that met all fast path conditions (IFC_HIT, ifc.mem set,
+   no debug output, plain Mikasa boot fetch).  It is invalidated whenever
+   one of them may change: with every itlb_gen change, every ifc refill,
+   every mikasa_boot_fetch_plain update and at sim_instr entry. */
+
+extern t_uint64 ifc_fast_vpage;
+extern t_uint64 *ifc_fast_mem;
+#define IFC_FAST_INVALIDATE()   (ifc_fast_vpage = M64)
+
+/* Data search cache: the result of a dtlb_search hit, kept while dtlb_gen
+   and dtlb_asn are unchanged.  dtlb_gen changes whenever the DTLB contents
+   change, and the search result depends only on them and dtlb_asn, so a
+   valid entry gives what the search would give. */
+
+#define DVC_SIZE                256                     /* power of 2 */
+
+typedef struct {
+    t_uint64                    gen;                    /* dtlb_gen; 0 = empty */
+    uint32                      vpn;                    /* searched vpn */
+    uint32                      asn;                    /* dtlb_asn */
+    uint32                      pte;                    /* d_mini_tlb.pte */
+    uint32                      pfn;                    /* d_mini_tlb.pfn */
+    uint32                      idx;                    /* dtlb[p].idx */
+    } DTLB_VCACHE;
+
+#define TLB_PHYS_ADDR(t,v) \
+    (((((t_uint64) ((t)->pfn | (VA_GETVPN (v) & (t)->gh_mask))) << \
+    VA_N_OFF) | VA_GETOFF (v)) & EV5_PA_MASK)
 
 /* Register shadow */
 
@@ -159,7 +245,7 @@ typedef struct {
 
 /* Internal registers */
 
-#define PALTEMP_SIZE            24
+#define PALTEMP_SIZE            32
 
 enum ev5_internal_reg {
     ISR = 0x100, ITB_TAG, ITB_PTE, ITB_ASN,
@@ -411,6 +497,8 @@ enum ev5_internal_reg {
 
 void tlb_ia (uint32 flags);
 void tlb_is (t_uint64 va, uint32 flags);
+t_stat tlb_reset (DEVICE *dptr);
+uint32 tlb_set_cm (int32 cm);
 void itlb_set_asn (uint32 asn);
 void itlb_set_cm (uint32 mode);
 void itlb_set_spage (uint32 spage);
@@ -419,6 +507,7 @@ TLBENT *itlb_load (uint32 vpn, t_uint64 pte);
 t_uint64 itlb_read (void);
 void dtlb_set_asn (uint32 asn);
 void dtlb_set_cm (uint32 mode);
+t_uint64 alpha_sp43_address (t_uint64 va);
 void dtlb_set_spage (uint32 spage);
 TLBENT *dtlb_lookup (uint32 vpn);
 TLBENT *dtlb_load (uint32 vpn, t_uint64 pte);

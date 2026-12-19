@@ -108,6 +108,7 @@ struct scsi_bus_t {
     uint32 sense_code;
     uint32 sense_qual;
     uint32 sense_info;
+    t_bool enforce_disk_write_protect;                  /* report protected disk writes */
 };
 
 typedef struct scsi_bus_t SCSI_BUS;
@@ -123,6 +124,8 @@ uint32 scsi_read (SCSI_BUS *bus, uint8 *data, uint32 len);
 uint32 scsi_state (SCSI_BUS *bus, uint32 id);
 void scsi_add_unit (SCSI_BUS *bus, uint32 id, UNIT *uptr);
 void scsi_set_unit (SCSI_BUS *bus, UNIT *uptr, SCSI_DEV *dev);
+extern const uint8 scsi_disk_error_recovery_page[12];
+
 void scsi_reset_unit (UNIT *uptr);
 void scsi_reset (SCSI_BUS *bus);
 t_stat scsi_init (SCSI_BUS *bus, uint32 maxfr);

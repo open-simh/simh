@@ -267,7 +267,7 @@ function (add_simulator _targ)
     endif ()
 
     set(_install_opts)
-    if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.21")
+    if (SIMH_RUNTIME_DEPENDENCIES)
         list(APPEND _install_opts RUNTIME_DEPENDENCY_SET simhRuntime)
     endif ()
 
@@ -277,7 +277,7 @@ function (add_simulator _targ)
         COMPONENT ${pkg_family}
     )
 
-    if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.21")
+    if (SIMH_RUNTIME_DEPENDENCIES)
         ## Collect runtime dependencies. The simhRuntime install() is invoked by cpack-setup.cmake
         install(IMPORTED_RUNTIME_ARTIFACTS ${_targ} COMPONENT ${pkg_family} BUNDLE COMPONENT ${pkg_family})
     endif()

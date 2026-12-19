@@ -55,9 +55,11 @@
 #  define POINTER_FMT    "p"
 
 #elif defined(__GNU_LIBRARY__) || defined(__GLIBC__) || defined(__GLIBC_MINOR__) || \
-      defined(__APPLE__)
+      defined(__APPLE__) || defined(__linux__) || defined(__HAIKU__) || \
+      defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || \
+      defined(__DragonFly__) || defined(__MidnightBSD__)
 
-/* GNU libc (Linux) and macOS */
+/* C99 size_t and the long long types used by sim_defs.h. */
 #  define LL_FMT         "ll"
 #  define SIZE_T_FMT     "z"
 #  define T_UINT64_FMT   "ll"

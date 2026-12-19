@@ -44,6 +44,7 @@
 
 /* Configuration */
 
+#define MIKASA_DKA_UNITS 7   /* Narrow SCSI IDs 0..6; the NCR initiator uses ID 7. */
 #define INITMEMSIZE     (1 << 24)                       /* !!debug!! */
 #define MEMSIZE         (cpu_unit.capac)
 #define ADDR_IS_MEM(x)  ((x) < MEMSIZE)
@@ -57,6 +58,7 @@
 #define STOP_KSNV       4                               /* kernel stk inval */
 #define STOP_INVABO     5                               /* invalid abort code */
 #define STOP_MME        6                               /* console mem mgt error */
+#define STOP_BUGCHK     7                               /* VMS/APB bugcheck PAL */
 
 /* Bit patterns */
 
@@ -83,6 +85,108 @@
 #define IMPLV_EV5       0x1                             /* EV5 (21164) */
 #define IMPLV_EV6       0x2                             /* EV6 (21264) */
 #define IMPLV_EV7       0x3                             /* EV7 (21364) */
+
+#define ALPHA_PLATFORM_500AU        0
+#define ALPHA_PLATFORM_MIKASA       1
+#define ALPHA_PLATFORM_M300X        2
+#define ALPHA_PLATFORM_ES40         3
+
+extern uint32 cpu_model;
+t_stat m300x_boot_firmware (void);
+t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length);
+t_bool m300x_write_io (t_uint64 pa, t_uint64 value, uint32 length);
+t_stat es40_boot_firmware (void);
+t_bool es40_read_io (t_uint64 pa, t_uint64 *value, uint32 length);
+t_bool es40_write_io (t_uint64 pa, t_uint64 value, uint32 length);
+t_uint64 es40_interrupt_flags (void);
+uint32 ev6_eval_intr (uint32 flag);
+t_stat ev6_interrupt (void);
+void es40_scsi_irq (t_bool asserted);
+t_bool es40_scsi_dma_pa (uint32 addr, t_uint64 *pa);
+void es40_tulip_irq (t_bool asserted);
+t_bool es40_tulip_dma_pa (uint32 addr, t_uint64 *pa);
+void es40_wss_set_irq (uint32 irq, t_bool asserted);
+t_bool es40_wss_dma_read_byte (uint32 addr, uint8 *value);
+void alpha_tulip_reset (uint8 irq);
+uint32 alpha_tulip_config_read (uint32 reg);
+void alpha_tulip_config_write (uint32 reg, uint32 value);
+t_bool alpha_tulip_pci_read (uint32 addr, t_bool memory, t_uint64 *value, uint32 length);
+t_bool alpha_tulip_pci_write (uint32 addr, t_bool memory, t_uint64 value, uint32 length);
+void alpha_kbc_reset (void);
+void alpha_kbc_poll (DEVICE *dptr);
+uint8 alpha_kbc_read (uint32 port);
+void alpha_kbc_write (uint32 port, uint8 val);
+void es40_kbc_irq (uint32 irq, t_bool asserted);
+void alpha_fdc_clear (void);
+t_bool alpha_fdc_irq_pending (void);
+uint8 alpha_fdc_read (uint32 reg);
+void alpha_fdc_write (uint32 reg, uint8 val);
+t_stat alpha_ncr_reset (uint8 irq);
+t_uint64 alpha_ncr_config_read (uint32 offset, uint32 length);
+void alpha_ncr_config_write (uint32 offset, t_uint64 value, uint32 length);
+t_bool alpha_ncr_pci_read (uint32 addr, t_bool memory, t_uint64 *value, uint32 length);
+t_bool alpha_ncr_pci_write (uint32 addr, t_bool memory, t_uint64 value, uint32 length);
+void ev6_reset (t_uint64 pal_base);
+void ev6_pcc_sync (t_bool restart);
+t_bool ev6_ram_page (t_uint64 va, uint32 acc, t_uint64 *pa, uint32 *rights);
+t_uint64 ev6_translate (t_uint64 va, uint32 acc, t_bool instruction, uint32 mode);
+t_stat ev6_hw_instruction (uint32 instruction);
+t_stat ev6_call_pal (uint32 function);
+t_stat ev6_exception (uint32 reason);
+t_stat ev6_trap (uint32 summ);
+
+/* The PAL and MMU select the platform independently of the CPU module. */
+#define ALPHA_MODEL_500AU           ALPHA_PLATFORM_500AU
+#define ALPHA_MODEL_MIKASA_4_266    ALPHA_PLATFORM_MIKASA
+
+/* Cycle counter low half (PCC_L) and the Mikasa fractional cycle count
+   share one 64-bit word, so adding mikasa_pcc_step to the word does both
+   (the carry out of the fraction goes into PCC_L). */
+
+typedef union {
+    t_uint64                    q;
+    struct {
+#if defined (__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+        uint32                  l;                      /* PCC<31:0> */
+        uint32                  frac;                   /* fraction */
+#else
+        uint32                  frac;                   /* fraction */
+        uint32                  l;                      /* PCC<31:0> */
+#endif
+        } w;
+    } ALPHA_PCC_FX;
+
+extern ALPHA_PCC_FX alpha_pcc_fx;
+#define PCC_L                   (alpha_pcc_fx.w.l)
+
+/* Amount added to alpha_pcc_fx.q at each instruction: 0 if the PCC is
+   disabled or driven by host time.  Recompute it after every change
+   of pcc_enb, mikasa_pcc_step, mikasa_scc_scale or cpu_model. */
+
+extern t_uint64 alpha_pcc_add;
+extern void alpha_pcc_update_add (void);
+
+typedef struct {
+    const char *name;
+    const char *architecture;
+    uint32 platform;
+    uint32 implementation;
+    uint32 architecture_mask;
+    uint32 frequency_hz;
+    t_uint64 hwrpb_cpu_type;
+    uint32 hwrpb_cpu_variant;
+    uint32 srm_cpu_version;
+    uint32 dc_stat_chip_id;
+    } ALPHA_CPU_PROFILE;
+
+#define MIKASA_CLOCK_TMR 0
+#define M300X_CLOCK_TMR 0
+void mikasa_idle (t_bool respect_ipl);
+extern t_bool mikasa_reference_boot_active;
+void mikasa_refresh_trace_flags (void);
+void mikasa_refresh_mmu_trace_flags (void);
+t_bool alpha_cpu_is_m400 (void);
+const ALPHA_CPU_PROFILE *alpha_cpu_get_profile (void);
 
 /* Instruction formats */
 
@@ -115,7 +219,7 @@
 #define I_FSRC          (I_M_FSRC << I_V_FSRC)
 #define  I_FSRC_X       0x0200                          /* data type X */
 #define I_V_FFNC        5                               /* floating function */
-#define I_M_FFNC        0x7F
+#define I_M_FFNC        0x3F                            /* bits 10:5, below rounding mode */
 #define I_V_LIT8        13                              /* integer 8b literal */
 #define I_M_LIT8        0xFF
 #define I_V_ILIT        12                              /* literal flag */
@@ -379,11 +483,13 @@ typedef struct {                                        /* device info block */
     uint32              ipl;
     } DIB;
 
-/* Interrupt system - 6 levels in EV4 and EV6, 4 in EV5 - software expects 4 */
+/* Interrupt system - 6 levels in EV4 and EV6, 4 in EV5 */
 
-#define IPL_HMAX        0x17                            /* highest hwre level */
+#define IPL_HMAX        0x19                            /* highest hwre level */
 #define IPL_HMIN        0x14                            /* lowest hwre level */
 #define IPL_HLVL        (IPL_HMAX - IPL_HMIN + 1)       /* # hardware levels */
+#define MIKASA_RTC_HWRE_LEVEL 4
+#define MIKASA_VMS_CLOCK_IPL 22
 #define IPL_SMAX        0x0F                            /* highest swre level */
 
 /* Macros */
@@ -428,7 +534,36 @@ enum opcodes {
 
 /* Function prototypes */
 
+/* Guest RAM is stored as host-native quadwords. */
+static SIM_INLINE uint32 alpha_ram_read_longword (const t_uint64 *memory, t_uint64 pa)
+{
+const uint32 one = 1;
+t_uint64 offset = pa & ~(t_uint64)3;
+uint32 word;
+
+if (*(const unsigned char *)&one == 0)
+    offset ^= 4;
+memcpy (&word, (const unsigned char *)memory + offset, sizeof (word));
+return word;
+}
+
 uint32 ReadI (t_uint64 va);
+extern t_bool mikasa_boot_fetch_plain;
+t_bool ReadI_page (t_uint64 va, uint32 *insn);
+t_bool itlb_xfer_page (t_uint64 va);
+char *alpha_getenv_cached (const char *name);
+void alpha_getenv_flush (void);
+
+void mikasa_trace_boot_fetch (t_uint64 va, t_uint64 pa);
+t_bool mikasa_sysboot_data_assists_active (void);
+t_bool mikasa_read_boot_fetch_override (t_uint64 pa, uint32 *insn);
+void mikasa_imb_boot_icache (void);
+t_bool mikasa_allow_extended_call_pal (uint32 fnc);
+t_bool mikasa_read_pal_rom_word (t_uint64 pa, uint32 *insn);
+const uint8 *mikasa_pal_fetch_page (t_uint64 page);
+t_uint64 mikasa_pal_live_hirr (void);
+void mikasa_palbase_changed (t_uint64 palbase);
+void mikasa_sync_pal_rom_shadow (void);
 t_uint64 ReadB (t_uint64 va);
 t_uint64 ReadW (t_uint64 va);
 t_uint64 ReadL (t_uint64 va);
@@ -440,6 +575,8 @@ INLINE t_uint64 ReadPW (t_uint64 pa);
 INLINE t_uint64 ReadPL (t_uint64 pa);
 INLINE t_uint64 ReadPQ (t_uint64 pa);
 t_bool ReadIO (t_uint64 pa, t_uint64 *val, uint32 lnt);
+t_uint64 trans_d (t_uint64 va, uint32 acc);
+void WriteTranslatedB (t_uint64 va, t_uint64 raw_pa, t_uint64 dat);
 void WriteB (t_uint64 va, t_uint64 dat);
 void WriteW (t_uint64 va, t_uint64 dat);
 void WriteL (t_uint64 va, t_uint64 dat);
