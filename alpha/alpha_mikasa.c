@@ -25037,8 +25037,12 @@ if (mikasa_boot_icache_valid[index] &&
         }
     return TRUE;
     }
+/* A primary loader can copy the next stage from an I/O buffer itself.
+   The reserved SRM window includes memory that was never loaded by SRM.
+   Keep cache hits above, but refill misses from RAM during this stage. */
 for (i = 0; i < MIKASA_BOOT_ICACHE_LINE_WORDS; i++)
-    if (!mikasa_boot_fetch_shadow_enabled ||
+    if (mikasa_boot_state == MIKASA_BOOT_STATE_APB_RUNNING ||
+        !mikasa_boot_fetch_shadow_enabled ||
         !mikasa_read_fetch_segment (mikasa_boot_fetch_buf,
         mikasa_boot_fetch_pa, mikasa_boot_fetch_size,
         line_pa + (i * sizeof (uint32)),
