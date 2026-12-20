@@ -16,10 +16,12 @@ def main():
 
 
 def expected_calendar(stamp, mode):
-    tm = time.gmtime(stamp) if mode == "OSF" else time.localtime(stamp)
+    tm = time.localtime(stamp) if mode == "LOCAL" else time.gmtime(stamp)
     fields = (tm.tm_sec, tm.tm_min, tm.tm_hour, tm.tm_mday, tm.tm_mon)
     if mode == "OSF":
         return (*fields, (tm.tm_year - 1952) % 100)
+    if mode == "UTC":
+        return (*fields, tm.tm_year % 100)
     return tuple(int(f"{n:02}", 16) for n in (*fields, tm.tm_year % 100))
 
 
@@ -48,14 +50,14 @@ def check_clock(simulator, model, base):
         root = Path(work)
         path = root / "clock.nvr"
         # Only a new battery takes its calendar format from the simulator.
-        for mode in ("OSF", "LOCAL"):
+        for mode in ("OSF", "UTC", "LOCAL"):
             before = int(time.time())
             run(root, [f"set m300x rtc={mode}", "attach m300x-nvr new.nvr"])
             after = int(time.time())
             new = root / "new.nvr"
             image = new.read_bytes()
             new.unlink()
-            assert image[11] == (6 if mode == "OSF" else 2)
+            assert image[11] == (2 if mode == "LOCAL" else 6)
             calendar = tuple(image[i] for i in (0, 2, 4, 7, 8, 9))
 
             assert any(calendar == expected_calendar(t, mode) for t in range(before, after + 2)), calendar
@@ -84,7 +86,7 @@ def check_clock(simulator, model, base):
         assert len(image) == 72
         image[64:] = (int(time.time()) - 86400).to_bytes(8, "little")
         path.write_bytes(image)
-        commands = ["attach -r m300x-nvr clock.nvr"]
+        commands = ["set m300x rtc=utc", "attach -r m300x-nvr clock.nvr"]
         # A saved battery with an invalid signature must stay invalid.
         commands += read(0x1E, 0)
         for reg, value in [(11, 6), (9, 0), (8, 2), (7, 29), (6, 3), (63, 0x77)]:
