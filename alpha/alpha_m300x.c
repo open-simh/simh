@@ -1469,9 +1469,18 @@ return m400_hx_request () | (m300x_tcds_irq () ? 0x40 : 0) | ((m300x_io_status (
     (sim_is_active (&m300x_unit[M400_TC_RESET_UNIT]) ? M400_TC_RESET_ACTIVE : 0);
 }
 
+/* Dense quadwords address two consecutive longwords (manual table 75).
+   On the 300X the Dallas registers also support these paired accesses.
+   Sparse loads still sample a single register, including read-to-clear C. */
+static t_bool m300x_split_quad (t_uint64 pa, uint32 length)
+{
+return length == L_QUAD && !sparse_address (pa) &&
+    (alpha_cpu_is_m400 () || (pa >= RTC_BASE && pa < NVR_BASE + sizeof (nvr) * 4));
+}
+
 t_bool m300x_read_io (t_uint64 pa, t_uint64 *value, uint32 length)
 {
-if (alpha_cpu_is_m400 () && length == L_QUAD && !sparse_address (pa)) {
+if (m300x_split_quad (pa, length)) {
     t_uint64 low = 0, high = 0;
     t_bool lo_ok = m300x_read_io (pa, &low, L_LONG);
     t_bool hi_ok = m300x_read_io (pa + 4, &high, L_LONG);
@@ -1505,7 +1514,7 @@ if (alpha_cpu_is_m400 () && dense_address (pa) == 0x1c2a00000ULL) {
         sim_activate (reset, alpha_cpu_get_profile ()->frequency_hz / 4);
     return TRUE;
     }
-if (alpha_cpu_is_m400 () && length == L_QUAD && !sparse_address (pa)) {
+if (m300x_split_quad (pa, length)) {
     t_bool lo_ok = m300x_write_io (pa, (uint32)value, L_LONG);
     t_bool hi_ok = m300x_write_io (pa + 4, value >> 32, L_LONG);
     return lo_ok || hi_ok;

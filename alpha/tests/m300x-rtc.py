@@ -72,6 +72,12 @@ def check_clock(simulator, model, base):
         commands += write(4, 19) + write(4, (19 << 32) | 12) + read(4, 12)
         commands += write(63, 0x100000002) + read(63, 2)
         commands += write(63, 0x200000077) + read(63, 0x77)
+        # A dense quadword addresses two adjacent Dallas registers.
+        # The same bytes must remain visible through the sparse mapping.
+        pair = ((base & ~0x1FFFFFFF) | ((base & 0xFFFFFFF) >> 1)) + 62 * 4
+        commands += [f"dep r1 {pair:X}", "dep r2 7700000033", "dep pc 1000",
+                     "step 1", "dep pc 1004", "step 1", "if CPU R3!=7700000033 exit 1"]
+        commands += read(62, 0x33) + read(63, 0x77)
         run(root, commands + write(0x1E, 0) + write(11, 6))
 
         image = bytearray(path.read_bytes())
