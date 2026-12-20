@@ -576,6 +576,7 @@ INLINE t_uint64 ReadPL (t_uint64 pa);
 INLINE t_uint64 ReadPQ (t_uint64 pa);
 t_bool ReadIO (t_uint64 pa, t_uint64 *val, uint32 lnt);
 t_uint64 trans_d (t_uint64 va, uint32 acc);
+t_uint64 trans_d_mode (t_uint64 va, uint32 acc, uint32 mode);
 void WriteTranslatedB (t_uint64 va, t_uint64 raw_pa, t_uint64 dat);
 void WriteB (t_uint64 va, t_uint64 dat);
 void WriteW (t_uint64 va, t_uint64 dat);

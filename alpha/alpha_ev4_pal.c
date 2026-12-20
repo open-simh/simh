@@ -126,7 +126,7 @@ if (!physical) {
     uint32 access = store ? ACC_W (mode) : ACC_R (mode);
     if (!store && (inst & 0x2000))
         access |= ACC_W (mode);
-    addr = trans_d (addr, access);
+    addr = trans_d_mode (addr, access, mode);
     }
 if (store) {
     if (!locked || lock_flag) {

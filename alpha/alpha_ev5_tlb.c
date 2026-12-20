@@ -257,21 +257,28 @@ return trans_i_kind (va, &kind);
 
 t_uint64 trans_d (t_uint64 va, uint32 acc)
 {
+return trans_d_mode (va, acc, dtlb_cm);
+}
+
+/* An alternate-mode PAL reference uses the selected mode for superpage
+   checks as well as for the normal page permission mask. */
+t_uint64 trans_d_mode (t_uint64 va, uint32 acc, uint32 mode)
+{
 uint32 va_sext = VA_GETSEXT (va);
 uint32 vpn = VA_GETVPN (va);
 TLBENT *tlbp;
 t_uint64 pa;
 
 if (cpu_model == ALPHA_PLATFORM_ES40)
-    return ev6_translate (va, acc, FALSE, dtlb_cm);
+    return ev6_translate (va, acc, FALSE, mode);
 if ((va_sext != 0) && (va_sext != VA_M_SEXT))           /* invalid virt addr? */
     ABORT1 (va, EXC_BVA + MM_RW (acc));
 if ((dtlb_spage & SPEN_43) && (VPN_GETSP43 (vpn) == 2)) {
-    if (dtlb_cm != MODE_K) ABORT1 (va, EXC_ACV + MM_RW (acc));
+    if (mode != MODE_K) ABORT1 (va, EXC_ACV + MM_RW (acc));
     return alpha_sp43_address (va);
     }
 if ((dtlb_spage & SPEN_32) && (VPN_GETSP32 (vpn) == 0x1FFE)) {
-    if (dtlb_cm != MODE_K) ABORT1 (va, EXC_ACV + MM_RW (acc));
+    if (mode != MODE_K) ABORT1 (va, EXC_ACV + MM_RW (acc));
     if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
         (va >= 0xFFFFFFFF80814000ULL) && (va < 0xFFFFFFFF80814200ULL) &&
         (getenv ("MIKASA_TRACE_SP32_TRANSLATE") != NULL)) {
