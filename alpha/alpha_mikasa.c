@@ -2682,6 +2682,7 @@ static uint8 mikasa_portb = 0;
 static uint8 mikasa_rtc_index = 0;
 static uint8 mikasa_rtc_reg[128] = { 0 };
 static uint32 mikasa_rtc_periodic_accum = 0;
+static uint32 mikasa_rtc_phase = 0;
 static uint32 mikasa_clock_service_hz = MIKASA_CLOCK_HZ;
 static uint32 mikasa_poll_accum = 0;
 static time_t mikasa_rtc_last_update = 0;
@@ -3638,7 +3639,7 @@ struct tm *tm = NULL;
 
 /* Status and CMOS RAM accesses need no host calendar conversion. */
 if (index <= 0x09 || index == MIKASA_RTC_CENTURY) {
-    now = time (NULL);
+    now = mikasa_rtc_last_update ? mikasa_rtc_last_update : sim_get_time (NULL);
     tm = mikasa_rtc_osf ? gmtime (&now) : localtime (&now);
     if (tm == NULL)
         return mikasa_rtc_reg[index];
@@ -3678,7 +3679,7 @@ switch (index) {
 
     case MIKASA_RTC_STATUSA:
         val = (mikasa_rtc_reg[index] & 0x7F) |
-            (((sim_os_msec () % 1000) >= 990) ? MIKASA_RTC_UIP : 0);
+            ((mikasa_rtc_phase + 1 == mikasa_clock_service_hz) ? MIKASA_RTC_UIP : 0);
         break;
 
     case MIKASA_RTC_INTR:
@@ -3742,7 +3743,21 @@ if (mikasa_rtc_periodic_accum >= mikasa_clock_service_hz) {
     mikasa_rtc_periodic_accum %= mikasa_clock_service_hz;
     events |= MIKASA_RTC_PF;
     }
-now = time (NULL);
+/* Firmware and kernels measure RPCC across RTC second boundaries. Seed
+   the calendar from the host, then use the same calibrated intervals as
+   the periodic interrupt and RPCC, even during slow I/O polling loops. */
+now = mikasa_rtc_last_update;
+if (!now) {
+    struct timespec host;
+
+    sim_rtcn_get_time (&host, MIKASA_CLOCK_TMR);
+    now = host.tv_sec;
+    mikasa_rtc_phase = (uint32) (((t_uint64) host.tv_nsec * mikasa_clock_service_hz) / 1000000000);
+    }
+else if (++mikasa_rtc_phase >= mikasa_clock_service_hz) {
+    mikasa_rtc_phase = 0;
+    now++;
+    }
 if (now != mikasa_rtc_last_update) {
     mikasa_rtc_last_update = now;
     events |= MIKASA_RTC_UF;
@@ -3772,6 +3787,7 @@ if (mikasa_poll_accum >= mikasa_clock_service_hz) {
 if ((mikasa_rtc_reg[MIKASA_RTC_STATUSB] & MIKASA_RTC_PIE) && hz > next_hz)
     next_hz = hz;
 if (next_hz != mikasa_clock_service_hz) {
+    mikasa_rtc_phase = mikasa_rtc_phase * next_hz / mikasa_clock_service_hz;
     mikasa_poll_accum = mikasa_poll_accum * next_hz / mikasa_clock_service_hz;
     mikasa_rtc_periodic_accum = mikasa_rtc_periodic_accum * next_hz / mikasa_clock_service_hz;
     mikasa_clock_service_hz = next_hz;
@@ -47939,6 +47955,7 @@ mikasa_pit_reset ();
 alpha_kbc_reset ();
 mikasa_rtc_index = 0;
 mikasa_rtc_periodic_accum = 0;
+mikasa_rtc_phase = 0;
 mikasa_poll_accum = 0;
 mikasa_clock_service_hz = MIKASA_CLOCK_HZ;
 mikasa_rtc_last_update = 0;
