@@ -7899,9 +7899,7 @@ static uint32 mikasa_ncr_prepare_read_toc (uint32 unit, const uint8 *cdb,
     uint8 *buf, uint8 *status)
 {
 UNIT *uptr = &dka_unit[unit];
-uint32 off = 4;
-uint32 track = cdb[6];
-uint32 addr, frames;
+uint32 length;
 uint32 alloc = mikasa_ncr_alloc_len10 (cdb);
 
 *status = 2;
@@ -7913,32 +7911,14 @@ if (!(uptr->flags & UNIT_ATT)) {
     mikasa_ncr_set_sense (unit, 0x02, 0x3A, 0);
     return 0;
     }
-if ((cdb[2] & 0x0F) || (cdb[9] & 0xC0) || (track > 1 && track != 0xAA)) {
+length = scsi_build_toc (cdb, (uint32) uptr->capac, MIKASA_DKA_BLOCK_SIZE, buf);
+if (!length) {
     mikasa_ncr_set_sense (unit, 0x05, 0x24, 0);
     return 0;
     }
-memset (buf, 0, 20);
-buf[2] = buf[3] = 1;
-for (track = (track == 0xAA) ? 0xAA : 1; ; track = 0xAA) {
-    buf[off + 1] = 0x14;                       /* position, data track */
-    buf[off + 2] = (uint8) track;
-    addr = (track == 1) ? 0 : (uint32) uptr->capac;
-    if (cdb[1] & 2) {                         /* absolute minute/second/frame */
-        frames = addr / (2048 / MIKASA_DKA_BLOCK_SIZE) + 150;
-        buf[off + 5] = frames / (60 * 75);
-        buf[off + 6] = (frames / 75) % 60;
-        buf[off + 7] = frames % 75;
-        }
-    else
-        mikasa_ncr_write_be32 (&buf[off + 4], addr);
-    off += 8;
-    if (track == 0xAA)
-        break;
-    }
-mikasa_ncr_write_be16 (buf, off - 2);
 mikasa_ncr_clear_sense (unit);
 *status = 0;
-return (alloc < off) ? alloc : off;
+return (alloc < length) ? alloc : length;
 }
 
 static t_bool mikasa_ncr_scsi_read_format_capacities (uint32 unit,

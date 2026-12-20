@@ -44,6 +44,7 @@
 #define CMD_RDCAP       0x25                            /* read capacity */
 #define CMD_READ6       0x08                            /* read (6 bytes) */
 #define CMD_READ10      0x28                            /* read (10 bytes) */
+#define CMD_RDTOC       0x43                            /* read table of contents */
 #define CMD_RDLONG      0x3E                            /* read long */
 #define CMD_WRITE6      0x0A                            /* write (6 bytes) */
 #define CMD_WRITE10     0x2A                            /* write (10 bytes) */
@@ -749,6 +750,72 @@ scsi_set_phase (bus, SCSI_DATI);                        /* data in phase next */
 scsi_set_req (bus);                                     /* request to send data */
 }
 
+/* Build the TOC of a single Mode 1 data track in a 20-byte buffer.
+   Return the full response length, or zero for an invalid CDB. */
+
+uint32 scsi_build_toc (const uint8 *cdb, uint32 blocks, uint32 block_size, uint8 *buf)
+{
+uint32 format = cdb[2] & 0x0F;
+uint32 track = cdb[6];
+uint32 off = 4;
+uint32 addr, frames;
+
+if (format == 0)                                        /* older drives use the control byte */
+    format = cdb[9] >> 6;
+if (format > 1 || (format == 1 && track != 0) ||
+    (track > 1 && track != 0xAA))
+    return 0;
+
+memset (buf, 0, 20);
+buf[2] = buf[3] = 1;                                    /* first and last track or session */
+if (track == 0)
+    track = 1;
+for (;;) {
+    buf[off + 1] = 0x14;                                /* position, data track */
+    buf[off + 2] = (uint8)track;
+    addr = (track == 1) ? 0 : blocks;
+    if (cdb[1] & 2) {                                   /* absolute minute/second/frame */
+        frames = (uint32)(((t_uint64)addr * block_size) / 2048) + 150;
+        buf[off + 5] = frames / (60 * 75);
+        buf[off + 6] = (frames / 75) % 60;
+        buf[off + 7] = frames % 75;
+        }
+    else {
+        PUTL (buf, off + 4, addr);
+        }
+    off += 8;
+    if (format == 1 || track == 0xAA)                   /* session information omits lead-out */
+        break;
+    track = 0xAA;
+    }
+PUTW (buf, 0, (off - 2));
+return off;
+}
+
+static void scsi_read_toc (SCSI_BUS *bus, uint8 *data)
+{
+UNIT *uptr = bus->dev[bus->target];
+SCSI_DEV *dev = (SCSI_DEV *)uptr->up7;
+
+scsi_debug_cmd (bus, "Read TOC\n");
+if (!(uptr->flags & UNIT_ATT)) {
+    scsi_status (bus, STS_CHK, KEY_NOTRDY, ASC_NOMEDIA);
+    return;
+    }
+bus->buf_b = scsi_build_toc (data, (uint32)uptr->capac, dev->block_size, bus->buf);
+if (bus->buf_b == 0) {
+    scsi_status (bus, STS_CHK, KEY_ILLREQ, ASC_INVCDB);
+    return;
+    }
+scsi_check_alloc (bus, GETW (data, 7));
+if (bus->buf_b == 0) {
+    scsi_status (bus, STS_OK, KEY_OK, ASC_OK);
+    return;
+    }
+scsi_set_phase (bus, SCSI_DATI);
+scsi_set_req (bus);
+}
+
 /* Command - Read (6 byte command), disk version */
 
 void scsi_read6_disk (SCSI_BUS *bus, uint8 *data, uint32 len)
@@ -1432,6 +1499,10 @@ switch (data[0]) {
 
     case CMD_RDCAP:                                     /* mandatory */
         scsi_read_capacity (bus, data, len);
+        break;
+
+    case CMD_RDTOC:
+        scsi_read_toc (bus, data);
         break;
 
     case CMD_RDLONG:                                    /* optional */

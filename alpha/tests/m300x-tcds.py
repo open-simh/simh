@@ -202,6 +202,40 @@ def main():
     read(0x2600, 0x02028005)
     read(0x2610, 0x34445252)  # RRD4
     complete()
+
+    # Single-session information, using both the legacy and MMC formats.
+    for fmt, control in ((0, 0x40), (1, 0)):
+        select((0x43, 0, fmt, 0, 0, 0, 0, 0, 12, control))
+        read_data(0x2600, 12)
+        read(0x2600, 0x01010A00)
+        read(0x2604, 0x00011400)
+        read(0x2608, 0)
+        complete()
+
+    # The 2048-byte test CD spans four logical blocks but only one frame.
+    select((0x43, 0, 0, 0, 0, 0, 1, 0, 20, 0))
+    read_data(0x2600, 20)
+    read(0x2600, 0x01011200)
+    read(0x2604, 0x00011400)
+    read(0x260C, 0x00AA1400)
+    read(0x2610, 0x04000000)
+    complete()
+    select((0x43, 2, 0, 0, 0, 0, 0xAA, 0, 12, 0))
+    read_data(0x2600, 12)
+    read(0x2600, 0x01010A00)
+    read(0x2604, 0x00AA1400)
+    read(0x2608, 0x01020000)  # 00:02:01
+    complete()
+
+    # The header reports the full length even when the host only requests it.
+    select((0x43, 0, 0, 0, 0, 0, 0, 0, 4, 0))
+    read_data(0x2600, 4)
+    read(0x2600, 0x01011200)
+    complete()
+    select((0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    complete()
+    select((0x43, 0, 0, 0, 0, 0, 2, 0, 12, 0))
+    complete(status=2)
     select((0x0A, 0, 0, 0, 1, 0))
     read(ESP + 16, 0x13)
     complete(status=2)
