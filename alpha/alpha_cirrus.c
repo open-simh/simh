@@ -87,6 +87,7 @@ memset (dac, 0, sizeof (dac));
 memset (cursor_dac, 0, sizeof (cursor_dac));
 memset (cursor_pos, 0, sizeof (cursor_pos));
 si = gi = ci = ai = misc = 0;
+seq[0] = 3;                            /* sequencer running */
 seq[6] = 0x0F;                         /* extensions locked */
 seq[0x0A] = 0x08;                      /* BIOS scratch: 512 KiB */
 crtc[0x27] = 0x23 << 2;                /* CL-GD5422 */
@@ -162,7 +163,17 @@ switch (port) {
     case 0x3C2: misc = value; break;
     case 0x3C4: si = value; return;
     case 0x3C5:
-        if (si == 6)
+        if (si == 0) {
+            if (!(value & 1))
+                seq[3] = 0;
+            /* The OSF/1 mode set blanks video through ARX while SR0[0]
+               is low. Model release of asynchronous reset as starting
+               a new index/data pair. Keep paired writes working in reset. */
+            else if (!(seq[0] & 1))
+                attr_data = FALSE;
+            seq[0] = value & 3;
+            }
+        else if (si == 6)
             seq[6] = (value & 0x17) == 0x12 ? 0x12 : 0x0F;
         else if (seq[6] == 0x12 && (sr == 0x10 || sr == 0x11))
             cursor_pos[sr - 0x10] = (value << 3) | (si >> 5);

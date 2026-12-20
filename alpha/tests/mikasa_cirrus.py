@@ -65,6 +65,36 @@ def main():
     out(0x3D4, 0x24)
     check(io(0x3D5), 0)
 
+    # Reset stops the sequencer. Paired attribute writes must still work.
+    out(0x3C4, 0)
+    check(io(0x3C5), 0x0300)
+    indexed(0x3C4, 3, 0x12)
+    indexed(0x3C4, 0, 0)
+    out(0x3C4, 3)
+    check(io(0x3C5), 0)
+    out(0x3C0, 0x11)
+    out(0x3C0, 0x05)
+    check(io(0x3C1), 0x0500)
+
+    # OSF/1 blanks through ARX during reset and starts a fresh pair
+    # after release without an intervening input status read.
+    out(0x3C2, 0xC3)
+    out(0x3C0, 0)
+    check(io(0x3D5), 0x8000)
+    indexed(0x3C4, 0, 3)
+    check(io(0x3D5), 0)
+    out(0x3C0, 0x12)
+    indexed(0x3C4, 0, 3)                # no edge on a repeated write
+    check(io(0x3D5), 0x8000)
+    indexed(0x3C4, 0, 1)                # synchronous reset preserves the toggle
+    indexed(0x3C4, 0, 3)
+    check(io(0x3D5), 0x8000)
+    out(0x3C0, 0x07)
+    check(io(0x3C1), 0x0700)
+    out(0x3C0, 0x20)
+    check(io(0x3C0), 0x20)
+    out(0x3C0, 0)
+
     indexed(0x3C4, 7, 0x11)                # 8bpp, linear window at ISA 1 MiB
     store(sparse(0x100000, 3), 0x11223344)
     check(0x300100000, 0x11223344)          # dense/sparse share VRAM
