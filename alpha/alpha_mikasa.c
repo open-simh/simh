@@ -7085,11 +7085,10 @@ if ((op & MIKASA_NCR_MM_GROUP_MASK) == MIKASA_NCR_MM_GROUP) {
             mikasa_ncr_set_dip (MIKASA_NCR_DSTAT_IID, arg);
         return FALSE;
         }
-    if (state->side_effects) {
-        mikasa_ncr_set_reg_l (MIKASA_NCR_REG_TEMP, dst);
-        if (!mikasa_ncr_script_copy (arg, dst, count))
-            return FALSE;
-        }
+    /* The third word goes to shadow TEMP. The visible TEMP remains
+       available as a copy operand and as the SCRIPTS return address. */
+    if (state->side_effects && !mikasa_ncr_script_copy (arg, dst, count))
+        return FALSE;
     *dsp = next;
     return TRUE;
     }
