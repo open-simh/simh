@@ -48,6 +48,7 @@
 #define TCDS_BLOCK_SIZE 512
 #define TCDS_DISK_LBN   2050860
 #define TCDS_HOST_ID    7
+#define TCDS_CDROM      (1u << SCSI_V_UF)
 #define ESP_RESPONSE_CYCLES 20000
 #define DBG_REG         1
 #define DBG_DMA         2
@@ -73,6 +74,11 @@ static SCSI_BUS buses[2];
 static SCSI_DEV rz26l = {
     SCSI_DISK, 0, 2, FALSE, TCDS_BLOCK_SIZE, TCDS_DISK_LBN,
     "DEC", "RZ26L    (C) DEC", "0008", "RZ26L", 0
+    };
+/* The RRD42 uses 512-byte logical blocks on the workstation SCSI bus. */
+static SCSI_DEV rrd42 = {
+    SCSI_CDROM, 0, 2, TRUE, TCDS_BLOCK_SIZE, 0,
+    "DEC", "RRD42   (C) DEC", "4.5d", "RRD42", 0
     };
 static uint8 dma_buffer[ESP_DMA_SIZE];
 
@@ -105,6 +111,41 @@ static DEVICE esp_interrupt_dev = {
     .name = "TCDS-IRQ", .units = esp_interrupt_unit, .numunits = 2
     };
 
+static SCSI_DEV *tcds_type (UNIT *uptr)
+{
+    return (uptr->flags & TCDS_CDROM) ? &rrd42 : &rz26l;
+}
+
+static t_stat tcds_set_type (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+    if (cptr != NULL)
+        return SCPE_ARG;
+    if (uptr->flags & UNIT_ATT)
+        return SCPE_ALATT;
+    if ((uptr->flags & TCDS_CDROM) && !val)
+        set_writelock (uptr, 0, NULL, NULL);
+    uptr->flags = (uptr->flags & ~TCDS_CDROM) | val;
+    uptr->capac = TCDS_DISK_LBN;
+    scsi_set_unit (&buses[0], uptr, tcds_type (uptr));
+    return SCPE_OK;
+}
+
+static t_stat tcds_show_type (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+    fprintf (st, "type=%s", tcds_type (uptr)->name);
+    return SCPE_OK;
+}
+
+static MTAB tcds_mod[] = {
+    { MTAB_XTD | MTAB_VUN, 0, NULL, "RZ26L",
+      &tcds_set_type, NULL, NULL, "Select RZ26L fixed disk" },
+    { MTAB_XTD | MTAB_VUN, TCDS_CDROM, NULL, "RRD42",
+      &tcds_set_type, NULL, NULL, "Select RRD42 CD-ROM" },
+    { MTAB_XTD | MTAB_VUN, 0, "TYPE", NULL,
+      NULL, &tcds_show_type, NULL, "Show SCSI device type" },
+    { 0 }
+};
+
 static t_stat tcds_attach (UNIT *uptr, CONST char *path)
 {
     /* A READ/WRITE(10) can span up to 65535 disk sectors across multiple DMAs. */
@@ -118,7 +159,7 @@ static t_stat tcds_attach (UNIT *uptr, CONST char *path)
 DEVICE tcds_dev = {
     .name = "TCDS", .units = tcds_units, .numunits = TCDS_HOST_ID,
     .aradix = 16, .awidth = 32, .aincr = 1, .dradix = 16, .dwidth = 8,
-    .reset = tcds_reset, .attach = tcds_attach, .detach = scsi_detach,
+    .modifiers = tcds_mod, .reset = tcds_reset, .attach = tcds_attach, .detach = scsi_detach,
     .flags = DEV_DEBUG | DEV_DISK | DEV_SECTORS, .debflags = tcds_debug
     };
 
@@ -218,7 +259,7 @@ static t_stat tcds_reset (DEVICE *dptr)
     for (id = 0; id < dptr->numunits; ++id) {
         UNIT *unit = &dptr->units[id];
         scsi_add_unit (&buses[port], id, unit);
-        scsi_set_unit (&buses[port], unit, &rz26l);
+        scsi_set_unit (&buses[port], unit, tcds_type (unit));
         scsi_reset_unit (unit);
     }
     buses[1].dptr = dptr;

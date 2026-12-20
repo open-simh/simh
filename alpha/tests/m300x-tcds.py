@@ -23,7 +23,9 @@ def main():
     args = parser.parse_args()
     commands = [
         "set on", "on error exit 1", "on step ignore",
-        "set cpu dec3000-m400" if args.m400 else "set cpu dec3000-m300x", "set cpu 32m", "attach -r tcds3 disk.img",
+        "set cpu dec3000-m400" if args.m400 else "set cpu dec3000-m300x", "set cpu 32m",
+        "attach -r tcds3 disk.img",
+        "set tcds5 rrd42", "attach tcds5 optical.img", "reset all",
         # Physical HW_ST R2,0(R1), followed by physical HW_LD R3,0(R1).
         "dep -q 1000 6C6180007C418000",
         # A self-branch lets the ESP complete a bus sequence asynchronously.
@@ -174,6 +176,27 @@ def main():
         read(0x260C, 0x27)
         complete()
 
+    # The CD-ROM shares the bus with the fixed disk. INQUIRY must still
+    # report removable optical media after reset, even without ATTACH -R.
+    write(ESP + 16, 5)
+    select((0x12, 0, 0, 0, 36, 0))
+    read_data(0x2600, 36)
+    read(0x2600, 0x02028005)
+    read(0x2610, 0x34445252)  # RRD4
+    complete()
+    select((0x0A, 0, 0, 0, 1, 0))
+    read(ESP + 16, 0x13)
+    complete(status=2)
+    commands.extend(("detach tcds5", "set tcds5 rz26l", "attach -e tcds5 writable.img"))
+    select((0x12, 0, 0, 0, 36, 0))
+    read_data(0x2600, 36)
+    read(0x2600, 0x02020000)
+    complete()
+    select((0x1A, 0, 0, 0, 12, 0))
+    read_data(0x2600, 12)
+    read(0x2600, 0x0800000B)
+    complete()
+
     # OSF flushes then writes a NOP before probing each SCSI ID.
     # An unread FIFO completion must not leak into selection timeout.
     write(ESP + 12, 0x01)
@@ -207,6 +230,8 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         path = Path(work)
         (path / "disk.img").write_bytes(bytes(range(256)) * 2)
+        (path / "optical.img").write_bytes(bytes(2048))
+        (path / "writable.img").write_bytes(bytes(4096))
         (path / "test.ini").write_text("\n".join(commands) + "\n")
         subprocess.run([args.sim.resolve(), "test.ini"], cwd=path, check=True)
 
