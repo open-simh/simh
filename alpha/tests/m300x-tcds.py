@@ -75,7 +75,7 @@ def main():
 
     def read_data(address, count):
         write(SDA, address >> 2)
-        write(DIC, 0x80)
+        write(DIC, 0x80 | (address & 3))
         write(ESP, count)
         write(ESP + 4, 0)
         command(0x90)
@@ -244,6 +244,20 @@ def main():
     select((0x0A, 0, 0, 0, 1, 0))
     read(ESP + 16, 0x13)
     complete(status=2)
+    # A two-byte-aligned READ CAPACITY splits the last LBA (0x10003)
+    # between DUD0 and RAM. Software must merge both partial longwords.
+    commands.extend(("detach tcds5", "attach -r tcds5 large.img",
+                     "dep -l 2680 11223344", "dep -l 2688 55667788"))
+    select((0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    read_data(0x2682, 8)
+    read(DUD0, 0x0100000C)
+    read(0x2680, 0x11223344)
+    read(0x2684, 0x00000300)
+    read(0x2688, 0x55667788)
+    read(DUD1, 0x03000002)
+    read(SDA, 0x2688 >> 2)
+    complete()
+
     commands.extend(("detach tcds5", "set tcds5 rz26l", "attach -e tcds5 writable.img"))
     select((0x12, 0, 0, 0, 36, 0))
     read_data(0x2600, 36)
@@ -288,6 +302,8 @@ def main():
         path = Path(work)
         (path / "disk.img").write_bytes(bytes(range(256)) * 2)
         (path / "optical.img").write_bytes(bytes(2048))
+        with (path / "large.img").open("wb") as image:
+            image.truncate(0x10004 * 512)
         (path / "writable.img").write_bytes(bytes(4096))
         (path / "test.ini").write_text("\n".join(commands) + "\n")
         subprocess.run([args.sim.resolve(), "test.ini"], cwd=path, check=True)
