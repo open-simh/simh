@@ -9946,16 +9946,14 @@ void alpha_fdc_clear (void)
 memset (&mikasa_fdc, 0, sizeof (mikasa_fdc));
 }
 
-t_bool alpha_fdc_irq_pending (void)
-{
-return mikasa_fdc.irq && (mikasa_fdc.dor & MIKASA_FDC_DOR_GATE);
-}
-
 static void mikasa_fdc_irq (t_bool asserted)
 {
 mikasa_fdc.irq = asserted;
+asserted = asserted && (mikasa_fdc.dor & MIKASA_FDC_DOR_GATE);
 if (cpu_model == ALPHA_PLATFORM_MIKASA)
-    mikasa_pic_set_irq (MIKASA_FDC_IRQ, alpha_fdc_irq_pending ());
+    mikasa_pic_set_irq (MIKASA_FDC_IRQ, asserted);
+else if (cpu_model == ALPHA_PLATFORM_ES40)
+    es40_fdc_irq (asserted);
 }
 
 static void mikasa_fdc_reset (void)

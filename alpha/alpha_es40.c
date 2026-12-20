@@ -158,6 +158,7 @@ typedef struct {
 static ES40_PIC es40_pic[2];
 static uint8 es40_wss_irq;
 static uint16 es40_kbc_level;
+static t_bool es40_fdc_level;
 static t_bool es40_tga;
 static t_bool es40_tga_dma_pa (uint32 addr, t_uint64 *pa);
 
@@ -171,6 +172,17 @@ if (asserted)
     es40_kbc_level |= bit;
 else
     es40_kbc_level &= ~bit;
+}
+
+void es40_fdc_irq (t_bool asserted)
+{
+/* IRQ6 is edge triggered. INTA consumes the edge even if the driver
+   sends EOI before issuing SENSE INTERRUPT STATUS to the floppy. */
+if (asserted && !es40_fdc_level)
+    es40_pic[0].request |= 1u << 6;
+else if (!asserted)
+    es40_pic[0].request &= ~(1u << 6);
+es40_fdc_level = asserted;
 }
 
 static t_stat es40_rtc_service (UNIT *uptr);
@@ -187,8 +199,8 @@ static uint8 es40_pic_requests (const ES40_PIC *pic)
 {
 uint8 requests = pic->request;
 
-if (pic == &es40_pic[0] && !(es40_pci_reset & 0x20) && alpha_fdc_irq_pending ())
-    requests |= 1u << 6;
+if (pic == &es40_pic[0] && (es40_pci_reset & 0x20))
+    requests &= ~(1u << 6);
 if (es40_wss_irq && ((es40_wss_irq >> 3) == (pic == &es40_pic[1])))
     requests |= 1u << (es40_wss_irq & 7);
 if (pic == &es40_pic[0] && es40_pic_pending (&es40_pic[1]))
@@ -351,6 +363,7 @@ sim_cancel (&es40_units[1]);
 memset (es40_pic, 0, sizeof (es40_pic));
 es40_wss_irq = 0;
 es40_kbc_level = 0;
+es40_fdc_level = FALSE;
 tga_reset (&es40_units[2], es40_tga && cpu_model == ALPHA_PLATFORM_ES40 ?
     es40_tga_dma_pa : NULL, NULL);
 if (cpu_model == ALPHA_PLATFORM_ES40 && es40_tga)

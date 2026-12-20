@@ -45,11 +45,22 @@ def run(simulator, es40):
             check(0x3f5, byte)
         check(0x3f4, 0x80)
 
+    if es40:
+        write(0x20, 0x11)                   # Edge-triggered master, vectors 20-27.
+        for value in (0x20, 4, 1, 0xbf):
+            write(0x21, value)
     write(0x20, 0x0a)                       # Read the master PIC request register.
     write(0x3f2, 8)
     irq(False)
     write(0x3f2, 12)
     irq(True)
+    if es40:
+        # Acknowledge and end IRQ6 before the driver senses drive status.
+        # A held floppy interrupt must not trigger a second request.
+        commands.extend(("dep R25 801F8000000", "dep -l 1008 6D191000",
+                         "dep PC 1008", "step 1", "if R8!=26 exit 1"))
+        write(0x20, 0x20)
+        irq(False)
     for drive in range(4):
         command(8)
         irq(False)

@@ -118,7 +118,7 @@ uint8 alpha_kbc_read (uint32 port);
 void alpha_kbc_write (uint32 port, uint8 val);
 void es40_kbc_irq (uint32 irq, t_bool asserted);
 void alpha_fdc_clear (void);
-t_bool alpha_fdc_irq_pending (void);
+void es40_fdc_irq (t_bool asserted);
 uint8 alpha_fdc_read (uint32 reg);
 void alpha_fdc_write (uint32 reg, uint8 val);
 t_stat alpha_ncr_reset (uint8 irq);
