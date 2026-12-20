@@ -299,6 +299,9 @@ if (!rtc_initialized) {
         rtc_set_calendar (tm);
     rtc_initialized = TRUE;
     }
+/* Attaching a battery before selecting the model must not claim timer 0. */
+if (cpu_model != ALPHA_PLATFORM_M300X)
+    return;
 if (restart && !m300x_rt)
     sim_cancel (&m300x_unit[0]);
 if (m300x_rt) {

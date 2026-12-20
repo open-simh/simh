@@ -6573,6 +6573,13 @@ if (cpu_model == ALPHA_PLATFORM_M300X || profile->platform == ALPHA_PLATFORM_M30
 if (cpu_model != profile->platform &&
     (cpu_model == ALPHA_PLATFORM_ES40 || profile->platform == ALPHA_PLATFORM_ES40))
     tlb_ia (TLB_CI | TLB_CD | TLB_CA);
+/* Both boards use timer 0. Release the previous clock before the new
+   board registers its unit, even when SET CPU is used without RESET. */
+if ((cpu_model == ALPHA_PLATFORM_M300X) != (profile->platform == ALPHA_PLATFORM_M300X)) {
+    sim_register_clock_unit_tmr (NULL, M300X_CLOCK_TMR);
+    if (profile->platform != ALPHA_PLATFORM_M300X)
+        mikasa_clock_start ();
+    }
 cpu_model = profile->platform;
 impl_ver = profile->implementation;
 arch_mask = profile->architecture_mask;

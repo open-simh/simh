@@ -3727,6 +3727,13 @@ sim_debug (MIKASA_DBG_RTC, &mikasa_dev, "RTC write %02X=%02X\n",
 return;
 }
 
+void mikasa_clock_start (void)
+{
+mikasa_unit.wait = MIKASA_CLOCK_DELAY;
+sim_activate (&mikasa_unit, sim_rtcn_init_unit (&mikasa_unit,
+    mikasa_unit.wait, MIKASA_CLOCK_TMR));
+}
+
 t_stat mikasa_svc (UNIT *uptr)
 {
 uint8 events = 0;
@@ -48014,8 +48021,7 @@ mikasa_ocp_busy_count = 0;
 mikasa_halt_pending = mikasa_halt_switch;
 mikasa_pcc_step = 0;
 alpha_pcc_update_add ();
-mikasa_unit.wait = MIKASA_CLOCK_DELAY;
-sim_activate (&mikasa_unit, sim_rtcn_init_unit (&mikasa_unit,
-    mikasa_unit.wait, MIKASA_CLOCK_TMR));
+if (cpu_model != ALPHA_PLATFORM_M300X)
+    mikasa_clock_start ();
 return SCPE_OK;
 }

@@ -181,6 +181,7 @@ typedef struct {
 
 #define MIKASA_CLOCK_TMR 0
 #define M300X_CLOCK_TMR 0
+void mikasa_clock_start (void);
 void mikasa_idle (t_bool respect_ipl);
 extern t_bool mikasa_reference_boot_active;
 void mikasa_refresh_trace_flags (void);

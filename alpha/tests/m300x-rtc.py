@@ -1,7 +1,9 @@
 """Test sparse Dallas register access and battery-backed clock state across SIMH runs."""
 
 import argparse
+import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -11,8 +13,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sim", type=Path, default=Path("BIN/alpha"))
     simulator = parser.parse_args().sim.resolve()
+    check_clock_selection(simulator)
     for model, base in (("m300x", 0x1B0400000), ("m400", 0x1F0400000)):
         check_clock(simulator, model, base)
+
+
+def check_clock_selection(simulator):
+    # Both boards calibrate timer 0. Exercise a model switch with and without
+    # RESET, reading the Dallas clock to start the workstation's timer.
+    commands = ["set on", "on error exit 1", "on step ignore",
+                "set cpu alphaserver1000-4/266", "reset all", "show clocks"]
+    for model, base in (("m300x", 0x1B0400000), ("m400", 0x1F0400000)):
+        commands.append(f"set cpu dec3000-{model}")
+        if model == "m400":
+            commands.append("reset all")
+        commands.extend(["dep -l 1000 6C619000", f"dep r1 {base:X}", "dep pc 1000",
+                         "step 1", "show clocks", "set cpu alphaserver1000-4/266",
+                         "show clocks"])
+    env = os.environ.copy()
+    env.pop("ALPHA_M300X_FIXED", None)
+    with tempfile.TemporaryDirectory() as work:
+        Path(work, "test.ini").write_text("\n".join(commands + ["exit 0"]) + "\n")
+        output = subprocess.check_output([simulator, "test.ini"], cwd=work, env=env,
+                                         stdin=subprocess.DEVNULL, text=True, timeout=15)
+    owners = re.findall(r"clock device is (MIKASA0|M300X0)", output)
+    assert owners == ["MIKASA0", "M300X0", "MIKASA0", "M300X0", "MIKASA0"], output
 
 
 def expected_calendar(stamp, mode):
