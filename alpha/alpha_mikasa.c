@@ -8519,6 +8519,15 @@ for (i = 0; i < MIKASA_NCR_SCRIPT_SCAN_INSNS; i++) {
     if (!mikasa_ncr_fetch_script (dsp, &op, &arg, TRUE))
         return FALSE;
     group = op & MIKASA_NCR_TC_GROUP_MASK;
+    /* A completion script can go straight to the next queued command.
+       Let the main engine handle its SELECT after the old transaction
+       unwinds. This also bounds the host stack for long command queues. */
+    if (group == MIKASA_NCR_SCR_SEL_ABS) {
+        mikasa_ncr_set_reg_l (MIKASA_NCR_REG_DSP, dsp);
+        mikasa_ncr_resume_carry = state.carry;
+        sim_activate (&mikasa_script_unit, 1);
+        return TRUE;
+        }
     if ((group == MIKASA_NCR_TC_INT) &&
         ((op & MIKASA_NCR_TC_INTFLY) == 0) &&
         mikasa_ncr_script_condition (op, &state)) {
