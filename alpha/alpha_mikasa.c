@@ -1082,6 +1082,7 @@ return enabled != 0;
 #define MIKASA_NCR_SIST0_RST        0x02
 #define MIKASA_NCR_SIST0_PAR        0x01
 #define MIKASA_NCR_SIST1_STO        0x04
+#define MIKASA_NCR_SIST1_GEN        0x02
 #define MIKASA_NCR_SIEN1_WRITABLE   0x07
 #define MIKASA_NCR_SSTAT2_ILF1      0x80
 #define MIKASA_NCR_SSTAT2_ORF1      0x40
@@ -1103,6 +1104,7 @@ return enabled != 0;
 #define MIKASA_NCR_GPCNTL_WRITABLE  0xC3
 #define MIKASA_NCR_STIME1_WRITABLE  0x0F
 #define MIKASA_NCR_STEST1_WRITABLE  0xCC
+#define MIKASA_NCR_STEST1_SCLK      0x80
 #define MIKASA_NCR_STEST2_WRITABLE  0xBF
 #define MIKASA_NCR_STEST3_CSF       0x02
 #define MIKASA_NCR_STEST3_WRITABLE  0xF7
@@ -2773,17 +2775,20 @@ uint32 mikasa_scc_scale = 1;
 t_uint64 mikasa_pcc_step = 0;
 
 static t_stat mikasa_ncr_script_svc (UNIT *uptr);
+static t_stat mikasa_ncr_timer_svc (UNIT *uptr);
 static t_stat mikasa_uart_tx_svc (UNIT *uptr);
 static UNIT mikasa_units[] = {
     { UDATA (&mikasa_svc, UNIT_IDLE, 0) },
     { UDATA (&mikasa_ncr_script_svc, 0, 0) },
     { UDATA (&mikasa_uart_tx_svc, 0, 0) },
-    { UDATA (&tga_service, 0, 0) }
+    { UDATA (&tga_service, 0, 0) },
+    { UDATA (&mikasa_ncr_timer_svc, 0, 0) }
     };
 #define mikasa_unit mikasa_units[0]
 #define mikasa_script_unit mikasa_units[1]
 #define mikasa_uart_tx_unit mikasa_units[2]
 #define mikasa_tga_unit mikasa_units[3]
+#define mikasa_ncr_timer_unit mikasa_units[4]
 static t_bool mikasa_ncr_resume_carry;
 
 DIB mikasa_dib = {
@@ -2943,7 +2948,7 @@ MTAB mikasa_mod[] = {
 
 DEVICE mikasa_dev = {
     "MIKASA", mikasa_units, mikasa_reg, mikasa_mod,
-    4, 16, 32, 1, 16, 8,
+    5, 16, 32, 1, 16, 8,
     NULL, NULL, &mikasa_reset,
     NULL, NULL, NULL, &mikasa_dib,
     DEV_DIB|DEV_DEBUG, 0, mikasa_debug
@@ -6069,9 +6074,12 @@ static void mikasa_ncr_set_sip (uint8 sist0, uint8 sist1)
    Otherwise an enabled phase mismatch can be stranded behind a masked CMP. */
 uint8 masked0 = sist0 & (MIKASA_NCR_SIST0_CMP | MIKASA_NCR_SIST0_SEL |
     MIKASA_NCR_SIST0_RSL) & ~mikasa_ncr_reg[MIKASA_NCR_REG_SIEN0];
+uint8 masked1 = sist1 & MIKASA_NCR_SIST1_GEN & ~mikasa_ncr_reg[MIKASA_NCR_REG_SIEN1];
 
 mikasa_ncr_reg[MIKASA_NCR_REG_SIST0] |= masked0;
+mikasa_ncr_reg[MIKASA_NCR_REG_SIST1] |= masked1;
 sist0 &= ~masked0;
+sist1 &= ~masked1;
 if (!sist0 && !sist1)
     return;
 if (mikasa_ncr_reg[MIKASA_NCR_REG_ISTAT] & MIKASA_NCR_ISTAT_SIP) {
@@ -6091,6 +6099,36 @@ mikasa_ncr_disc_log ("NCRDISC irq signal SIP sist0=%02X sist1=%02X\n", sist0,
     sist1);
 mikasa_ncr_debug_state ("signal-sip");
 return;
+}
+
+static t_stat mikasa_ncr_timer_svc (UNIT *uptr)
+{
+mikasa_ncr_set_sip (0, MIKASA_NCR_SIST1_GEN);
+return SCPE_OK;
+}
+
+static void mikasa_ncr_write_stime1 (uint8 val)
+{
+/* SCNTL3.CCF divides the 40 MHz external clock or the 33 1/3 MHz PCI
+   clock. Model a nominal 2900 divided clocks per base period, consistent
+   with 53C810 clock probes. The data sheet lists minimum periods (125 us
+   at 40 MHz with divide-by-two), not typical oscillator measurements. */
+static const double divisor[] = { 3, 1, 1.5, 2, 3, 3, 3, 3 };
+uint8 old = mikasa_ncr_reg[MIKASA_NCR_REG_STIME1];
+
+val &= MIKASA_NCR_STIME1_WRITABLE;
+mikasa_ncr_reg[MIKASA_NCR_REG_STIME1] = val;
+/* STIME1 must be cleared before the timer can be restarted. */
+if (val == 0)
+    sim_cancel (&mikasa_ncr_timer_unit);
+else if (old == 0) {
+    double mhz = (mikasa_ncr_reg[MIKASA_NCR_REG_STEST1] & MIKASA_NCR_STEST1_SCLK) ?
+        100.0 / 3.0 : 40.0;
+    double ticks = 2900.0 * (1u << (val - 1));
+
+    sim_activate_after_d (&mikasa_ncr_timer_unit,
+        ticks * divisor[mikasa_ncr_reg[MIKASA_NCR_REG_SCNTL3] & 7] / mhz);
+    }
 }
 
 static void mikasa_ncr_promote_interrupt_stack (void)
@@ -6886,8 +6924,10 @@ if (reg == MIKASA_NCR_REG_MACNTL)
     val = val & MIKASA_NCR_MACNTL_WRITABLE;
 if (reg == MIKASA_NCR_REG_GPCNTL)
     val = val & MIKASA_NCR_GPCNTL_WRITABLE;
-if (reg == MIKASA_NCR_REG_STIME1)
-    val = val & MIKASA_NCR_STIME1_WRITABLE;
+if (reg == MIKASA_NCR_REG_STIME1) {
+    mikasa_ncr_write_stime1 (val);
+    return;
+    }
 if (reg == MIKASA_NCR_REG_STEST1)
     val = val & MIKASA_NCR_STEST1_WRITABLE;
 if (reg == MIKASA_NCR_REG_STEST2)
@@ -8871,6 +8911,7 @@ return SCPE_OK;
 static void mikasa_ncr_init_regs (void)
 {
 sim_cancel (&mikasa_script_unit);
+sim_cancel (&mikasa_ncr_timer_unit);
 mikasa_ncr_resume_carry = FALSE;
 memset (mikasa_ncr_reg, 0, sizeof (mikasa_ncr_reg));
 mikasa_ncr_dstat_stack = 0;
@@ -9071,8 +9112,10 @@ else {
         val = val & MIKASA_NCR_MACNTL_WRITABLE;
     if (reg == MIKASA_NCR_REG_GPCNTL)
         val = val & MIKASA_NCR_GPCNTL_WRITABLE;
-    if (reg == MIKASA_NCR_REG_STIME1)
-        val = val & MIKASA_NCR_STIME1_WRITABLE;
+    if (reg == MIKASA_NCR_REG_STIME1) {
+        mikasa_ncr_write_stime1 (val);
+        return;
+        }
     if (reg == MIKASA_NCR_REG_STEST1)
         val = val & MIKASA_NCR_STEST1_WRITABLE;
     if (reg == MIKASA_NCR_REG_STEST2)
