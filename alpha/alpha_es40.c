@@ -1222,13 +1222,18 @@ if (c & SCPE_KFLAG) {
 
 static void es40_uart_update_irq (ES40_UART *uart)
 {
+uint8 bit = uart == &es40_com1 ? ES40_UART_IRQ4 : ES40_UART_IRQ3;
 t_bool asserted = (uart->mcr & ES40_UART_OUT2) &&
     ((uart->rx_ready && (uart->ier & 1)) ||
      (uart->tx_pending && (uart->ier & 2)) ||
      (uart->overrun && (uart->ier & 4)));
 
+/* The driver can drain a new request by polling IIR during the previous
+   interrupt. The 8259A input must still be asserted at INTA. */
 if (asserted && !uart->irq_level)
-    es40_pic[0].request |= uart == &es40_com1 ? ES40_UART_IRQ4 : ES40_UART_IRQ3;
+    es40_pic[0].request |= bit;
+else if (!asserted && uart->irq_level)
+    es40_pic[0].request &= ~bit;
 uart->irq_level = asserted;
 }
 
