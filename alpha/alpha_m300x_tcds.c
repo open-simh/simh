@@ -678,8 +678,10 @@ t_bool m300x_tcds_access (t_uint64 pa, uint32 *value, t_bool write)
                         esp[port].dma_pending = FALSE;
                         esp_execute (port, esp[port].pending);
                     }
-                    if ((esp[port].status & ESP_INTERRUPT) && !(tcds.cir & (CIR_PREFETCH << port)) &&
-                        (tcds.imer & ((CIR_PREFETCH << port) >> 16)))
+                    /* Clearing CIR does not acknowledge the 53C94. Its
+                       interrupt line stays asserted until ESP_INTR is read,
+                       either directly or by the ASIC prefetch. */
+                    if ((esp[port].status & ESP_INTERRUPT) && !(tcds.cir & (CIR_PREFETCH << port)))
                         esp_publish_interrupt (port);
                 }
                 tcds_update_irq ();

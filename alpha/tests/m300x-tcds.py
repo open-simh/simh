@@ -107,6 +107,11 @@ def main():
     wait_for_esp()
     read(ESP + 16, 0x81)
     read(TC_IR, 8)
+    # Acknowledge the ASIC before reading the controller interrupt.
+    # The 53C94 still asserts its line until the interrupt register is read.
+    write(CIR, 0xFFFB0400)
+    read(CIR, 0x000404F0)
+    read(TC_IR, 8)
     read(ESP + 20, 0x18)
     write(CIR, 0xFFFB0400)
     read(TC_IR, 0)
