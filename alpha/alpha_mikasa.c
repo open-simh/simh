@@ -41971,6 +41971,15 @@ if (!dmapen) {
     }
 if ((va_sext != 0) && (va_sext != VA_M_SEXT))
     return EXC_BVA;
+/* Match trans_d for the kernel direct map. PAL validates a destination
+   stack before changing mode, so use the requested access, not dtlb_cm. */
+if ((dtlb_spage & SPEN_43) && (VPN_GETSP43 (vpn) == 2)) {
+    if (acc & ~(ACC_M (MODE_K) | PTE_FOE))
+        return EXC_ACV;
+    if (pa != NULL)
+        *pa = alpha_sp43_address (va);
+    return 0;
+    }
 tlbp = dtlb_lookup (vpn);
 if (tlbp == NULL) {
     exc = mikasa_pal_find_pte_vms (va, &pte);
