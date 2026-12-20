@@ -38579,6 +38579,19 @@ while (done < len) {
         return FALSE;
     for (i = 0; i < chunk; i++)
         mikasa_write_phys_byte (pa + i, buf[done + i]);
+    /* SRM callbacks can load a second bootstrap into the reserved image
+       window. Until IMB, instruction cache misses refill from the snapshot.
+       Update only the bytes the callback actually wrote on this page. */
+    if (mikasa_boot_fetch_shadow_enabled) {
+        t_uint64 first = (pa < mikasa_boot_fetch_pa) ? mikasa_boot_fetch_pa : pa;
+        t_uint64 end = mikasa_boot_fetch_pa + mikasa_boot_fetch_size;
+
+        if (end > pa + chunk)
+            end = pa + chunk;
+        if (first < end)
+            memcpy (mikasa_boot_fetch_buf + (first - mikasa_boot_fetch_pa),
+                buf + done + (first - pa), (size_t) (end - first));
+        }
     mikasa_invalidate_boot_fetch_range (pa, chunk);
     done = done + chunk;
     }
