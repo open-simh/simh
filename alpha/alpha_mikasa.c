@@ -4465,10 +4465,11 @@ mikasa_comanche_reg[MIKASA_COMANCHE_VFP >> 5] = 0;
 mikasa_comanche_reg[MIKASA_COMANCHE_PD_LO >> 5] = 0;
 mikasa_comanche_reg[MIKASA_COMANCHE_PD_HI >> 5] = 0;
 
-/* Preserve the reset values used by the existing OpenVMS configuration. */
-if (!mikasa_full_srm_banks) {
+/* Preserve the legacy 1 GB reset value. For smaller systems a valid
+   bank with size code zero would advertise memory beyond MEMSIZE. */
+if (!mikasa_full_srm_banks && (MEMSIZE == (1u << 30))) {
     mikasa_comanche_reg[MIKASA_COMANCHE_B0_CR >> 5] =
-        MIKASA_COMANCHE_CR_VALID | (MEMSIZE >= (1u << 30) ? 0x1Eu : 0);
+        MIKASA_COMANCHE_CR_VALID | 0x1Eu;
     return;
     }
 /* 21071-CA tables 4-6 and 4-7: BAR<15:5> holds PA<33:23>;
@@ -25429,6 +25430,21 @@ sim_debug (MIKASA_DBG_PAL, &mikasa_dev, "MIKASA HWRPB not found, using default p
 return MIKASA_HWRPB_PA;
 }
 
+/* On a 32 MB machine, separate reservations at 4, 8 and 13 MB leave
+   too few aligned 4 MB ranges for the OS. Pack the staging buffer next
+   to the PFN bitmap and the restart block next to the console heap. */
+static t_bool mikasa_compact_srm_layout (void)
+{
+return mikasa_reference_boot_active && (MEMSIZE == (1u << 25));
+}
+
+static t_uint64 mikasa_sysboot_load_pa (void)
+{
+if (mikasa_compact_srm_layout ())
+    return MIKASA_APB_PFNMAP_PA + mikasa_round_page_up (mikasa_boot_pfnmap_bytes ());
+return MIKASA_SYSBOOT_LOAD_PA;
+}
+
 static t_uint64 mikasa_relocate_hwrpb_pa (t_uint64 source_pa)
 {
 t_uint64 dest_pa = MIKASA_HWRPB_PA;
@@ -25440,7 +25456,7 @@ t_uint64 i;
 /* Keep the expanded restart block and its bitmap beside the console
  * heap. The OSF bootstrap loads its contiguous KSEG kernel over the
  * historical low-memory placement, before consulting the memory map. */
-if (mikasa_full_srm_banks) {
+if (mikasa_full_srm_banks || mikasa_compact_srm_layout ()) {
     t_uint64 heap = mikasa_console_callback_pa ();
     t_uint64 bitmap = mikasa_pmr_bitmap_storage_bytes ();
 
@@ -26439,7 +26455,7 @@ else if (mikasa_boot_reserved_size != 0)
 /* The SRM read callback stages the secondary image here. Advertise the
    arena before APB copies the firmware memory descriptors into its bitmap. */
 if (mikasa_srm_bootstrap_pal)
-    mikasa_add_boot_reservation (resv, max_resv, &count, MIKASA_SYSBOOT_LOAD_PA,
+    mikasa_add_boot_reservation (resv, max_resv, &count, mikasa_sysboot_load_pa (),
         MIKASA_BOOT_RESERVED_SIZE, HWRPB_PMR_USAGE_CONSOLE, "sysboot-staging");
 if ((mikasa_apb_zero_load_pa != 0) && (mikasa_apb_zero_load_size != 0))
     mikasa_add_boot_reservation (resv, max_resv, &count,
@@ -26547,10 +26563,12 @@ if (has_bitmap) {
     t_uint64 bitmap_bytes = (pfn_count + 7) >> 3;
 
     bitmap_phys = *bitmap_pa;
+    /* SYSBOOT can replace the low identity mappings before it walks the
+       cluster bitmaps. Keep their VAs in the console window in both
+       SRM bank configurations, independent of the physical HWRPB. */
     if (map_bitmap_va)
-        bitmap_va = mikasa_full_srm_banks ?
-            MIKASA_CONSOLE_BITMAP_VA + (bitmap_phys - MIKASA_PMR_BITMAP_PA) :
-            bitmap_phys;
+        bitmap_va = MIKASA_CONSOLE_BITMAP_VA +
+            (bitmap_phys - MIKASA_PMR_BITMAP_PA);
     bitmap_sum = mikasa_fill_bitmap (bitmap_phys, pfn_count);
     *bitmap_pa = (bitmap_phys + bitmap_bytes + 7) & ~((t_uint64) 7);
     }
@@ -30265,10 +30283,9 @@ if ((callback_pa != 0) &&
     ADDR_IS_MEM (callback_pa + callback_bytes - 1))
     ok = mikasa_remap_boot_range (MIKASA_HWRPB_VA + MIKASA_HWRPB_SIZE,
         callback_pa, callback_bytes, PTE_KRE | PTE_KWE) && ok;
-if (mikasa_full_srm_banks)
-    ok = mikasa_remap_boot_range (MIKASA_CONSOLE_BITMAP_VA,
-        MIKASA_PMR_BITMAP_PA, mikasa_pmr_bitmap_storage_bytes (),
-        PTE_KRE | PTE_KWE) && ok;
+ok = mikasa_remap_boot_range (MIKASA_CONSOLE_BITMAP_VA,
+    MIKASA_PMR_BITMAP_PA, mikasa_pmr_bitmap_storage_bytes (),
+    PTE_KRE | PTE_KWE) && ok;
 if (ok) {
     t_uint64 crb_pa = mikasa_hwrpb_pa + MIKASA_CRB_OFF;
 
@@ -38728,8 +38745,8 @@ if ((dka_unit[unit].flags & UNIT_ATT) == 0) {
     }
 
 if ((addr == 0) && (count >= MIKASA_PAGE_SIZE) &&
-    ADDR_IS_MEM (MIKASA_SYSBOOT_LOAD_PA + mikasa_round_page_up (count) - 1)) {
-    start_pa = MIKASA_SYSBOOT_LOAD_PA;
+    ADDR_IS_MEM (mikasa_sysboot_load_pa () + mikasa_round_page_up (count) - 1)) {
+    start_pa = mikasa_sysboot_load_pa ();
     pa_mode = 1;
     direct_pa_mode = 1;
     }
