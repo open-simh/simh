@@ -154,6 +154,24 @@ def main():
     read(0x2604, 0x00020000)
     complete()
 
+    # Tru64 probes the supported VPD pages before using the disk. An
+    # unsupported EVPD request must not return standard INQUIRY data.
+    for page in (0, 0x80):
+        select((0x12, 1, page, 0, 0xFF, 0))
+        read(ESP + 16, 0x13)
+        complete(status=2)
+        select((3, 0, 0, 0, 18, 0))
+        read_data(0x2600, 18)
+        read(0x2600, 0x000500F0)  # ILLEGAL REQUEST
+        read(0x260C, 0x24)        # INVALID FIELD IN CDB
+        complete()
+
+    select((0x12, 0, 0, 0, 36, 0))
+    read_data(0x2600, 36)
+    read(0x2600, 0x02020000)
+    read(0x2610, 0x36325A52)  # RZ26
+    complete()
+
     # Both mode parameter headers advertise the read-only disk.
     select((0x1A, 0, 0, 0, 12, 0))
     read_data(0x2600, 12)

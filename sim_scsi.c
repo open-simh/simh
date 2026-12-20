@@ -400,34 +400,14 @@ if ((bus->lun != 0) || (uptr->flags & UNIT_DIS)) {
     bus->buf_b += 36;
 //    scsi_status (bus, STS_CHK, KEY_ILLREQ, ASC_INVCOM);
     }
+else if (data[1] & 0x01) {                              /* EVPD */
+    /* These targets implement no vital product data pages.  Returning
+       standard INQUIRY data here would advertise a malformed page list. */
+    scsi_status (bus, STS_CHK, KEY_ILLREQ, ASC_INVCDB);
+    return;
+    }
 else {
     bus->buf[bus->buf_b++] = (dev->pqual << 5) | dev->devtype;   /* device class */
-#if 0
-    if (data[0] & 0x01) {                               /* vital product data */
-
-        switch (data[2]) {                              /* page code */
-
-            case 0x00:                                  /* list of supported pages */
-                bus->buf[bus->buf_b++] = 0x00;          /* page code */
-                bus->buf[bus->buf_b++] = 0x00;          /* reserved */
-                bus->buf[bus->buf_b++] = 0x02;          /* page length */
-                bus->buf[bus->buf_b++] = 0x00;          /* page 0 is supported. */
-                bus->buf[bus->buf_b++] = 0x80;          /* page 0x80 is supported. */
-                break;
-
-            case 0x80:                                  /* unit serial # page */
-                bus->buf[bus->buf_b++] = 0x80;          /* page code */
-                bus->buf[bus->buf_b++] = 0x00;          /* reserved */
-                bus->buf[bus->buf_b++] = 4;             /* serial number length */
-                sprintf (&bus->buf[l], "%-4s", "1234");
-                l += 4;
-                break;
-
-            default:
-                sim_printf ("SCSI: Vital product data page %02x not implemented\n", data[2]);
-                }
-        }
-#endif
     if (dev->removeable)
         bus->buf[bus->buf_b++] = 0x80;                  /* removable */
     else
