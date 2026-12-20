@@ -2407,7 +2407,7 @@ static void mikasa_set_boot_env (uint32 target, uint32 osflags);
 static void mikasa_set_boot_root_osflags (uint32 root, uint32 osflags);
 static t_uint64 mikasa_callback_status (t_uint64 status, t_uint64 count);
 static const char *mikasa_get_env_value (uint32 env);
-static void mikasa_copy_env_value (const char *value);
+static void mikasa_copy_env_value (uint32 env);
 static uint32 mikasa_boot_target (CONST char *bootdev);
 static void mikasa_clear_io_channels (void);
 static int32 mikasa_parse_io_unit (const char *devstr);
@@ -2517,7 +2517,9 @@ static t_bool mikasa_srm_has_booted_file;
 static char mikasa_boot_file[64] = "SYS0.SYSCOMMON.SYSEXE.SYSBOOT.EXE";
 static char mikasa_boot_reset[] = "OFF";
 static char mikasa_enable_audit[] = "ON";
-static char mikasa_language[] = "36";
+/* SRM stores these selectors as little-endian longwords in the EV table. */
+static char mikasa_language[4] = { 0x36 };         /* US English */
+static char mikasa_char_set[4];
 static char mikasa_tty_dev[] = "0";
 /* Each open channel holds a DKA target number plus one. Zero is free. */
 static uint32 mikasa_io_channel[MIKASA_IO_CHANNELS];
@@ -30940,6 +30942,9 @@ static void mikasa_set_boot_env (uint32 target, uint32 osflags)
 mikasa_boot_disk = target;
 mikasa_srm_has_boot_file = FALSE;
 mikasa_srm_has_booted_file = FALSE;
+memset (mikasa_language, 0, sizeof (mikasa_language));
+mikasa_language[0] = 0x36;
+memset (mikasa_char_set, 0, sizeof (mikasa_char_set));
 snprintf (mikasa_booted_dev, sizeof (mikasa_booted_dev),
     "SCSI 0 %u 0 %u %u 0 0", MIKASA_SCSI_SLOT, target,
     target * MIKASA_DKA_UNIT_STRIDE);
@@ -31038,7 +31043,8 @@ for (slot = first; end - slot >= 16; slot += 16) {
     key = ReadPQ (pa);
     if (key != HWRPB_CRB_K_BOOTED_DEV && key != HWRPB_CRB_K_BOOT_OSFLAGS &&
         key != HWRPB_CRB_K_BOOTED_OSFLAGS && key != HWRPB_CRB_K_BOOT_FILE &&
-        key != HWRPB_CRB_K_BOOTED_FILE)
+        key != HWRPB_CRB_K_BOOTED_FILE && key != HWRPB_CRB_K_LANGUAGE &&
+        key != HWRPB_CRB_K_CHAR_SET)
         continue;
     if (!mikasa_srm_boot_ram (slot, &pa))
         return;
@@ -31054,7 +31060,12 @@ for (slot = first; end - slot >= 16; slot += 16) {
         value[i] = (char) ReadPB (pa);
         }
     value[size] = 0;
-    if (key == HWRPB_CRB_K_BOOTED_DEV) {
+    if (key == HWRPB_CRB_K_LANGUAGE || key == HWRPB_CRB_K_CHAR_SET) {
+        if (size == sizeof (mikasa_language))
+            memcpy (key == HWRPB_CRB_K_LANGUAGE ? mikasa_language : mikasa_char_set,
+                value, size);
+        }
+    else if (key == HWRPB_CRB_K_BOOTED_DEV) {
         strcpy (mikasa_booted_dev, value);
         mikasa_boot_disk = (uint32) mikasa_parse_io_unit (value);
         sim_debug (MIKASA_DBG_BOOT, &mikasa_dev,
@@ -31119,6 +31130,8 @@ switch (env) {
         return mikasa_enable_audit;
 
     case HWRPB_CRB_K_CHAR_SET:
+        return mikasa_char_set;
+
     case HWRPB_CRB_K_LANGUAGE:
         return mikasa_language;
 
@@ -31130,17 +31143,28 @@ switch (env) {
         }
 }
 
-static void mikasa_copy_env_value (const char *value)
+static void mikasa_copy_env_value (uint32 env)
 {
+const char *value = mikasa_get_env_value (env);
+t_bool binary = env == HWRPB_CRB_K_LANGUAGE || env == HWRPB_CRB_K_CHAR_SET;
 t_uint64 len;
 t_uint64 max;
 
+if (mikasa_apb_trace_count < 512) {
+    if (binary)
+        sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
+            "MIKASA GET_ENV key=%u -> %02X\n", env, (uint8) value[0]);
+    else
+        sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
+            "MIKASA GET_ENV key=%u -> \"%s\"\n", env, value ? value : "(null)");
+    mikasa_apb_trace_count++;
+    }
 if (value == NULL) {
     R[0] = mikasa_callback_status (HWRPB_CRB_STS_UNRECOGNIZED, 0);
     return;
     }
 
-len = (t_uint64) strlen (value);
+len = binary ? sizeof (mikasa_language) : strlen (value);
 max = R[19];
 if (len > max) {
     if (!mikasa_write_io_buffer (R[18], (const uint8 *) value, (uint32) max)) {
@@ -31156,7 +31180,7 @@ if ((len != 0) &&
     R[0] = mikasa_callback_status (HWRPB_CRB_STS_UNRECOGNIZED, 0);
     return;
     }
-if (len < max) {
+if (!binary && len < max) {
     uint8 nul = 0;
 
     if (!mikasa_write_io_buffer ((R[18] + len) & M64, &nul, 1)) {
@@ -39326,14 +39350,7 @@ switch (fnc) {
 
     case HWRPB_CRB_K_GET_ENV:
         mikasa_getenv_count++;
-        if (mikasa_apb_trace_count < 512) {
-            const char *ev = mikasa_get_env_value ((uint32) R[17]);
-            sim_debug (MIKASA_DBG_PAL, &mikasa_dev,
-                "MIKASA GET_ENV key=%u -> \"%s\"\n", (uint32) R[17],
-                ev ? ev : "(null)");
-            mikasa_apb_trace_count++;
-            }
-        mikasa_copy_env_value (mikasa_get_env_value ((uint32) R[17]));
+        mikasa_copy_env_value ((uint32) R[17]);
         break;
 
     case HWRPB_CRB_K_SET_ENV:
