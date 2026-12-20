@@ -15,6 +15,14 @@ def main():
         check_clock(simulator, model, base)
 
 
+def expected_calendar(stamp, mode):
+    tm = time.gmtime(stamp) if mode == "OSF" else time.localtime(stamp)
+    fields = (tm.tm_sec, tm.tm_min, tm.tm_hour, tm.tm_mday, tm.tm_mon)
+    if mode == "OSF":
+        return (*fields, (tm.tm_year - 1952) % 100)
+    return tuple(int(f"{n:02}", 16) for n in (*fields, tm.tm_year % 100))
+
+
 def check_clock(simulator, model, base):
     start = [
         "set on", "on error exit 1", "on step ignore",
@@ -39,6 +47,19 @@ def check_clock(simulator, model, base):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         path = root / "clock.nvr"
+        # Only a new battery takes its calendar format from the simulator.
+        for mode in ("OSF", "LOCAL"):
+            before = int(time.time())
+            run(root, [f"set m300x rtc={mode}", "attach m300x-nvr new.nvr"])
+            after = int(time.time())
+            new = root / "new.nvr"
+            image = new.read_bytes()
+            new.unlink()
+            assert image[11] == (6 if mode == "OSF" else 2)
+            calendar = tuple(image[i] for i in (0, 2, 4, 7, 8, 9))
+
+            assert any(calendar == expected_calendar(t, mode) for t in range(before, after + 2)), calendar
+
         commands = ["attach m300x-nvr clock.nvr"]
         for reg, value in enumerate((0x55, 0xAA, 0x33, 0x0F), 0x1E):
             commands += read(reg, value)

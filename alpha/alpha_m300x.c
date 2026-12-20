@@ -113,6 +113,24 @@ t_uint64 m300x_pcc_step = 0;
 static t_bool m300x_rt = FALSE;
 static time_t rt_last_sec;
 static t_bool rtc_initialized;
+static t_bool m300x_rtc_osf;
+
+static t_stat m300x_set_rtc (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+if (cptr && !strcmp (cptr, "OSF"))
+    m300x_rtc_osf = TRUE;
+else if (cptr && !strcmp (cptr, "LOCAL"))
+    m300x_rtc_osf = FALSE;
+else
+    return SCPE_ARG;
+return SCPE_OK;
+}
+
+static t_stat m300x_show_rtc (FILE *stream, UNIT *uptr, int32 val, CONST void *desc)
+{
+fprintf (stream, "RTC=%s", m300x_rtc_osf ? "OSF" : "LOCAL");
+return SCPE_OK;
+}
 
 static uint8 rtc_encode (int value)
 {
@@ -133,7 +151,7 @@ rtc[4] = (rtc[RTC_CSRB] & RTC_24H) ? rtc_encode (tm->tm_hour) :
 rtc[6] = rtc_encode (tm->tm_wday + 1);
 rtc[7] = rtc_encode (tm->tm_mday);
 rtc[8] = rtc_encode (tm->tm_mon + 1);
-rtc[9] = rtc_encode (tm->tm_year % 100);
+rtc[9] = rtc_encode ((tm->tm_year + 100 - (m300x_rtc_osf ? 52 : 0)) % 100);
 }
 
 static void rtc_advance_calendar (t_uint64 elapsed)
@@ -270,7 +288,10 @@ uint32 hz = rtc_periodic_hz ();
 
 if (!rtc_initialized) {
     time_t now = time (NULL);
-    const struct tm *tm = localtime (&now);
+    const struct tm *tm = m300x_rtc_osf ? gmtime (&now) : localtime (&now);
+    /* Seed only a fresh battery. Saved calendars retain the guest's format. */
+    if (m300x_rtc_osf)
+        rtc[RTC_CSRB] |= RTC_BINARY;
     if (tm)
         rtc_set_calendar (tm);
     rtc_initialized = TRUE;
@@ -1804,6 +1825,8 @@ static REG m300x_reg[] = {
     };
 
 static MTAB m300x_mod[] = {
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, "RTC", "RTC",
+      m300x_set_rtc, m300x_show_rtc, NULL, "Initialize a new clock with LOCAL time or OSF UTC with a 1952 year base" },
     { MTAB_XTD | MTAB_VDV, 1, NULL, "DISPLAY", m300x_set_display, NULL, NULL, "open the workstation display window" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NODISPLAY", m300x_set_display, NULL, NULL, "close the workstation display window" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 1, NULL, "HXROM", m400_set_hxrom, NULL, NULL,
