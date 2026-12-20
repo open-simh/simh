@@ -159,6 +159,7 @@ static ES40_PIC es40_pic[2];
 static uint8 es40_wss_irq;
 static uint16 es40_kbc_level;
 static t_bool es40_tga;
+static t_bool es40_tga_dma_pa (uint32 addr, t_uint64 *pa);
 
 void es40_kbc_irq (uint32 irq, t_bool asserted)
 {
@@ -350,7 +351,8 @@ sim_cancel (&es40_units[1]);
 memset (es40_pic, 0, sizeof (es40_pic));
 es40_wss_irq = 0;
 es40_kbc_level = 0;
-tga_reset (&es40_units[2], es40_tga && cpu_model == ALPHA_PLATFORM_ES40);
+tga_reset (&es40_units[2], es40_tga && cpu_model == ALPHA_PLATFORM_ES40 ?
+    es40_tga_dma_pa : NULL, NULL);
 if (cpu_model == ALPHA_PLATFORM_ES40 && es40_tga)
     alpha_kbc_reset ();
 if (cpu_model == ALPHA_PLATFORM_ES40)
@@ -898,7 +900,7 @@ for (i = 0; i < 4; i++) {
 return FALSE;
 }
 
-t_bool es40_tga_dma_pa (uint32 addr, t_uint64 *pa)
+static t_bool es40_tga_dma_pa (uint32 addr, t_uint64 *pa)
 {
 return es40_tga && !(es40_pci_reset & 0x20) && es40_pci_dma_pa (0, addr, pa);
 }
@@ -1420,7 +1422,7 @@ uint8 byte;
 pa = es40_pio_address (pa);
 if (es40_tga && !(es40_pci_reset & 0x20)) {
     if (pa - ES40_PCI0_MEM < 0x100000000ULL &&
-        tga_access ((uint32)pa, length, value, FALSE))
+        tga_access ((uint32)pa, 1u << length, value, FALSE))
         return TRUE;
     if (length == L_BYTE && (pa == ES40_ISA_IO + 0x60 || pa == ES40_ISA_IO + 0x64)) {
         *value = alpha_kbc_read ((uint32)(pa - ES40_ISA_IO));
@@ -1557,7 +1559,7 @@ ES40_UART *uart;
 pa = es40_pio_address (pa);
 if (es40_tga && !(es40_pci_reset & 0x20)) {
     if (pa - ES40_PCI0_MEM < 0x100000000ULL &&
-        tga_access ((uint32)pa, length, &value, TRUE))
+        tga_access ((uint32)pa, 1u << length, &value, TRUE))
         return TRUE;
     if (length == L_BYTE && (pa == ES40_ISA_IO + 0x60 || pa == ES40_ISA_IO + 0x64)) {
         alpha_kbc_write ((uint32)(pa - ES40_ISA_IO), (uint8)value);
@@ -1634,7 +1636,7 @@ if (es40_pchip_address (pa, &hose, &index)) {
         /* Each SPRST write toggles the PCI bus reset signal (section 8.7). */
         es40_pci_reset ^= 0x20u << hose;
         if (hose == 0 && es40_tga)
-            tga_reset (&es40_units[2], !(es40_pci_reset & 0x20));
+            tga_reset (&es40_units[2], (es40_pci_reset & 0x20) ? NULL : es40_tga_dma_pa, NULL);
         if (hose == 1 && (es40_pci_reset & 0x40)) {
             alpha_tulip_reset (ES40_TULIP_IRQ);
             return alpha_ncr_reset (32) == SCPE_OK;
@@ -1700,7 +1702,8 @@ static t_stat es40_set_tga (UNIT *uptr, int32 enable, CONST char *cptr, void *de
 if (cptr && *cptr)
     return SCPE_ARG;
 es40_tga = enable != 0;
-tga_reset (&es40_units[2], es40_tga && cpu_model == ALPHA_PLATFORM_ES40);
+tga_reset (&es40_units[2], es40_tga && cpu_model == ALPHA_PLATFORM_ES40 ?
+    es40_tga_dma_pa : NULL, NULL);
 if (cpu_model == ALPHA_PLATFORM_ES40)
     alpha_kbc_reset ();
 return SCPE_OK;

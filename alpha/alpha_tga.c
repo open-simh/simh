@@ -6,11 +6,15 @@
 #include "alpha_tga.h"
 #include "sim_video.h"
 
-extern DEVICE es40_dev;
 #define TGA_BAR_MASK 0xF8000000u
 #define TGA_VRAM_SIZE 0x200000u
 #define TGA_ISR  (0x7C / 4)
 
+static UNIT *owner;
+static uint32 platform;
+static DEVICE *display_dev;
+static TGA_DMA_PA dma_pa;
+static TGA_IRQ irq_line;
 static uint32 cfg[64], reg[128];
 static uint8 vram[TGA_VRAM_SIZE];
 static VID_DISPLAY *screen;
@@ -140,7 +144,7 @@ if (to_pci) {
             if (j < 4 && !(mask & 15))
                 continue;
             if (mask & (1u << j)) {
-                if (!es40_tga_dma_pa (bus, &pa))
+                if (!dma_pa (bus, &pa))
                     return;
                 WritePB (pa, VRAM (addr + 8 * i + j - shift) & lane (REG (0x80), j));
                 }
@@ -155,7 +159,7 @@ else {
         for (j = 0; j < 4; ++j) {
             uint32 src = i * 4 + j - shift;
             if ((mask & (1u << j)) && src < count * 4) {
-                if (!es40_tga_dma_pa (bus + src, &pa))
+                if (!dma_pa (bus + src, &pa))
                     return;
                 pixel (addr + i * 4 + j, (uint8)ReadPB (pa));
                 }
@@ -206,6 +210,20 @@ switch (mode) {
 REG (0x2C) = persistent;
 }
 
+/* The 64 x 64 cursor uses a ten-bit address counter. Its upper two
+   bits are loaded and read back through command register 3. */
+static uint32 bt485_cursor_address (uint32 *low)
+{
+uint32 address = *low & 255;
+
+if (dac[10] & 4) {
+    address |= (dac[10] & 3) << 8;
+    dac[10] = (dac[10] & ~3u) | (((address + 1) >> 8) & 3);
+    }
+*low = (address + 1) & 255;
+return address;
+}
+
 static void bt485_write (uint32 idx, uint8 value)
 {
 idx &= 15;
@@ -229,12 +247,8 @@ switch (idx) {
         rd = value;
         component = 0;
         break;
-    case 10:
-        if ((dac[6] & 0x80) && wr == 1)
-            wr |= (value & 3) << 8;
-        break;
     case 11:
-        cursor[((dac[10] & 3) << 8) | (wr++ & 255)] = value;
+        cursor[bt485_cursor_address (&wr)] = value;
         break;
     }
 dirty = TRUE;
@@ -259,7 +273,7 @@ switch (idx) {
         if (!(dac[6] & 0x80) || wr != 1)
             v = 0x40;
         break;
-    case 11: v = cursor[((dac[10] & 3) << 8) | (rd++ & 255)]; break;
+    case 11: v = cursor[bt485_cursor_address (&rd)]; break;
     }
 return (uint32)v << 16;
 }
@@ -327,10 +341,10 @@ if (screen && (width != w || height != lines)) {
 if (!screen) {
     if (!active)
         return;
-    if (vid_open_window (&screen, &es40_dev, "DEC ZLXp-E1", w, lines,
+    if (vid_open_window (&screen, display_dev, "DEC ZLXp-E1", w, lines,
         SIM_VID_INPUTCAPTURED) != SCPE_OK) {
         failed = TRUE;
-        sim_messagef (SCPE_NOFNC, "ES40: cannot open TGA display\n");
+        sim_messagef (SCPE_NOFNC, "%s: cannot open TGA display\n", display_dev->name);
         return;
         }
     width = w;
@@ -353,9 +367,23 @@ vid_draw_window (screen, 0, 0, width, height, pixels);
 vid_refresh_window (screen);
 }
 
-void tga_reset (UNIT *uptr, t_bool enabled)
+void tga_reset (UNIT *uptr, TGA_DMA_PA translate, TGA_IRQ irq)
 {
-sim_cancel (uptr);
+/* Both platforms can be reset in the same pass. Only the active board
+   owns the display and the vertical retrace event. */
+if (!translate && owner != uptr)
+    return;
+if (owner)
+    sim_cancel (owner);
+if (irq_line)
+    irq_line (FALSE);
+if (translate && owner != uptr)
+    memset (vram, 0, sizeof (vram));
+owner = translate ? uptr : NULL;
+platform = cpu_model;
+display_dev = owner ? find_dev_from_unit (owner) : NULL;
+dma_pa = translate;
+irq_line = irq;
 if (screen) {
     vid_close_window (screen);
     screen = NULL;
@@ -389,7 +417,7 @@ dac[10] = 4;                          /* 64 x 64 cursor */
 wr = rd = component = 0;
 failed = FALSE;
 dirty = TRUE;
-if (enabled)
+if (owner)
     sim_activate_after (uptr, 16667);
 }
 
@@ -400,12 +428,14 @@ return (reg[TGA_ISR] & (reg[TGA_ISR] >> 16) & 0x13) != 0;
 
 t_stat tga_service (UNIT *uptr)
 {
-if (cpu_model != ALPHA_PLATFORM_ES40)
+if (uptr != owner || cpu_model != platform)
     return SCPE_OK;
 reg[TGA_ISR] |= 1;
+if (irq_line)
+    irq_line (tga_irq ());
 refresh ();
 if (screen)
-    alpha_kbc_poll (&es40_dev);
+    alpha_kbc_poll (display_dev);
 return sim_activate_after (uptr, 16667);
 }
 
@@ -482,21 +512,25 @@ if (write) {
     if (idx == 0x4C / 4)
         line_span (data);
     if (idx >= 0x64 / 4 && idx <= 0x74 / 4) dirty = TRUE;
-    if (idx == TGA_ISR)
+    if (idx == TGA_ISR) {
         reg[idx] = (data & 0x130000) | (reg[idx] & ~data & 0x13);
+        if (irq_line)
+            irq_line (tga_irq ());
+        }
     else
         reg[idx] = data;
     }
 return reg[idx];
 }
 
-t_bool tga_access (uint32 addr, uint32 length, t_uint64 *value, t_bool write)
+t_bool tga_access (uint32 addr, uint32 bytes, t_uint64 *value, t_bool write)
 {
 uint32 offset = addr & 0x3FFFFF;
-uint32 i, bytes = 1u << length;
+uint32 i;
 t_uint64 data = 0;
 
-if (!(cfg[1] & 2) || (addr & TGA_BAR_MASK) != (cfg[4] & TGA_BAR_MASK))
+if (!owner || cpu_model != platform || !(cfg[1] & 2) ||
+    (addr & TGA_BAR_MASK) != (cfg[4] & TGA_BAR_MASK))
     return FALSE;
 if (offset < 0x100000)
     data = 0;                         /* No option ROM */

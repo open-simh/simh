@@ -24,6 +24,7 @@
 #include "alpha_mikasa_eth.h"
 #include "alpha_mikasa_eisa.h"
 #include "alpha_cirrus.h"
+#include "alpha_tga.h"
 #include "alpha_mikasa_keyboard.h"
 #include "alpha_mikasa_mouse.h"
 #include "alpha_wss.h"
@@ -859,6 +860,8 @@ return enabled != 0;
 /* SRM reports the EISA bridge as virtual slot 2; config cycles use IDSEL 7. */
 #define MIKASA_PCI_SLOT_PCEB        7
 #define MIKASA_PCI_SLOT_TULIP       11
+#define MIKASA_PCI_SLOT_TGA         12
+#define MIKASA_TGA_INTBIT           (1u << 4)   /* PCI slot 12, INTA */
 #define MIKASA_PCI_CFG_DWORDS       64
 #define MIKASA_VGA_LEGACY_BASE      0x000A0000u
 #define MIKASA_VGA_LEGACY_SIZE      0x00020000u
@@ -2740,7 +2743,7 @@ static uint8 mikasa_vga_seq_index = 0;
 static uint8 mikasa_vga_gfx_index = 0;
 static uint8 mikasa_vga_attr_index = 0;
 static t_bool mikasa_vga_attr_addr = TRUE;
-static enum { VGA_OFF, VGA_PCI, VGA_GD5422 } mikasa_vga_model = VGA_PCI;
+static enum { VGA_OFF, VGA_PCI, VGA_GD5422, VGA_TGA } mikasa_vga_model = VGA_PCI;
 static uint32 mikasa_ncr_script_trace_count = 0;
 static uint32 mikasa_ncr_disc_pass = 0;
 static t_bool mikasa_ncr_disc_pass_armed = FALSE;
@@ -2774,11 +2777,13 @@ static t_stat mikasa_uart_tx_svc (UNIT *uptr);
 static UNIT mikasa_units[] = {
     { UDATA (&mikasa_svc, UNIT_IDLE, 0) },
     { UDATA (&mikasa_ncr_script_svc, 0, 0) },
-    { UDATA (&mikasa_uart_tx_svc, 0, 0) }
+    { UDATA (&mikasa_uart_tx_svc, 0, 0) },
+    { UDATA (&tga_service, 0, 0) }
     };
 #define mikasa_unit mikasa_units[0]
 #define mikasa_script_unit mikasa_units[1]
 #define mikasa_uart_tx_unit mikasa_units[2]
+#define mikasa_tga_unit mikasa_units[3]
 static t_bool mikasa_ncr_resume_carry;
 
 DIB mikasa_dib = {
@@ -2895,7 +2900,7 @@ return SCPE_OK;
 
 static t_stat mikasa_show_vga (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 {
-static const char * const models[] = { "DISABLED", "ENABLED", "CIRRUS5422" };
+static const char * const models[] = { "DISABLED", "ENABLED", "CIRRUS5422", "TGA" };
 fprintf (st, "VGA=%s", models[mikasa_vga_model]);
 return SCPE_OK;
 }
@@ -2927,7 +2932,7 @@ MTAB mikasa_mod[] = {
       "Load or create the 8 KiB Mikasa EISA configuration memory" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR|MTAB_NC, 0, "VGA", "VGA",
       &mikasa_set_vga, &mikasa_show_vga, NULL,
-      "Select PCI probe (ENABLED), on-board CIRRUS5422 or DISABLED" },
+      "Select PCI probe (ENABLED), CIRRUS5422, PCI TGA or DISABLED" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR|MTAB_NC, 0, NULL, "VGAROM",
       &cirrus_set_rom, NULL, NULL, "Load the Cirrus ISA video BIOS at C0000" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR|MTAB_NC, 0, "HALT", "HALT",
@@ -2938,7 +2943,7 @@ MTAB mikasa_mod[] = {
 
 DEVICE mikasa_dev = {
     "MIKASA", mikasa_units, mikasa_reg, mikasa_mod,
-    3, 16, 32, 1, 16, 8,
+    4, 16, 32, 1, 16, 8,
     NULL, NULL, &mikasa_reset,
     NULL, NULL, NULL, &mikasa_dib,
     DEV_DIB|DEV_DEBUG, 0, mikasa_debug
@@ -3559,24 +3564,48 @@ sim_debug (MIKASA_DBG_RTC, &mikasa_dev,
 return SCPE_OK;
 }
 
+static void mikasa_tga_irq (t_bool asserted)
+{
+if (asserted == ((mikasa_irq_summary & MIKASA_TGA_INTBIT) != 0))
+    return;
+if (asserted)
+    mikasa_irq_summary |= MIKASA_TGA_INTBIT;
+else
+    mikasa_irq_summary &= ~MIKASA_TGA_INTBIT;
+mikasa_irq_update ();
+}
+
+static void mikasa_tga_reset (void)
+{
+t_bool enabled = cpu_model == ALPHA_PLATFORM_MIKASA && mikasa_vga_model == VGA_TGA;
+
+tga_reset (&mikasa_tga_unit, enabled ? mikasa_pci_dma_addr_to_pa : NULL,
+    enabled ? mikasa_tga_irq : NULL);
+}
+
 t_stat mikasa_set_vga (UNIT *uptr, int32 val, CONST char *cptr, void *desc)
 {
+uint32 model;
+
 if ((cptr == NULL) || (*cptr == 0))
     return SCPE_ARG;
-if (sim_strcasecmp (cptr, "CIRRUS5422") == 0) {
-    if (mikasa_vga_model != VGA_GD5422)
-        cirrus_reset ();
-    mikasa_vga_model = VGA_GD5422;
-    }
-else if (sim_strcasecmp (cptr, "ENABLED") == 0 ||
-         sim_strcasecmp (cptr, "DISABLED") == 0) {
-    if (mikasa_vga_model == VGA_GD5422)
-        cirrus_reset ();
-    mikasa_vga_model = sim_strcasecmp (cptr, "ENABLED") == 0 ? VGA_PCI : VGA_OFF;
-    }
+if (sim_strcasecmp (cptr, "CIRRUS5422") == 0)
+    model = VGA_GD5422;
+else if (sim_strcasecmp (cptr, "TGA") == 0)
+    model = VGA_TGA;
+else if (sim_strcasecmp (cptr, "ENABLED") == 0)
+    model = VGA_PCI;
+else if (sim_strcasecmp (cptr, "DISABLED") == 0)
+    model = VGA_OFF;
 else
     return sim_messagef (SCPE_ARG,
-        "MIKASA: VGA must be CIRRUS5422, ENABLED or DISABLED\n");
+        "MIKASA: VGA must be CIRRUS5422, TGA, ENABLED or DISABLED\n");
+if (model == mikasa_vga_model)
+    return SCPE_OK;
+if (model == VGA_GD5422 || mikasa_vga_model == VGA_GD5422)
+    cirrus_reset ();
+mikasa_vga_model = model;
+mikasa_tga_reset ();
 return SCPE_OK;
 }
 
@@ -9367,6 +9396,8 @@ uint32 func = (cfg >> 8) & 7;
 uint32 reg = cfg & 0xFC;
 uint32 val = 0xFFFFFFFFu;
 
+if (bus == 0 && slot == MIKASA_PCI_SLOT_TGA && func == 0 && mikasa_vga_model == VGA_TGA)
+    return (uint32)tga_config_read (reg, L_LONG);
 if ((bus == 0) && (slot == MIKASA_PCI_SLOT_VGA)) {
     if (mikasa_vga_model != VGA_PCI)
         return val;
@@ -9410,6 +9441,10 @@ uint32 slot = (cfg >> 11) & 0x1F;
 uint32 func = (cfg >> 8) & 7;
 uint32 reg = cfg & 0xFC;
 
+if (bus == 0 && slot == MIKASA_PCI_SLOT_TGA && func == 0 && mikasa_vga_model == VGA_TGA) {
+    tga_config_write (reg, val, L_LONG);
+    return;
+    }
 if ((bus == 0) && (slot == MIKASA_PCI_SLOT_VGA)) {
     if (mikasa_vga_model != VGA_PCI)
         return;
@@ -9457,6 +9492,8 @@ static t_bool mikasa_pci_conf_present (uint32 cfg)
 if ((cfg >> 16) != 0 || ((cfg >> 8) & 7) != 0)
     return FALSE;
 switch ((cfg >> 11) & 0x1F) {
+    case MIKASA_PCI_SLOT_TGA:
+        return mikasa_vga_model == VGA_TGA;
     case MIKASA_PCI_SLOT_VGA:
         return mikasa_vga_model == VGA_PCI;
     case MIKASA_PCI_SLOT_PCEB:
@@ -10089,7 +10126,8 @@ if (wss_io_read (port, &val))
     return val;
 if (mikasa_tulip_io_read (port, &val))
     return val;
-if (mikasa_vga_model != VGA_OFF && mikasa_vga_io_port (port))
+if ((mikasa_vga_model == VGA_PCI || mikasa_vga_model == VGA_GD5422) &&
+    mikasa_vga_io_port (port))
     return mikasa_vga_model == VGA_GD5422 ? cirrus_io_read (port) : mikasa_vga_io_read (port);
 if ((port >= MIKASA_ISA_DMA1) && (port < (MIKASA_ISA_DMA1 + 0x10)))
     return mikasa_dma1_reg[port - MIKASA_ISA_DMA1];
@@ -10154,7 +10192,8 @@ if (wss_io_write (port, val))
     return;
 if (mikasa_tulip_io_write (port, val))
     return;
-if (mikasa_vga_model != VGA_OFF && mikasa_vga_io_port (port)) {
+if ((mikasa_vga_model == VGA_PCI || mikasa_vga_model == VGA_GD5422) &&
+    mikasa_vga_io_port (port)) {
     if (mikasa_vga_model == VGA_GD5422)
         cirrus_io_write (port, val);
     else
@@ -10326,6 +10365,11 @@ uint32 mode = (uint32) ((off >> 3) & 3);
 uint32 reg;
 uint32 val;
 
+if (mikasa_vga_model == VGA_TGA) {
+    t_uint64 data = 0;
+    if (tga_access (addr, mode + 1, &data, FALSE))
+        return data << (8 * (lnt == L_BYTE ? 0 : (addr & 3)));
+    }
 if (mikasa_vga_model == VGA_GD5422 && cirrus_rom_mapped (addr)) {
     uint32 lane = lnt == L_BYTE ? 0 : (addr & 3);
     return cirrus_rom_read (addr, mode + 1) << (8 * lane);
@@ -10400,6 +10444,11 @@ uint32 mode = (uint32) ((off >> 3) & 3);
 uint32 reg;
 uint32 data;
 
+if (mikasa_vga_model == VGA_TGA) {
+    t_uint64 pixels = val >> (8 * (lnt == L_BYTE ? 0 : (addr & 3)));
+    if (tga_access (addr, mode + 1, &pixels, TRUE))
+        return;
+    }
 if (mikasa_vga_model == VGA_GD5422 && cirrus_rom_mapped (addr))
     return;
 if (mikasa_vga_model == VGA_GD5422 && cirrus_vram_offset (addr, &reg)) {
@@ -10479,6 +10528,11 @@ static t_uint64 mikasa_pci_dense_mem_read (t_uint64 pa, uint32 lnt)
 uint32 addr = (uint32) (pa - MIKASA_APECS_PCI_DENSE);
 uint32 reg;
 
+if (mikasa_vga_model == VGA_TGA) {
+    t_uint64 data = 0;
+    if (tga_access (addr, 1u << lnt, &data, FALSE))
+        return data;
+    }
 if (mikasa_vga_model == VGA_GD5422 && cirrus_rom_mapped (addr))
     return cirrus_rom_read (addr, 1u << lnt);
 if (mikasa_vga_model == VGA_GD5422 && cirrus_vram_offset (addr, &reg))
@@ -10500,6 +10554,8 @@ static void mikasa_pci_dense_mem_write (t_uint64 pa, t_uint64 val,
 uint32 addr = (uint32) (pa - MIKASA_APECS_PCI_DENSE);
 uint32 reg;
 
+if (mikasa_vga_model == VGA_TGA && tga_access (addr, 1u << lnt, &val, TRUE))
+    return;
 if (mikasa_vga_model == VGA_GD5422 && cirrus_rom_mapped (addr))
     return;
 if (mikasa_vga_model == VGA_GD5422 && cirrus_vram_offset (addr, &reg)) {
@@ -47851,6 +47907,7 @@ mikasa_tulip_cfg[0x10 >> 2] = 0x00000001u;
 mikasa_tulip_cfg[0x3C >> 2] = 0x00000100u | MIKASA_TULIP_IRQ;
 mikasa_tulip_init_srom ();
 mikasa_tulip_reset_regs ();
+mikasa_tga_reset ();
 if (mikasa_vga_model == VGA_GD5422)
     cirrus_reset ();
 memset (mikasa_vga_cfg, 0, sizeof (mikasa_vga_cfg));

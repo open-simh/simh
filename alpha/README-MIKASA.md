@@ -51,6 +51,27 @@ Additional targets are DKA100 through DKA600 in steps of 100. ID 7 is
 reserved for the controller. For example, `ATTACH -R DKA600 archive.img`
 attaches an existing image read-only at target 6.
 
+## Local PCI graphics
+
+With a video-enabled build, select the DEC ZLXp-E1 (DECchip 21030, 2 MB,
+8 planes) after selecting the processor and before `BOOT CPU`.
+
+```
+set mikasa vga=tga
+show mikasa vga
+```
+
+The board occupies PCI slot 12. Keep the SRM console on the terminal.
+The guest graphics driver controls the SDL display. The TGA does not use
+the Cirrus video BIOS. Select `VGA=CIRRUS5422` for the on-board adapter,
+`VGA=ENABLED` for the default PCI VGA probe, or `VGA=DISABLED` for neither.
+
+On OpenVMS AXP V6.1-1H2, check `SYS$MANAGER:DECW$SERVER_0_ERROR.LOG`
+if the display stays blank while `GYA0` is online. If the framebuffer
+mapping fails with `VASFULL`, check the guest's `VIRTUALPAGECNT` setting.
+On a 128 MB test system, raising it from 270336 to 524288 pagelets and
+rebooting allowed the X server to start.
+
 ## OpenVMS installation media
 
 Set DKA100 to an RRD42 CD-ROM and attach the installation image read-only
