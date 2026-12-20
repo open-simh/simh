@@ -7248,6 +7248,7 @@ MIKASA_NCR_SCRIPT_STATE state;
 uint32 sp = 0;
 uint32 i;
 t_bool seen_move = FALSE;
+t_bool selecting = FALSE;
 
 memset (scan, 0, sizeof (*scan));
 mikasa_ncr_dma_list_init (&scan->moves);
@@ -7262,10 +7263,21 @@ for (i = 0; i < MIKASA_NCR_SCRIPT_SCAN_INSNS; i++) {
     uint32 arg;
     uint32 next;
     uint32 group;
+    t_bool wait_phase;
 
     if (!mikasa_ncr_fetch_script (dsp, &op, &arg, state.side_effects))
         return FALSE;
-    if ((op & MIKASA_NCR_TC_GROUP_MASK) == MIKASA_NCR_SCR_SEL_ABS) {
+    group = op & MIKASA_NCR_TC_GROUP_MASK;
+    wait_phase = (op & 0xC0000000u) == MIKASA_NCR_TC_JUMP &&
+        (op & MIKASA_NCR_TC_WAIT);
+    /* Once arbitration succeeds the 53C810 executes independent SCRIPTS
+       instructions during selection. On timeout DSP already points past
+       the instruction waiting for the target, but no transfer took place. */
+    if (selecting && (wait_phase || group == MIKASA_NCR_SCR_SEL_ABS ||
+        group == MIKASA_NCR_SCR_WAIT_DISC || group == MIKASA_NCR_SCR_WAIT_RESEL ||
+        (op & MIKASA_NCR_BM_TYPE_MASK) == MIKASA_NCR_BM_TYPE))
+        return TRUE;
+    if (group == MIKASA_NCR_SCR_SEL_ABS) {
         uint32 sel = (op >> 16) & 0x0Fu;
         t_bool table = FALSE;
 
@@ -7284,8 +7296,11 @@ for (i = 0; i < MIKASA_NCR_SCRIPT_SCAN_INSNS; i++) {
         scan->target = table ? ((sel >> 16) & MIKASA_NCR_SDID_WRITABLE) :
             (sel & MIKASA_NCR_SDID_WRITABLE);
         scan->selected = TRUE;
-        if (stop_on_select)
-            return TRUE;
+        if (stop_on_select) {
+            if (!side_effects || mikasa_ncr_target_present (scan->target))
+                return TRUE;
+            selecting = TRUE;
+            }
         }
     if (((op & MIKASA_NCR_BM_TYPE_MASK) == MIKASA_NCR_BM_TYPE) &&
         (phase != MIKASA_NCR_SCRIPT_NO_PHASE)) {
@@ -7322,13 +7337,10 @@ for (i = 0; i < MIKASA_NCR_SCRIPT_SCAN_INSNS; i++) {
                 state.side_effects = FALSE;
             }
         }
-    group = op & MIKASA_NCR_TC_GROUP_MASK;
     /* A WHEN following MESSAGE OUT samples the next target handshake.
        Resume at the comparison with the next phase instead of collecting
        later MESSAGE OUT moves against the old phase. */
-    if (phase == MIKASA_NCR_PHASE_MSG_OUT && seen_move &&
-        (op & 0xC0000000u) == MIKASA_NCR_TC_JUMP &&
-        (op & MIKASA_NCR_TC_WAIT)) {
+    if (phase == MIKASA_NCR_PHASE_MSG_OUT && seen_move && wait_phase) {
         scan->phase_next_dsp = dsp;
         return TRUE;
         }
@@ -7352,7 +7364,7 @@ for (i = 0; i < MIKASA_NCR_SCRIPT_SCAN_INSNS; i++) {
     }
 /* A runnable control script can poll host memory indefinitely. Yield
    between instruction batches so the guest can update its work queue. */
-if (stop_on_select && side_effects) {
+if (stop_on_select && side_effects && !selecting) {
     mikasa_ncr_set_reg_l (MIKASA_NCR_REG_DSP, dsp);
     mikasa_ncr_resume_carry = state.carry;
     sim_activate (&mikasa_script_unit, MIKASA_NCR_SCRIPT_SCAN_INSNS);
