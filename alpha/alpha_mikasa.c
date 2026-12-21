@@ -1140,7 +1140,8 @@ return enabled != 0;
 #define MIKASA_NCR_TRACE_LIMIT      8
 #define MIKASA_NCR_SCRIPT_SCAN_INSNS 128
 #define MIKASA_NCR_SCRIPT_STACK     8
-#define MIKASA_NCR_DMA_SEGS         32
+/* Each instruction in a SCRIPTS scan can contribute one DMA segment. */
+#define MIKASA_NCR_DMA_SEGS         MIKASA_NCR_SCRIPT_SCAN_INSNS
 #define MIKASA_NCR_BM_TYPE_MASK     0xC0000000u
 #define MIKASA_NCR_BM_TYPE          0x00000000u
 #define MIKASA_NCR_BM_INDIRECT      0x20000000u
@@ -6271,7 +6272,8 @@ return TRUE;
 
 static void mikasa_ncr_dma_list_init (MIKASA_NCR_DMA_LIST *list)
 {
-memset (list, 0, sizeof (*list));
+list->count = 0;
+list->bytes = 0;
 return;
 }
 
@@ -7314,7 +7316,6 @@ t_bool seen_move = FALSE;
 t_bool selecting = FALSE;
 
 memset (scan, 0, sizeof (*scan));
-mikasa_ncr_dma_list_init (&scan->moves);
 memset (&state, 0, sizeof (state));
 state.phase = phase;
 state.sfbr = mikasa_ncr_reg[MIKASA_NCR_REG_SFBR];
@@ -7442,7 +7443,9 @@ MIKASA_NCR_SCRIPT_SCAN scan;
 
 if (!mikasa_ncr_scan_script (dsp, dsa, phase, TRUE, FALSE, byte_limit, &scan))
     return FALSE;
-*list = scan.moves;
+list->count = scan.moves.count;
+list->bytes = scan.moves.bytes;
+memcpy (list->seg, scan.moves.seg, list->count * sizeof (list->seg[0]));
 *next_dsp = scan.phase_next_dsp;
 return list->count != 0;
 }
