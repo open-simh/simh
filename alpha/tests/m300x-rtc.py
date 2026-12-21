@@ -16,6 +16,43 @@ def main():
     check_clock_selection(simulator)
     for model, base in (("m300x", 0x1B0400000), ("m400", 0x1F0400000)):
         check_clock(simulator, model, base)
+        check_periodic(simulator, model, base)
+
+
+def check_periodic(simulator, model, base):
+    # Count periodic flags and RPCC cycles between two calendar updates.
+    # Reading CSRC clears both flags, so test PF and UF on the same sample.
+    frequency = 175000000 if model == "m300x" else 133333333
+    instructions = [
+        0x6C619000,  # 1000  HW_LDQ R3,0(R1)
+        0x44621003,  #       AND R3,#10,R3 (UF)
+        0xE47FFFFD,  #       BEQ R3,1000
+        0x60BFC000,  #       RPCC R5
+        0x6C619000,  # 1010  HW_LDQ R3,0(R1)
+        0x44681004,  #       AND R3,#40,R4 (PF)
+        0xE4800001,  #       BEQ R4,1020
+        0x20E70001,  #       LDA R7,1(R7)
+        0x44621003,  # 1020  AND R3,#10,R3
+        0xE47FFFFA,  #       BEQ R3,1010
+        0x609FC000,  #       RPCC R4
+        0x40850126,  #       SUBL R4,R5,R6
+    ]
+    commands = ["set on", "on error exit 1", f"set cpu dec3000-{model}",
+                f"dep r1 {base + 8 * 12:X}", "dep r7 0"]
+    commands.extend(f"dep -l {0x1000 + 4*i:X} {word:X}" for i, word in enumerate(instructions))
+    commands.extend(["dep pc 1000", "break 1030", "set noon", "go", "set on",
+                     "if PC!=1030 exit 1", "ex R6,R7", "exit 0"])
+    env = os.environ.copy()
+    env.pop("ALPHA_M300X_FIXED", None)
+    with tempfile.TemporaryDirectory() as work:
+        Path(work, "test.ini").write_text("\n".join(commands) + "\n")
+        output = subprocess.check_output([simulator, "test.ini"], cwd=work, env=env,
+                                         stdin=subprocess.DEVNULL, text=True, timeout=15)
+    # Allow for scheduling jitter on shared build hosts.
+    for reg, expected in (("R6", frequency), ("R7", 1024)):
+        match = re.search(rf"^{reg}:\s+([0-9A-Fa-f]+)", output, re.MULTILINE)
+        assert match and abs(int(match[1], 16) - expected) < expected * 0.1, output
+    print(f"PASS {model.upper()} periodic clock and RPCC over one RTC second")
 
 
 def check_clock_selection(simulator):
