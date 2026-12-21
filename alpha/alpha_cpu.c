@@ -5959,6 +5959,10 @@ while (reason == 0) {
 
     case OP_IFLT:                                       /* int to flt */
         if (!(arch_mask & AMASK_FIX)) ABORT (EXC_RSVI); /* EV56 or later */
+        /* EV6 HRM 2.5: FP operates targeting F31 retire at decode,
+           before the floating-disabled check.  MT_FPCR has no destination. */
+        if (cpu_model == ALPHA_PLATFORM_ES40 && I_GETRC (ir) == 31)
+            break;
         if (fpen == 0) ABORT (EXC_FPDIS);               /* flt point disabled? */
         rc = I_GETRC (ir);                              /* get rc */
         fnc = I_GETFFNC (ir);                           /* get function */
@@ -6010,11 +6014,15 @@ while (reason == 0) {
 
     case OP_VAX:                                        /* VAX fp opr */
         if (ir & I_F_VAXRSV) ABORT (EXC_RSVI);          /* reserved */
+        if (cpu_model == ALPHA_PLATFORM_ES40 && I_GETRC (ir) == 31)
+            break;
         if (fpen == 0) ABORT (EXC_FPDIS);               /* flt point disabled? */
         vax_fop (ir);
         break;
 
     case OP_IEEE:                                       /* IEEE fp opr */
+        if (cpu_model == ALPHA_PLATFORM_ES40 && I_GETRC (ir) == 31)
+            break;
         if (fpen == 0) ABORT (EXC_FPDIS);               /* flt point disabled? */
         ieee_fop (ir);
         break;
@@ -6022,9 +6030,11 @@ while (reason == 0) {
 /* Data type independent floating point (17) */
 
     case OP_FP:                                         /* other fp */
+        rc = I_GETRC (ir);
+        fnc = I_GETIFNC (ir);
+        if (cpu_model == ALPHA_PLATFORM_ES40 && rc == 31 && fnc != 0x24)
+            break;
         if (fpen == 0) ABORT (EXC_FPDIS);               /* flt point disabled? */
-        rc = I_GETRC (ir);                              /* get rc */
-        fnc = I_GETIFNC (ir);                           /* no rounding field */
         switch (fnc) {                                  /* case on function */
 
         case 0x10:                                      /* CVTLQ */
