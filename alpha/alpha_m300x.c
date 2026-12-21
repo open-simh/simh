@@ -446,22 +446,45 @@ if (scc[chip][1].wr[9] & 0x10)
 return (vector & 0xF1) | (code << 1);
 }
 
-/* One character time at the programmed rate, in instructions. A transmitter
-   needs that long to send a character, so TxIP comes back only after the
-   driver has finished with the interrupt that wrote the character. */
-static int32 scc_char_time (const M300X_SCC_CHANNEL *ch)
+/* Convert peripheral times to instruction intervals using the same Q32
+   calibration as RPCC. Fixed mode uses one cycle per instruction. */
+static double m300x_cycles_to_instructions (double cycles)
+{
+if (m300x_rt && m300x_pcc_step)
+    cycles *= 4294967296.0 / m300x_pcc_step;
+return cycles;
+}
+
+static uint32 scc_baud_rate (const M300X_SCC_CHANNEL *ch)
 {
 uint32 rate = 9600, divider, multiplier;
-double instr;
 
+/* SCC BRG driven by the IOCTL's 7.3728 MHz peripheral clock. */
 if ((ch->wr[11] & 0x18) == 0x10 && (ch->wr[14] & 1)) {
     static const uint32 clock_multiplier[] = { 1, 16, 32, 64 };
     divider = ch->wr[12] | ((uint32)ch->wr[13] << 8);
     multiplier = clock_multiplier[ch->wr[4] >> 6];
     rate = 7372800u / (2 * (divider + 2) * multiplier);
     }
-instr = 10.0 * alpha_cpu_get_profile ()->frequency_hz / (rate ? rate : 1);
-return instr < 20000.0 ? 20000 : (instr > 2000000.0 ? 2000000 : (int32)instr);
+return rate ? rate : 1;
+}
+
+/* One character time at the programmed rate, in instructions. A transmitter
+   needs that long to send a character, so TxIP comes back only after the
+   driver has finished with the interrupt that wrote the character. */
+static int32 scc_char_time (const M300X_SCC_CHANNEL *ch)
+{
+double clock = alpha_cpu_get_profile ()->frequency_hz;
+double cycles = 10.0 * clock / scc_baud_rate (ch);
+double instr;
+
+/* Bound the frame in CPU cycles before converting to instructions. */
+if (cycles < 20000.0)
+    cycles = 20000.0;
+if (cycles > 2000000.0)
+    cycles = 2000000.0;
+instr = m300x_cycles_to_instructions (cycles);
+return instr < 1 ? 1 : (instr > INT32_MAX / 2 ? INT32_MAX / 2 : (int32)instr);
 }
 
 static t_stat m300x_scc_txint_svc (UNIT *uptr)
@@ -524,7 +547,7 @@ static void scc_tx_schedule_port (uint32 port)
 M300X_SCC_CHANNEL *channel = &scc[port][0];
 UNIT *unit = &m300x_unit[port ? 10 : 1];
 uint32 enables = SSR_SCC_RUN | (SSR_SCC_TX_DMA >> (2 * port));
-uint32 rate, divider, multiplier;
+double delay;
 
 if (cpu_model != ALPHA_PLATFORM_M300X || (scc_dma_status & ((SIR_SCC_TX_ERROR | SIR_SCC_TX_END) >> (4 * port))) ||
     (ssr & enables) != enables ||
@@ -532,18 +555,10 @@ if (cpu_model != ALPHA_PLATFORM_M300X || (scc_dma_status & ((SIR_SCC_TX_ERROR | 
     sim_cancel (unit);
     return;
     }
-rate = 9600;
-if ((channel->wr[11] & 0x18) == 0x10 && (channel->wr[14] & 1)) {
-    /* SCC BRG driven by the IOCTL's 7.3728 MHz peripheral clock. */
-    static const uint32 clock_multiplier[] = { 1, 16, 32, 64 };
-    divider = channel->wr[12] | ((uint32)channel->wr[13] << 8);
-    multiplier = clock_multiplier[channel->wr[4] >> 6];
-    rate = 7372800u / (2 * (divider + 2) * multiplier);
-    }
 /* The console usually sends 8N1 frames. Keep DMA interrupt timing tied to
    the serial rate rather than completing during the SSR write. */
-sim_activate (unit, (int32)(10.0 * alpha_cpu_get_profile ()->frequency_hz /
-    (rate ? rate : 1)));
+delay = m300x_cycles_to_instructions (10.0 * alpha_cpu_get_profile ()->frequency_hz / scc_baud_rate (channel));
+sim_activate (unit, delay < 1 ? 1 : (delay >= INT32_MAX ? INT32_MAX : (int32)delay));
 }
 
 static void scc_tx_schedule (void)
@@ -957,14 +972,9 @@ return (value << 4) | (value >> 4);
 
 static t_stat isdn_activate (UNIT *uptr, uint32 microseconds)
 {
-double rate = alpha_cpu_get_profile ()->frequency_hz;
-double cycles;
+double rate = m300x_cycles_to_instructions (alpha_cpu_get_profile ()->frequency_hz);
+double cycles = rate * microseconds / 1000000.0;
 
-/* Use the RTC's Q32 cycle calibration without adding a wall-clock timer
-   that would change the simulator's event queue during the firmware tests. */
-if (m300x_rt && m300x_pcc_step)
-    rate *= 4294967296.0 / m300x_pcc_step;
-cycles = rate * microseconds / 1000000.0;
 return sim_activate (uptr, cycles >= 2147483647.0 ? 0x7fffffff : (int32)cycles);
 }
 
