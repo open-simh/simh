@@ -200,18 +200,29 @@ static void esp_publish_interrupt (uint32 port)
     tcds_signal ((CIR_SCSI_INT | CIR_PREFETCH) << port);
 }
 
+static void esp_raise_interrupt (uint32 port, uint8 reason)
+{
+    esp[port].interrupt |= reason;
+    esp[port].status |= ESP_INTERRUPT;
+    esp_publish_interrupt (port);
+}
+
 static t_stat esp_interrupt_svc (UNIT *uptr)
 {
     uint32 port = (uint32)(uptr - esp_interrupt_unit);
-    esp[port].interrupt |= esp[port].pending_interrupt;
+    esp_raise_interrupt (port, esp[port].pending_interrupt);
     esp[port].pending_interrupt = 0;
-    esp[port].status |= ESP_INTERRUPT;
-    esp_publish_interrupt (port);
     return SCPE_OK;
 }
 
 static void esp_interrupt (uint32 port, uint8 reason)
 {
+    /* The ESP rejects an illegal command during decode. No bus sequence
+       is started, and any outstanding bus completion retains its deadline. */
+    if (reason == ESP_ILLEGAL) {
+        esp_raise_interrupt (port, reason);
+        return;
+    }
     /* A bus sequence completes after the initiating command write. */
     esp[port].pending_interrupt |= reason;
     sim_activate (&esp_interrupt_unit[port], ESP_RESPONSE_CYCLES);

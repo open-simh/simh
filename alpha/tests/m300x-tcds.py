@@ -96,8 +96,38 @@ def main():
     read(0x1800C017C, 0x12345678)
     write(CIR, 0xFFFF0400)
     read(0x1800C017C, 0)
+    # A target-mode command while disconnected is rejected by the ESP
+    # itself. Check status before any bus completion could have fired.
+    write(IMER, 0)
+    write(ESP + 12, 0x25)
+    read(ESP + 16, 0x80)
+    read(CIR, 0x000004F0)
+    read(ESP + 20, 0x40)
+    read(ESP + 16, 0)
+    # Enable the ASIC latch first and unmask the pending request later.
+    write(IMER, 4)
+    write(ESP + 12, 0x10)
+    read(CIR, 0x000404F0)
+    read(TC_IR, 0)
     write(IMER, 0x00040004)
+    read(TC_IR, 8)
+    read(ESP + 20, 0x40)
+    write(CIR, 0xFFFB0400)
+    wait_for_esp()
+    read(TC_IR, 0)
+    read(ESP + 20, 0)
     write(ESP + 32, 7)
+    # A local rejection must leave an outstanding selection timeout intact.
+    write(ESP + 16, 4)
+    write(ESP + 12, 0x41)
+    write(ESP + 12, 0x25)
+    read(ESP + 20, 0x40)
+    write(CIR, 0xFFFB0400)
+    read(TC_IR, 0)
+    wait_for_esp()
+    read(TC_IR, 8)
+    read(ESP + 20, 0x20)
+    write(CIR, 0xFFFB0400)
     write(ESP + 16, 3)
     # IDENTIFY followed by a one-block READ(6) CDB in the ESP FIFO.
     for byte in (0x80, 8, 0, 0, 0, 1, 0):
