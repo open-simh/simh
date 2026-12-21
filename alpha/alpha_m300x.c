@@ -114,6 +114,7 @@ static t_bool m300x_rt = FALSE;
 static time_t rt_last_sec;
 static double rt_deadline;
 static uint32 rt_rate;
+extern void m300x_sfb_clock (double cycles_per_instruction);
 static t_bool rtc_initialized;
 static enum { RTC_LOCAL, RTC_UTC, RTC_OSF } m300x_rtc_mode = RTC_LOCAL;
 
@@ -295,6 +296,7 @@ if (m300x_rt) {
     if (delay > 0)
         m300x_pcc_step = ((t_uint64) alpha_cpu_get_profile ()->frequency_hz << 32) /
             ((t_uint64) service_hz * (uint32) delay);
+    m300x_sfb_clock (m300x_pcc_step / 4294967296.0);
     alpha_pcc_update_add ();
     return sim_activate (uptr, delay);
     }
@@ -1642,6 +1644,7 @@ else {
     }
 
 m300x_pcc_step = 0;
+m300x_sfb_clock (1.0);
 alpha_pcc_update_add ();
 m300x_ioctl_irq ();
 rtc[RTC_CSRB] &= ~(RTC_PF | RTC_AF | RTC_UF | RTC_SQWE);

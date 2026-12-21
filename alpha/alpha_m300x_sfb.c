@@ -24,6 +24,8 @@ static uint32 hx_output[2];
 static double count_start;
 
 static UNIT *scan_unit;
+static double scan_step = 1.0;
+static double scan_last, scan_cycles, scan_limit;
 extern void m300x_sfb_irq (t_bool active);
 
 #define SFB_WIDTH 1280
@@ -425,6 +427,39 @@ t_stat m400_set_hxrom (UNIT *uptr, int32 enable, CONST char *cptr, void *desc)
     return SCPE_OK;
 }
 
+static int32 sfb_scan_delay (void)
+{
+    double delay = scan_cycles / scan_step;
+    /* A transient calibration correction cannot give an EV4 more than
+       two instruction slots per cycle over a complete frame. */
+    if (delay > scan_limit - scan_last)
+        delay = scan_limit - scan_last;
+    return delay < 1 ? 1 : (int32)delay;
+}
+
+/* The video oscillator runs independently of instruction throughput.
+   Preserve the unfinished portion of this frame when the RTC changes
+   the number of CPU cycles per instruction. */
+void m300x_sfb_clock (double cycles_per_instruction)
+{
+    double previous = scan_step;
+
+    if (cycles_per_instruction <= 0 || cycles_per_instruction == previous)
+        return;
+    scan_step = cycles_per_instruction;
+    if (scan_unit && sim_is_active (scan_unit)) {
+        double now = sim_gtime ();
+        int32 remaining = sim_activate_time (scan_unit) - 1;
+        scan_cycles -= (now - scan_last) * previous;
+        scan_last = now;
+        if (remaining > 0) {
+            int32 delay = sfb_scan_delay ();
+            if (delay != remaining)
+                sim_activate_abs (scan_unit, delay);
+            }
+        }
+}
+
 /* Count horizontal fields in groups of four pixels and vertical fields in
    scan lines. The mode selected by the 300X console is 1280x1024 at 72 Hz. */
 static void sfb_schedule (void)
@@ -437,9 +472,13 @@ static void sfb_schedule (void)
     if (!scan_unit)
         return;
     if (sfb_regs[0x70 / 4] && (sfb_regs[0x74 / 4] || dac_seeded || (dac_command2 & 1)) && row && lines) {
-        double cycles = (double)row * lines * alpha_cpu_get_profile ()->frequency_hz /
-                        SFB_PIXEL_HZ;
-        sim_activate (scan_unit, cycles < 1 ? 1 : (int32)cycles);
+        if (!sim_is_active (scan_unit)) {
+            scan_last = sim_gtime ();
+            scan_cycles = (double)row * lines * alpha_cpu_get_profile ()->frequency_hz /
+                          SFB_PIXEL_HZ;
+            scan_limit = scan_last + 2.0 * scan_cycles;
+            sim_activate (scan_unit, sfb_scan_delay ());
+            }
         }
     else
         sim_cancel (scan_unit);
