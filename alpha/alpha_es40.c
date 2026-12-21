@@ -32,6 +32,7 @@
 #define ES40_DPR_BASE   0x80110000000ULL
 #define ES40_DPR_SHIFT  6
 #define ES40_DPR_SIZE   0x4000
+#define ES40_DPR_I2C_STATUS 0xAF
 #define ES40_DPR_TIG_DONE  0xDA
 #define ES40_DPR_BCACHE_MB 0x3400
 #define ES40_DPR_FLASH_SROM 0x3401
@@ -376,6 +377,9 @@ if (!es40_env_initialized) {
     es40_env_initialized = TRUE;
     }
 memcpy (es40_dpr, es40_fru, sizeof (es40_dpr));
+/* ES40 Service Guide, table C-1. The low nibble records failed RMC
+   I2C reads of CPU modules. Only slot 0 has a responding module. */
+es40_dpr[ES40_DPR_I2C_STATUS] = 0x0E;
 memset (es40_ocp, ' ', ES40_OCP_WIDTH);
 memset (es40_pchip_windows, 0, sizeof (es40_pchip_windows));
 memset (es40_pchip_error_mask, 0, sizeof (es40_pchip_error_mask));
