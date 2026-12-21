@@ -8495,8 +8495,19 @@ uint8 buf[36];
 uint32 len;
 uint32 xfer_len;
 
-if ((cdb[0] == 0x12) && ((cdb[1] & 1) == 0) && (cdb[4] != 0) &&
-    (data->bytes != 0)) {
+/* SCSI-2 7.5.3: an unsupported LUN answers REQUEST SENSE directly.
+   Probing it must not change the sense state of the attached LUN. */
+if (cdb[0] == 0x03) {
+    memset (buf, 0, sizeof (buf));
+    buf[0] = 0x70;
+    buf[2] = 0x05;                                      /* ILLEGAL REQUEST */
+    buf[7] = 0x0A;
+    buf[12] = 0x25;                                     /* LOGICAL UNIT NOT SUPPORTED */
+    *status = 0;
+    len = mikasa_ncr_min3 (data->bytes, cdb[4], sizeof (buf));
+    return mikasa_ncr_write_scsi_data (data, buf, len);
+    }
+if ((cdb[0] == 0x12) && ((cdb[1] & 1) == 0)) {
     const SCSI_DEV *dev = dka_scsi_type (&dka_unit[unit]);
 
     memset (buf, 0, sizeof (buf));
@@ -8513,11 +8524,9 @@ if ((cdb[0] == 0x12) && ((cdb[1] & 1) == 0) && (cdb[4] != 0) &&
     sim_debug (MIKASA_DBG_PCI, &mikasa_dev,
         "NCR INQUIRY target=%u no-lun alloc=%u bytes=%u xfer=%u pdt=%02X "
         "addlen=%u\n", unit, cdb[4], len, xfer_len, buf[0], buf[4]);
-    mikasa_ncr_clear_sense (unit);
     *status = 0;
     return mikasa_ncr_write_scsi_data_padded (data, buf, len, xfer_len);
     }
-mikasa_ncr_set_sense (unit, 0x05, 0x25, 0x00);
 *status = 2;
 return mikasa_ncr_write_dma_list_zero (data);
 }
