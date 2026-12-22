@@ -75,6 +75,11 @@ to keep the cache alone or `SET CPU CACHE=DISABLE` to turn both off.
 `SHOW CPU JIT` reports the number of blocks and instructions compiled.
 Breakpoints, instruction history and debug output suspend accelerated execution.
 
+For OpenVMS, add `SET CPU IDLE` to let the host sleep when the kernel
+polls a recognized idle loop. This works with the interpreter, cache and
+JIT. Use `SHOW CLOCKS` to check accumulated idle time. `SET CPU NOIDLE`
+disables sleeping.
+
 For Tru64 UNIX, add `SET ES40 RTC=OSF` before booting. This supplies UTC
 and counts years from 1952. The default `SET ES40 RTC=LOCAL` uses local
 time with a two-digit calendar year. Use COM1 for the host console. COM2

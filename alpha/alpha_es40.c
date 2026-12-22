@@ -192,8 +192,8 @@ static double es40_pit_time;
 static t_stat es40_rtc_service (UNIT *uptr);
 static t_stat es40_console_service (UNIT *uptr);
 static UNIT es40_units[] = {
-    { UDATA (es40_rtc_service, 0, 0) },
-    { UDATA (es40_console_service, 0, 0) },
+    { UDATA (es40_rtc_service, UNIT_IDLE, 0) },
+    { UDATA (es40_console_service, UNIT_IDLE, 0) },
     { UDATA (tga_service, 0, 0) },
     { UDATA (es40_pit_service, 0, 0) }
     };

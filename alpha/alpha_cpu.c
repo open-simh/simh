@@ -738,13 +738,14 @@ static const uint32 vms73_idle_prefix_89[] = {
     };
 
 /* Inspect only the already fetched kernel page, regardless of load address.
-   DEC 3000 runs the guest PALcode and does not set the simulated PAL type. */
+   DEC 3000 and ES40 run guest PALcode without setting the simulated PAL type. */
 static t_bool alpha_vms_idle_branch (t_uint64 pc, const uint32 *prefix, size_t bytes)
 {
 t_uint64 pa;
 size_t i;
 
-if ((cpu_model != ALPHA_PLATFORM_MIKASA && cpu_model != ALPHA_PLATFORM_M300X) ||
+if ((cpu_model != ALPHA_PLATFORM_MIKASA && cpu_model != ALPHA_PLATFORM_M300X &&
+     cpu_model != ALPHA_PLATFORM_ES40) ||
     (cpu_model == ALPHA_PLATFORM_MIKASA && pal_type != PAL_VMS) ||
     pal_mode || itlb_cm != MODE_K || VA_GETOFF (pc) < bytes)
     return FALSE;
@@ -2575,7 +2576,7 @@ switch (op) {
     case OP_BGE: case OP_BGT:
         return TRUE;
     case OP_BNE:                                        /* not the idle ones */
-        return es40_fast || !vms_idle_mask_branch (w);
+        return !vms_idle_mask_branch (w);
     case OP_STL: case OP_STQ: case OP_STQ_U: case OP_JMP:
         return TRUE;
     case OP_BR: case OP_BSR:                            /* not the idle one */
@@ -5259,7 +5260,7 @@ while (reason == 0) {
         case OP_BGE:  fh = &&fast_bge;  goto fast_dec_br;
         case OP_BGT:  fh = &&fast_bgt;  goto fast_dec_br;
         case OP_BNE:
-            if (!es40_fast && vms_idle_mask_branch (w))
+            if (vms_idle_mask_branch (w))
                 fh = &&fast_exit_slow;                  /* VMS idle branches */
             else fh = &&fast_bne;
         fast_dec_br:
