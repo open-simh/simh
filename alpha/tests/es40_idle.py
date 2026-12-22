@@ -1,4 +1,4 @@
-"""Exercise the ES40 OpenVMS idle poll through the EV6 translation buffers."""
+"""Exercise the ES40 OpenVMS and UNIX idle polls through the EV6 translation buffers."""
 import re
 import subprocess
 import tempfile
@@ -60,6 +60,50 @@ dep -l 4700 0
 dep -q 5458 1"""
 
 
+# OSF/1 loads the run queue and three flags. All four point at the
+# same zero-filled page here. Map kernel text through the ITB.
+UNIX = EV6_SETUP.replace("r12 7000", "r12 FFFFFC0000007000") + """dep -l 3000 217f4100
+dep -l 3004 219f4100
+dep -l 3008 21bf4100
+dep -l 300c 213f4100
+dep -l 3010 c3e00061
+dep -l 3198 a0ee0000
+dep -l 319c e4e00001
+dep -l 31a0 47ff041f
+dep -l 31a4 a50b0000
+dep -l 31a8 f5000006
+dep -l 31ac a2cd0000
+dep -l 31b0 f6c00004
+dep -l 31b4 a2e90000
+dep -l 31b8 f6e00002
+dep -l 31bc a30c0000
+dep -l 31c0 e71ffff5
+dep -l 31c4 c3fffff4
+dep -q 4100 0"""
+
+
+# Digital UNIX 4.0 starts the poll at the target of the back edge.
+# Bypass the unrelated bookkeeping between the poll and the branch.
+DU40 = EV6_SETUP.replace("r12 7000", "r12 FFFFFFFF00007000") + """dep -l 3000 213f4100
+dep -l 3004 215f4100
+dep -l 3008 21bf4100
+dep -l 300c c3e0003c
+dep -l 3100 a4490000
+dep -l 3104 f440003c
+dep -l 3108 47ff041f
+dep -l 310c a06a0000
+dep -l 3110 221f3fff
+dep -l 3114 47d00100
+dep -l 3118 24bd0000
+dep -l 311c f4600036
+dep -l 3120 a08d0000
+dep -l 3124 c3e00021
+dep -l 31ac e43fffd4
+dep -l 31b0 c3ffffd3
+dep -l 31f8 c3ffffc1
+dep -q 4100 0"""
+
+
 def run(mode, program=POLL, setting="idle"):
     sim = Path(__file__).resolve().parents[2] / "BIN/alpha"
     commands = f"""set on
@@ -99,6 +143,14 @@ if __name__ == "__main__":
         # the scheduler signature. This busy loop must never trigger idle.
         moved = POLL.replace("a2ee1700", "a2ee1704").replace("5700 1", "5704 1")
         assert not run(mode, moved), mode
+        assert run(mode, UNIX), mode
+        assert not run(mode, UNIX, setting="noidle"), mode
+        assert not run(mode, UNIX.replace("4100 0", "4100 1")), mode
+        assert not run(mode, UNIX.replace("a30c0000", "a30c0004")), mode
+        assert not run(mode, UNIX.replace("FFFFFC0000007000", "7000")), mode
+        assert run(mode, DU40), mode
+        assert not run(mode, DU40.replace("4100 0", "4100 1")), mode
+        assert not run(mode, DU40.replace("a4490000", "a4490008")), mode
         assert run(mode, POLL83), mode
         assert not run(mode, POLL83.replace("5458 1", "5458 0")), mode
         assert not run(mode, POLL83.replace("4700 0", "4700 1")), mode

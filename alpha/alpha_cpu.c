@@ -573,7 +573,7 @@ REG cpu_reg[] = {
 
 MTAB cpu_mod[] = {
     { MTAB_XTD|MTAB_VDV, 0, "IDLE", "IDLE", &sim_set_idle, &sim_show_idle,
-      NULL, "Enable wait-for-interrupt and OpenVMS scheduler idle detection" },
+      NULL, "Enable wait-for-interrupt and OpenVMS or UNIX scheduler idle detection" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOIDLE", &sim_clr_idle, NULL,
       NULL, "Disable idle detection" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR|MTAB_NMO|MTAB_SHP, 0, "CACHE", "CACHE",
@@ -652,7 +652,7 @@ alpha_idle (MIKASA_CLOCK_TMR, respect_ipl);
 
 extern t_uint64 m300x_pcc_step;
 
-static void alpha_vms_idle (void)
+static void alpha_scheduler_idle (void)
 {
 /* The fixed-clock mode schedules time in guest instructions. */
 if (cpu_model == ALPHA_PLATFORM_M300X && m300x_pcc_step == 0)
@@ -699,6 +699,33 @@ return word == 0xf63fff79 || word == 0xf63fff89 || word == 0xf63fff8a ||
 #define VMS83_IDLE_BLBC 0xe31fffd1u
 #define VMS84_IDLE_BLBC 0xe35fff7bu
 #define VMS_IDLE_BLBS 0xf39fffe8u
+
+/* Keep only known scheduler back edges out of translated blocks. The
+   interpreter checks the kernel instructions before allowing a wait. */
+#define OSF12_BEQ     0xe71ffff5u
+#define OSF30_BEQ     0xe51fffddu
+#define OSF32_BEQ     0xe6ffffdau
+#define DU32G_BEQ     0xe6ffffd9u
+#define DU40_BEQ      0xe43fffd4u
+#define DU40B_BEQ     0xe45fffd2u
+#define DU40E_BEQ     0xe43fffcbu
+#define TRU40F_BEQ    0xe45fffcau
+#define TRU40G_BEQ    0xe45fffc7u
+#define TRU50A_BEQ    0xe45fffc1u
+#define TRU51_BEQ     0xe59fffceu
+#define TRU51A_BEQ    0xe59fffc1u
+#define TRU51B_BEQ    0xe59fffc6u
+
+static SIM_INLINE t_bool alpha_idle_beq (uint32 word)
+{
+if ((word & 0x001ffe00) != 0x001ffe00)
+    return FALSE;
+return word == VMS_IDLE_BEQ || word == OSF12_BEQ || word == OSF30_BEQ ||
+    word == OSF32_BEQ || word == DU32G_BEQ || word == DU40_BEQ ||
+    word == DU40B_BEQ || word == DU40E_BEQ || word == TRU40F_BEQ ||
+    word == TRU40G_BEQ || word == TRU50A_BEQ || word == TRU51_BEQ ||
+    word == TRU51A_BEQ || word == TRU51B_BEQ;
+}
 
 static SIM_INLINE t_bool vms_idle_blbc (uint32 word)
 {
@@ -749,23 +776,131 @@ static const uint32 vms73_idle_prefix_89[] = {
 
 /* Inspect only the already fetched kernel page, regardless of load address.
    DEC 3000 and ES40 run guest PALcode without setting the simulated PAL type. */
-static t_bool alpha_vms_idle_branch (t_uint64 pc, const uint32 *prefix, size_t bytes)
+static t_bool alpha_idle_match (t_uint64 pc, uint32 pal, size_t offset,
+                                const uint32 *prefix, size_t bytes)
 {
 t_uint64 pa;
 size_t i;
 
 if ((cpu_model != ALPHA_PLATFORM_MIKASA && cpu_model != ALPHA_PLATFORM_M300X &&
      cpu_model != ALPHA_PLATFORM_ES40) ||
-    (cpu_model == ALPHA_PLATFORM_MIKASA && pal_type != PAL_VMS) ||
-    pal_mode || itlb_cm != MODE_K || VA_GETOFF (pc) < bytes)
+    (cpu_model == ALPHA_PLATFORM_MIKASA && pal_type != pal) ||
+    pal_mode || itlb_cm != MODE_K || VA_GETOFF (pc) < offset || bytes > offset)
     return FALSE;
 pa = trans_i (pc);
 if (!ADDR_IS_MEM (pa))
     return FALSE;
 for (i = 0; i < bytes / sizeof (prefix[0]); ++i)
-    if (ReadPL (pa - bytes + i * 4) != prefix[i])
+    if (ReadPL (pa - offset + i * 4) != prefix[i])
         return FALSE;
 return TRUE;
+}
+
+static t_bool alpha_vms_idle_branch (t_uint64 pc, const uint32 *prefix, size_t bytes)
+{
+return alpha_idle_match (pc, PAL_VMS, bytes, prefix, bytes);
+}
+
+/* OSF/1 polls several queues before going around again. Early kernels
+   test them just before the BEQ. Later kernels put the checks at the
+   branch target and poll for other work before taking the back edge. */
+static t_bool alpha_unix_idle_branch (t_uint64 pc, uint32 word)
+{
+static const uint32 osf12[] = {
+    0xa50b0000, 0xf5000006, 0xa2cd0000, 0xf6c00004,
+    0xa2e90000, 0xf6e00002, 0xa30c0000
+    };
+static const uint32 osf30[] = {
+    0xa4ae0000, 0xf4a00008, 0xa0cf0000, 0xf4c00006, 0xa0eb0000,
+    0xf4e00004, 0x221f3fff, 0x47d00100, 0xa1003d3c
+    };
+static const uint32 osf32[] = {
+    0xa4ef0000, 0xf4e00008, 0xa10d0000, 0xf5000006, 0xa2cc0000,
+    0xf6c00004, 0x221f3fff, 0x47d00100, 0xa2e03d3c
+    };
+static const uint32 du40[] = {
+    0xa4490000, 0xf440003c, 0x47ff041f, 0xa06a0000, 0x221f3fff,
+    0x47d00100, 0x24bd0000, 0xf4600036, 0xa08d0000
+    };
+static const uint32 du40b[] = {
+    0xa43e0058, 0xa4410000, 0xf440003e, 0xa06b0000,
+    0x221f3fff, 0x47d00100, 0x24bd0000, 0xf4600039, 0xa08d0000
+    };
+static const uint32 du40e[] = {
+    0xa41e0058, 0xa4200000, 0xf4200046, 0xa04b0000, 0x221f3fff,
+    0x47d00100, 0x249d0000, 0xf4400041, 0xa06e0000
+    };
+static const uint32 tru40f[] = {
+    0xa0840000, 0xf4200042, 0xa04b0000, 0xf4400040, 0xa06e0000,
+    0xf460003e, 0xa0003d1c, 0xf400003c
+    };
+static const uint32 tru40g[] = {
+    0xa4200000, 0xa0840000, 0x47d00100, 0xf4200046, 0xa04b0000,
+    0x453f0484, 0xf4400043, 0xa06e0000, 0xf4600041, 0xa0003d1c
+    };
+static const uint32 tru50[] = {
+    0xa41e0050, 0xa47e0058, 0x221f7fff, 0xa4200000, 0x47d00100,
+    0xa61e0060, 0xf4200044, 0xa04a0000, 0xf4400042, 0xa0630000,
+    0xf4600040, 0xa0007ce4, 0xf400003e
+    };
+static const uint32 tru50a[] = {
+    0xa41e0050, 0xa4200000, 0xf420004f, 0x2ffe0000, 0xa04a0000,
+    0xa47e0058, 0x221f7fff, 0x47d00100, 0xf4400049, 0xa0630000
+    };
+static const uint32 tru51[] = {
+    0xa41e0050, 0x221f7fff, 0xa4200000, 0xa41e0070, 0xf420005f,
+    0xa0000000, 0xf400005d, 0xa41e0058, 0xa0000000, 0xf400005a
+    };
+static const uint32 tru51a[] = {
+    0xa41e0050, 0xa43e0070, 0x221f7fff, 0xa45e0058, 0xa4000000,
+    0xf400006e, 0xa0210000, 0x47d00100, 0xf420006b, 0xa0420000
+    };
+static const uint32 tru51b[] = {
+    0xa41e0050, 0xa43e0070, 0x221f7fff, 0xa45e0058, 0xa47e0078,
+    0xa4000000, 0xf4000061, 0xa0210000, 0xf420005f, 0xa0420000,
+    0x47d00100, 0xa61e0060, 0xf440005b, 0xa0630000
+    };
+/* BEQ counts from the next instruction. Only backward branches
+   selected by alpha_idle_beq reach this calculation. */
+size_t back = (I_M_BDSP - I_GETBDSP (word)) * 4;
+
+/* Both direct-mapped and pageable kernel text occur on Tru64. */
+if ((pc >> 42) != (M64 >> 42))
+    return FALSE;
+switch (word) {
+    case OSF12_BEQ:
+        return !(R[8] | R[22] | R[23]) &&
+            alpha_idle_match (pc, PAL_UNIX, sizeof (osf12), osf12, sizeof (osf12));
+    case OSF30_BEQ:
+        return !(R[5] | R[6] | R[7]) &&
+            alpha_idle_match (pc, PAL_UNIX, sizeof (osf30), osf30, sizeof (osf30));
+    case OSF32_BEQ:
+    case DU32G_BEQ:
+        return !(R[7] | R[8] | R[22]) &&
+            alpha_idle_match (pc, PAL_UNIX, sizeof (osf32), osf32, sizeof (osf32));
+    case DU40_BEQ:
+        return alpha_idle_match (pc, PAL_UNIX, back, du40, sizeof (du40));
+    case DU40B_BEQ:
+        return alpha_idle_match (pc, PAL_UNIX, back, du40b, sizeof (du40b));
+    case DU40E_BEQ:
+        return alpha_idle_match (pc, PAL_UNIX, back, du40e, sizeof (du40e));
+    case TRU40F_BEQ:
+        return alpha_idle_match (pc, PAL_UNIX, back - 24, tru40f, sizeof (tru40f));
+    case TRU40G_BEQ:
+        /* 4.0G and 5.0 share the branch. Skip the relocated address
+           setup at the start of the 4.0G loop. */
+        return alpha_idle_match (pc, PAL_UNIX, back, tru50, sizeof (tru50)) ||
+            alpha_idle_match (pc, PAL_UNIX, back - 16, tru40g, sizeof (tru40g));
+    case TRU50A_BEQ:
+        return alpha_idle_match (pc, PAL_UNIX, back, tru50a, sizeof (tru50a));
+    case TRU51_BEQ:
+        return alpha_idle_match (pc, PAL_UNIX, back, tru51, sizeof (tru51));
+    case TRU51A_BEQ:
+        return alpha_idle_match (pc, PAL_UNIX, back, tru51a, sizeof (tru51a));
+    case TRU51B_BEQ:
+        return alpha_idle_match (pc, PAL_UNIX, back, tru51b, sizeof (tru51b));
+    }
+return FALSE;
 }
 
 static t_bool vms_idle_hook_return (t_uint64 pc, uint32 word)
@@ -2580,7 +2715,7 @@ switch (op) {
     case OP_LDBU: case OP_LDWU: case OP_STB: case OP_STW:
         return es40_fast && (arch_mask & AMASK_BWX);
     case OP_BLBC: return !vms_idle_blbc (w);
-    case OP_BEQ:  return w != VMS_IDLE_BEQ;
+    case OP_BEQ:  return !alpha_idle_beq (w);
     case OP_BLT: case OP_BLE:
     case OP_BLBS: return w != VMS_IDLE_BLBS;
     case OP_BGE: case OP_BGT:
@@ -4492,7 +4627,7 @@ fast3_blbc:
     FAST_COND_BR ((R[ra] & 1) == 0);
 
 fast3_beq:
-    if (w == VMS_IDLE_BEQ) goto fast3_exit_slow;
+    if (alpha_idle_beq (w)) goto fast3_exit_slow;
     FAST_COND_BR (R[ra] == 0);
 
 fast3_blt:
@@ -5260,7 +5395,7 @@ while (reason == 0) {
             fh = vms_idle_blbc (w) ? &&fast_exit_slow : &&fast_blbc;
             goto fast_dec_br;
         case OP_BEQ:
-            fh = w == VMS_IDLE_BEQ ? &&fast_exit_slow : &&fast_beq;
+            fh = alpha_idle_beq (w) ? &&fast_exit_slow : &&fast_beq;
             goto fast_dec_br;
         case OP_BLT:  fh = &&fast_blt;  goto fast_dec_br;
         case OP_BLE:  fh = &&fast_ble;  goto fast_dec_br;
@@ -5716,7 +5851,7 @@ while (reason == 0) {
     case OP_BR:                                         /* BR, BSR */
     case OP_BSR:
         if (sim_idle_enab && vms_idle_hook_branch (ir) && vms_idle_hook_return (inst_pc, ir))
-            alpha_vms_idle ();
+            alpha_scheduler_idle ();
         PCQ_ENTRY;
         if (ra != 31) R[ra] = PC & ~((t_uint64) 3);     /* save PC */
         dsp = I_GETBDSP (ir);
@@ -5783,11 +5918,11 @@ while (reason == 0) {
             if (sim_idle_enab && ir == VMS83_IDLE_BLBC && R[5] == 1 && (R[27] & 1) && R[24] == 0 &&
                 alpha_vms_idle_branch (inst_pc, vms83_idle_mask_prefix,
                                        sizeof (vms83_idle_mask_prefix)))
-                alpha_vms_idle ();
+                alpha_scheduler_idle ();
             if (sim_idle_enab && ir == VMS84_IDLE_BLBC && R[5] == 0 && R[24] == 1 && (R[28] & 1) && R[26] == 0 &&
                 alpha_vms_idle_branch (inst_pc, vms84_idle_prefix,
                                        sizeof (vms84_idle_prefix)))
-                alpha_vms_idle ();
+                alpha_scheduler_idle ();
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
@@ -5797,10 +5932,12 @@ while (reason == 0) {
 
     case OP_BEQ:                                        /* BEQ */
         if (R[ra] == 0) {                               /* R == 0? */
-            if (sim_idle_enab && ir == VMS_IDLE_BEQ && R[22] == R[0] &&
-                alpha_vms_idle_branch (inst_pc, vms83_idle_prefix,
-                                       sizeof (vms83_idle_prefix)))
-                alpha_vms_idle ();
+            if (sim_idle_enab && alpha_idle_beq (ir) &&
+                (ir == VMS_IDLE_BEQ ?
+                 (R[22] == R[0] && alpha_vms_idle_branch (inst_pc, vms83_idle_prefix,
+                                                          sizeof (vms83_idle_prefix))) :
+                 alpha_unix_idle_branch (inst_pc, ir)))
+                alpha_scheduler_idle ();
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
@@ -5831,7 +5968,7 @@ while (reason == 0) {
             if (sim_idle_enab && ir == VMS_IDLE_BLBS && R[1] == 0 && R[5] == R[8] &&
                 alpha_vms_idle_branch (inst_pc, vms10_idle_prefix,
                                        sizeof (vms10_idle_prefix)))
-                alpha_vms_idle ();
+                alpha_scheduler_idle ();
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
@@ -5859,11 +5996,11 @@ while (reason == 0) {
                  (ir == 0xf63fff89 && R[17] == 1 && (R[23] & 1) &&
                   alpha_vms_idle_branch (inst_pc, vms73_idle_prefix_89,
                                           sizeof (vms73_idle_prefix_89)))))
-                alpha_vms_idle ();
+                alpha_scheduler_idle ();
             if (sim_idle_enab && ir == 0xf61fffef && R[1] == 1 && R[16] == 1 &&
                 (R[27] & 1) && alpha_vms_idle_branch (inst_pc, vms151_idle_prefix,
                                                       sizeof (vms151_idle_prefix)))
-                alpha_vms_idle ();
+                alpha_scheduler_idle ();
             PCQ_ENTRY;
             dsp = I_GETBDSP (ir);
             PC = (PC + (SEXT_BDSP (dsp) << 2)) & M64;
