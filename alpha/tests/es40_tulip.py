@@ -5,8 +5,10 @@ import select
 import socket
 import struct
 import subprocess
+import sys
 import time
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -18,6 +20,33 @@ def payload(mac):
     return mac + bytes.fromhex('02000000000288b5') + b'x' * 46
 
 
+@contextmanager
+def console(binary):
+    if sys.platform == 'darwin':
+        # macOS libedit suppresses the command prompt on pipes.
+        import tty
+        master, slave = os.openpty()
+        with os.fdopen(master, 'r+b', buffering=0) as stream:
+            with os.fdopen(slave, 'r+b', buffering=0) as terminal:
+                tty.setraw(slave)
+                sim = subprocess.Popen([binary], stdin=terminal, stdout=terminal,
+                                       stderr=subprocess.STDOUT)
+            try:
+                yield stream, stream
+            finally:
+                stream.close()
+                try:
+                    sim.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    sim.kill()
+                    sim.wait()
+                    raise
+    else:
+        with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as sim:
+            yield sim.stdin, sim.stdout
+
+
 def run():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
         peer.bind(('127.0.0.1', 0))
@@ -26,24 +55,23 @@ def run():
         reserve.close()
         peer.settimeout(3)
         binary = Path(__file__).resolve().parents[2] / 'BIN/alpha'
-        with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT) as sim:
+        with console(binary) as (writer, reader):
             def prompt():
                 response = b''
                 deadline = time.monotonic() + 10
                 while not response.endswith(b'sim> '):
                     remaining = max(deadline - time.monotonic(), 0)
-                    if not select.select([sim.stdout], [], [], remaining)[0]:
+                    if not select.select([reader], [], [], remaining)[0]:
                         raise RuntimeError(response.decode())
-                    chunk = os.read(sim.stdout.fileno(), 65536)
+                    chunk = os.read(reader.fileno(), 65536)
                     if not chunk:
                         raise RuntimeError(response.decode())
                     response += chunk
                 return response[:-5].decode()
 
             def cmd(command):
-                sim.stdin.write((command + '\n').encode())
-                sim.stdin.flush()
+                writer.write((command + '\n').encode())
+                writer.flush()
                 return prompt()
 
             def deposit(addr, data):
@@ -198,8 +226,8 @@ def run():
                 cmd('set es40 node500')
                 assert io(config) == 0xffffffff
             finally:
-                sim.stdin.write(b'quit\n')
-                sim.stdin.flush()
+                writer.write(b'quit\n')
+                writer.flush()
     print('PASS ES40 DE500 serial ROM, 100BASE-TX, NWay, DMA and interrupts')
 
 
