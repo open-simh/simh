@@ -694,10 +694,16 @@ return word == 0xf63fff79 || word == 0xf63fff89 || word == 0xf63fff8a ||
 }
 
 /* V8.3 returns to polling when the run queue points to itself.
-   V8.4 also requires the local CPU's idle bit and a clear wakeup flag. */
+   V8.3 and V8.4 also poll the idle mask and a local flag. */
 #define VMS_IDLE_BEQ  0xe65ffe61u
-#define VMS_IDLE_BLBC 0xe35fff7bu
+#define VMS83_IDLE_BLBC 0xe31fffd1u
+#define VMS84_IDLE_BLBC 0xe35fff7bu
 #define VMS_IDLE_BLBS 0xf39fffe8u
+
+static SIM_INLINE t_bool vms_idle_blbc (uint32 word)
+{
+return word == VMS83_IDLE_BLBC || word == VMS84_IDLE_BLBC;
+}
 
 static const uint32 vms731_idle_prefix[] = {
     0xf2200224, 0xa74dfeb0, 0xa31a16f8, 0x47050011
@@ -710,6 +716,10 @@ static const uint32 vms82_idle_prefix[] = {
     };
 static const uint32 vms83_idle_prefix[] = {
     0xa78dff40, 0xa25c2178, 0xf25ffe65, 0xa2dc2cc8, 0x201c2cc8, 0x42c00532
+    };
+static const uint32 vms83_idle_mask_prefix[] = {
+    0xa78dff40, 0xa77c5458, 0x47650018, 0x2ffe0000, 0xe70000a7,
+    0x2ffe0000, 0x2ffe0000, 0x2ffe0000, 0xa74dffe0, 0xa31a0000
     };
 static const uint32 vms84_idle_prefix[] = {
     0xa78f5468, 0x47e03416, 0x4ac50738, 0x47980018, 0xe7000023,
@@ -2569,7 +2579,7 @@ switch (op) {
         return TRUE;
     case OP_LDBU: case OP_LDWU: case OP_STB: case OP_STW:
         return es40_fast && (arch_mask & AMASK_BWX);
-    case OP_BLBC: return w != VMS_IDLE_BLBC;
+    case OP_BLBC: return !vms_idle_blbc (w);
     case OP_BEQ:  return w != VMS_IDLE_BEQ;
     case OP_BLT: case OP_BLE:
     case OP_BLBS: return w != VMS_IDLE_BLBS;
@@ -4478,7 +4488,7 @@ fast3_br:                                            /* BR, BSR */
     FAST_NEXT;
 
 fast3_blbc:
-    if (w == VMS_IDLE_BLBC) goto fast3_exit_slow;
+    if (vms_idle_blbc (w)) goto fast3_exit_slow;
     FAST_COND_BR ((R[ra] & 1) == 0);
 
 fast3_beq:
@@ -5247,7 +5257,7 @@ while (reason == 0) {
             break;
 
         case OP_BLBC:
-            fh = w == VMS_IDLE_BLBC ? &&fast_exit_slow : &&fast_blbc;
+            fh = vms_idle_blbc (w) ? &&fast_exit_slow : &&fast_blbc;
             goto fast_dec_br;
         case OP_BEQ:
             fh = w == VMS_IDLE_BEQ ? &&fast_exit_slow : &&fast_beq;
@@ -5770,7 +5780,11 @@ while (reason == 0) {
 
     case OP_BLBC:                                       /* BLBC */
         if ((R[ra] & 1) == 0) {                         /* R<0> == 0? */
-            if (sim_idle_enab && ir == VMS_IDLE_BLBC && R[5] == 0 && R[24] == 1 && (R[28] & 1) && R[26] == 0 &&
+            if (sim_idle_enab && ir == VMS83_IDLE_BLBC && R[5] == 1 && (R[27] & 1) && R[24] == 0 &&
+                alpha_vms_idle_branch (inst_pc, vms83_idle_mask_prefix,
+                                       sizeof (vms83_idle_mask_prefix)))
+                alpha_vms_idle ();
+            if (sim_idle_enab && ir == VMS84_IDLE_BLBC && R[5] == 0 && R[24] == 1 && (R[28] & 1) && R[26] == 0 &&
                 alpha_vms_idle_branch (inst_pc, vms84_idle_prefix,
                                        sizeof (vms84_idle_prefix)))
                 alpha_vms_idle ();

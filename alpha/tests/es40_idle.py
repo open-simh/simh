@@ -5,9 +5,9 @@ import tempfile
 from pathlib import Path
 
 
-# Map instruction VA 7000 to PA 3000 and data VA 5700 to PA 5700.
-# HW_RET enters kernel mode. The V7.3 BNE loops if the idle bit is set.
-POLL = """dep cpu palmode 1
+# Map instruction VA 7000 to PA 3000 and data VA 4000 to PA 4000.
+# HW_RET enters kernel mode.
+EV6_SETUP = """dep cpu palmode 1
 dep r12 7000
 dep r13 2100
 dep r14 4000
@@ -24,14 +24,40 @@ dep -l 100C 77EEA000
 dep -l 1010 77EF2100
 dep -l 1014 77EFA100
 dep -l 1018 7BECA000
-dep -l 3000 c3e00073
+dep PC ff0
+dep R5 1
+"""
+
+# The V7.3 BNE loops if the idle bit is set.
+POLL = EV6_SETUP + """dep -l 3000 c3e00073
 dep -l 31d0 a2ee1700
 dep -l 31d4 46e50011
 dep -l 31d8 f63fff89
 dep -l 31dc c3ffff88
-dep -l 5700 1
-dep R5 1
-dep PC ff0"""
+dep -l 5700 1"""
+
+# The second V8.3 loop checks a CPU mask and a local flag. Route all
+# three exits back to the poll so the negative cases keep executing.
+POLL83 = EV6_SETUP + """dep -l 3000 21bf4100
+dep -l 3004 c3e00072
+dep -l 3140 c3e00023
+dep -l 31d0 a78dff40
+dep -l 31d4 a77c5458
+dep -l 31d8 47650018
+dep -l 31dc 2ffe0000
+dep -l 31e0 e70000a7
+dep -l 31e4 2ffe0000
+dep -l 31e8 2ffe0000
+dep -l 31ec 2ffe0000
+dep -l 31f0 a74dffe0
+dep -l 31f4 a31a0000
+dep -l 31f8 e31fffd1
+dep -l 31fc c3fffff4
+dep -l 3480 c3ffff53
+dep -q 4040 0
+dep -q 40e0 4700
+dep -l 4700 0
+dep -q 5458 1"""
 
 
 def run(mode, program=POLL, setting="idle"):
@@ -73,4 +99,8 @@ if __name__ == "__main__":
         # the scheduler signature. This busy loop must never trigger idle.
         moved = POLL.replace("a2ee1700", "a2ee1704").replace("5700 1", "5704 1")
         assert not run(mode, moved), mode
+        assert run(mode, POLL83), mode
+        assert not run(mode, POLL83.replace("5458 1", "5458 0")), mode
+        assert not run(mode, POLL83.replace("4700 0", "4700 1")), mode
+        assert not run(mode, POLL83.replace("31e4 2ffe0000", "31e4 47ff041f")), mode
     print("PASS ES40 idle poll, timer and busy loops")
