@@ -8593,6 +8593,12 @@ uint32 byte_limit;
 uint8 status;
 
 has_data = mikasa_ncr_cmd_data_phase (cdb, &data_phase);
+/* An empty optical drive rejects READ CAPACITY before requesting DATA IN.
+   Let the initiator's SCRIPTS dispatch directly to STATUS. */
+if (!mikasa_ncr_transaction.lun && cdb[0] == 0x25 &&
+    !(dka_unit[target].flags & UNIT_ATT) &&
+    dka_scsi_type (&dka_unit[target])->devtype == SCSI_CDROM)
+    has_data = FALSE;
 prepared_reply = !mikasa_ncr_transaction.lun &&
     (cdb[0] == 0x1A || cdb[0] == 0x5A || cdb[0] == 0x43);
 if (mikasa_ncr_transfer_limit (cdb, &byte_limit) && !byte_limit)

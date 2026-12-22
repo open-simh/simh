@@ -9,6 +9,10 @@ def scsi(target, cdb, count=0, status=0, write=False):
     """Run one NCR script and verify its completion and SCSI status."""
     cdb = bytes.fromhex(cdb)
     ops = [(0x40000000 | target << 16, 0), (0x0A000000 | len(cdb), 0x4000)]
+    if not count and status:
+        # Expect CHECK CONDITION before the target asks for a data transfer.
+        # Jump to the STATUS MOVE, or interrupt with an unexpected phase.
+        ops += [(0x830B0000, 0x2020), (0x98080000, 0xDEAD)]
     if count:
         ops.append(((0x08000000 if write else 0x09000000) | count, 0x6000))
     ops += [(0x0B000001, 0x8000), (0x0F000001, 0x8001),
@@ -105,6 +109,12 @@ detach dka100
 {scsi(1, '12 00 00 00 24 00', 36)}
 if 6000&FFFF!=8005 exit 1
 {scsi(1, '00 00 00 00 00 00', status=2)}
+{scsi(1, '03 00 00 00 12 00', 18)}
+if 6000&FF0000!=020000 exit 1
+if 6008&FF00000000!=3A00000000 exit 1
+dep 6000 DEADBEEF12345678
+{scsi(1, '25 00 00 00 00 00 00 00 00 00', status=2)}
+if 6000!=DEADBEEF12345678 exit 1
 {scsi(1, '03 00 00 00 12 00', 18)}
 if 6000&FF0000!=020000 exit 1
 if 6008&FF00000000!=3A00000000 exit 1
