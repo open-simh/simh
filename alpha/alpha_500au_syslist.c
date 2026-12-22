@@ -37,6 +37,7 @@ extern DEVICE m300x_lance_dev;
 extern DEVICE mikasa_dev;
 extern DEVICE wss_dev;
 extern DEVICE mikasa_eth_dev;
+extern DEVICE dva_dev;
 extern DEVICE dka0_dev;
 extern DEVICE dka100_dev;
 extern DEVICE dka200_dev;
@@ -65,6 +66,7 @@ DEVICE *sim_devices[] = {
     &mikasa_eth_dev,
     &wss_dev,
     &rom_dev,
+    &dva_dev,
     &dka0_dev,
     &dka100_dev,
     &dka200_dev,

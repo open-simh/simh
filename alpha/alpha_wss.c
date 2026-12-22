@@ -172,6 +172,40 @@ update_irq ();
 return SCPE_OK;
 }
 
+static t_bool dma_advance (uint32 channel)
+{
+DMA_CHANNEL *d = &dma[channel];
+
+d->address += (d->mode & 0x20) ? -1 : 1;
+if (d->count-- == 0) {
+    dma_status |= 1u << channel;
+    if (d->mode & 0x10) {
+        d->address = d->base;
+        d->count = d->length;
+        }
+    else
+        dma_mask |= 1u << channel;
+    return TRUE;
+    }
+return FALSE;
+}
+
+/* Device-to-memory transfer on the primary 8237. The peripheral sees
+   terminal count even when auto-initialization reloads the channel. */
+t_bool alpha_dma_receive (uint32 channel, uint8 value, t_bool *terminal)
+{
+DMA_CHANNEL *d = &dma[channel];
+uint32 address = ((uint32)d->page << 16) | d->address;
+
+if ((dma_command & 4) || (dma_mask & (1u << channel)) || (d->mode & 0x0C) != 4)
+    return FALSE;
+if (!(cpu_model == ALPHA_PLATFORM_ES40 ? es40_isa_dma_write_byte (address, value) :
+      mikasa_pci_dma_write_byte (address, value)))
+    return FALSE;
+*terminal = dma_advance (channel);
+return TRUE;
+}
+
 static t_bool dma_next (uint32 channel, uint8 *val)
 {
 DMA_CHANNEL *d = &dma[channel];
@@ -184,16 +218,7 @@ read_ok = cpu_model == ALPHA_PLATFORM_ES40 ? es40_wss_dma_read_byte (address, va
     mikasa_pci_dma_read_byte (address, val);
 if (!read_ok)
     return FALSE;
-d->address += (d->mode & 0x20) ? -1 : 1;
-if (d->count-- == 0) {
-    dma_status |= 1u << channel;
-    if (d->mode & 0x10) {
-        d->address = d->base;
-        d->count = d->length;
-        }
-    else
-        dma_mask |= 1u << channel;
-    }
+dma_advance (channel);
 return TRUE;
 }
 
@@ -479,13 +504,15 @@ switch (port) {
 t_bool wss_io_read (uint32 port, uint8 *val)
 {
 uint32 i;
-if (wss_dev.flags & DEV_DIS)
-    return FALSE;
 if (port >= WSS_BASE && port < WSS_BASE + 8) {
+    if (wss_dev.flags & DEV_DIS)
+        return FALSE;
     *val = codec_read (port);
     sim_debug (1, &wss_dev, "read %03X -> %02X\n", port, *val);
     return TRUE;
     }
+if ((wss_dev.flags & DEV_DIS) && !(dva_dev.units->flags & UNIT_ATT))
+    return FALSE;
 if (port < 8) {
     uint16 word = (port & 1) ? dma[port>>1].count : dma[port>>1].address;
     *val = (uint8)(word >> (high_byte ? 8 : 0));
@@ -508,13 +535,15 @@ return FALSE;
 t_bool wss_io_write (uint32 port, uint8 val)
 {
 uint32 i;
-if (wss_dev.flags & DEV_DIS)
-    return FALSE;
 if (port >= WSS_BASE && port < WSS_BASE + 8) {
+    if (wss_dev.flags & DEV_DIS)
+        return FALSE;
     sim_debug (1, &wss_dev, "write %03X <- %02X\n", port, val);
     codec_write (port, val);
     return TRUE;
     }
+if ((wss_dev.flags & DEV_DIS) && !(dva_dev.units->flags & UNIT_ATT))
+    return FALSE;
 if (port < 16) {
     dma_write (port, val);
     sim_debug (2, &wss_dev, "DMA write %03X <- %02X\n", port, val);

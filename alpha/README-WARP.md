@@ -104,9 +104,24 @@ simulator exposes the supplied 2 MiB raw flash read-only and leaves the
 SROM and TIG validity flags unset because it cannot verify those images.
 Use `SET ES40 NOFLASH` to return to direct SRM startup without a flash file.
 
+For firmware update tests, use `SET ES40 FLASHRW=filename` with a disposable
+copy. This creates a 2 MiB erased flash if the file is absent. Existing
+files must be exactly 2 MiB. Guest programming and erase commands change
+the file in place, including the SRM environment sector. Both raw flash
+modes are mutually exclusive with `SET ES40 NVRAM`. The processor still
+starts from the image selected by `SET ES40 ROM`.
+
 Existing `set es40 rom=clsrmrom.decompressed.rom` commands still work,
 including on builds without zlib. The decompressed format contains the
 little-endian PC and PAL base followed by 2 MiB of RAM.
+
+### Floppy distribution media
+
+On the AlphaServer 1000 and ES40, use `ATTACH -R DVA0 drivers.img` for a
+raw 1,474,560-byte floppy image. Drive A supports reads through the data
+port or ISA DMA channel 2. Media are always write protected. To change
+disks at a driver prompt, stop the simulator with Ctrl-E, use `DETACH DVA0`,
+attach the next image and enter `CONTINUE`.
 
 ### ES40 console settings
 

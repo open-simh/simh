@@ -111,6 +111,7 @@ extern UNIT cpu_unit;
 
 static char es40_rom_path[CBUFSIZE];
 static uint8 *es40_flash_image;
+static FILE *es40_flash_file;
 static FILE *es40_nv_file;
 static char es40_nv_path[CBUFSIZE];
 static uint8 es40_env[ES40_SECTOR_SIZE];
@@ -186,13 +187,53 @@ else if (!asserted)
 es40_fdc_level = asserted;
 }
 
+static t_stat es40_pit_service (UNIT *uptr);
+static double es40_pit_time;
 static t_stat es40_rtc_service (UNIT *uptr);
 static t_stat es40_console_service (UNIT *uptr);
 static UNIT es40_units[] = {
     { UDATA (es40_rtc_service, 0, 0) },
     { UDATA (es40_console_service, 0, 0) },
-    { UDATA (tga_service, 0, 0) }
+    { UDATA (tga_service, 0, 0) },
+    { UDATA (es40_pit_service, 0, 0) }
     };
+
+/* Update the 8254 on port accesses so that software can time a one-shot
+   on channel 2 even before enabling RTC interrupts. Only OUT0 needs an
+   asynchronous event. Preserve fractional input clocks between reads. */
+#define ES40_PIT_HZ 1193182.0
+static void es40_pit_update (void)
+{
+double now = sim_timer_running_time ();
+double elapsed = now - es40_pit_time;
+uint32 ticks;
+
+if (elapsed < 0 || elapsed > 3600.0) {
+    es40_pit_time = now;
+    return;
+    }
+ticks = (uint32)(elapsed * ES40_PIT_HZ);
+if (ticks) {
+    es40_pit_time += ticks / ES40_PIT_HZ;
+    if (alpha_pit_advance (ticks))
+        es40_pic[0].request |= 1;
+    }
+}
+
+static t_stat es40_pit_schedule (void)
+{
+uint32 ticks = alpha_pit_irq_ticks ();
+
+return ticks ? sim_activate_after_d (&es40_units[3], ticks * 1000000.0 / ES40_PIT_HZ) : SCPE_OK;
+}
+
+static t_stat es40_pit_service (UNIT *uptr)
+{
+if (cpu_model != ALPHA_PLATFORM_ES40)
+    return SCPE_OK;
+es40_pit_update ();
+return es40_pit_schedule ();
+}
 
 static uint8 es40_pic_pending (const ES40_PIC *pic);
 
@@ -369,8 +410,12 @@ tga_reset (&es40_units[2], es40_tga && cpu_model == ALPHA_PLATFORM_ES40 ?
     es40_tga_dma_pa : NULL, NULL);
 if (cpu_model == ALPHA_PLATFORM_ES40 && es40_tga)
     alpha_kbc_reset ();
-if (cpu_model == ALPHA_PLATFORM_ES40)
+sim_cancel (&es40_units[3]);
+if (cpu_model == ALPHA_PLATFORM_ES40) {
+    alpha_pit_reset ();
+    es40_pit_time = sim_timer_running_time ();
     alpha_fdc_clear ();
+    }
 es40_pic[0].mask = es40_pic[1].mask = 0xFF;
 if (!es40_env_initialized) {
     memset (es40_env, 0xFF, sizeof (es40_env));
@@ -510,31 +555,45 @@ return TRUE;
 
 static t_stat es40_set_flash (UNIT *uptr, int32 val, CONST char *path, void *desc)
 {
-FILE *file;
+FILE *file = NULL;
 uint8 *image = NULL;
 t_stat status = SCPE_OK;
+t_bool writable = val == 2;
 
 if (val) {
     if (es40_nv_file)
         return sim_messagef (SCPE_ARG, "ES40: select NONVRAM before loading raw flash\n");
     if (!path || !*path)
         return SCPE_ARG;
-    file = sim_fopen (path, "rb");
-    if (!file)
-        return SCPE_OPENERR;
     image = (uint8 *) malloc (ES40_FLASH_SIZE);
     if (!image)
-        status = SCPE_MEM;
-    else if (fread (image, 1, ES40_FLASH_SIZE, file) != ES40_FLASH_SIZE || fgetc (file) != EOF)
-        status = SCPE_FMT;
-    if (ferror (file))
-        status = SCPE_IOERR;
-    fclose (file);
+        return SCPE_MEM;
+    file = sim_fopen (path, writable ? "rb+" : "rb");
+    if (file) {
+        if (fread (image, 1, ES40_FLASH_SIZE, file) != ES40_FLASH_SIZE || fgetc (file) != EOF)
+            status = SCPE_FMT;
+        if (ferror (file))
+            status = SCPE_IOERR;
+        }
+    else if (writable && errno == ENOENT && (file = sim_fopen (path, "wb+x")) != NULL) {
+        memset (image, 0xFF, ES40_FLASH_SIZE);
+        if (fwrite (image, 1, ES40_FLASH_SIZE, file) != ES40_FLASH_SIZE || fflush (file))
+            status = SCPE_IOERR;
+        }
+    else
+        status = SCPE_OPENERR;
+    if (file && (!writable || status != SCPE_OK)) {
+        fclose (file);
+        file = NULL;
+        }
     if (status != SCPE_OK) {
         free (image);
         return status;
         }
     }
+if (es40_flash_file)
+    fclose (es40_flash_file);
+es40_flash_file = file;
 free (es40_flash_image);
 es40_flash_image = image;
 es40_flash_mode = FLASH_ARRAY;
@@ -713,7 +772,7 @@ if (es40_flash_mode == FLASH_AUTOSELECT) {
     switch (index & 0xFFFF) {
         case 0: return 0x01;                            /* AMD manufacturer ID */
         case 1: return 0xAD;                            /* Am29F016 device ID */
-        case 2: return es40_flash_image || index - ES40_ENV_BASE >= ES40_SECTOR_SIZE;
+        case 2: return es40_flash_image ? !es40_flash_file : index - ES40_ENV_BASE >= ES40_SECTOR_SIZE;
         default: return 0;
         }
     }
@@ -722,22 +781,35 @@ if (es40_flash_image)
 return index - ES40_ENV_BASE < ES40_SECTOR_SIZE ? es40_env[index - ES40_ENV_BASE] : 0xFF;
 }
 
+static t_bool es40_flash_store (uint32 index, const uint8 *data, size_t length)
+{
+if (!es40_flash_file)
+    return es40_nv_write (index - ES40_ENV_BASE, data, length);
+if (sim_fseek (es40_flash_file, index, SEEK_SET) ||
+    fwrite (data, 1, length, es40_flash_file) != length || fflush (es40_flash_file)) {
+    sim_messagef (SCPE_IOERR, "ES40: failed to write system flash at %X\n", index);
+    return FALSE;
+    }
+return TRUE;
+}
+
 static t_bool es40_flash_write (uint32 index, uint8 value)
 {
 uint32 address = index & 0x7FFF;
-uint32 offset = index - ES40_ENV_BASE;
-t_bool writable = !es40_flash_image && offset < ES40_SECTOR_SIZE;
+uint32 offset = es40_flash_image ? index : index - ES40_ENV_BASE;
+uint8 *array = es40_flash_image ? es40_flash_image : es40_env;
+t_bool writable = es40_flash_image ? es40_flash_file != NULL : offset < ES40_SECTOR_SIZE;
 
 /* Am29F016 byte programming can only clear bits. The data cycle accepts
    every byte, including F0, which otherwise resets command decoding. */
 if (es40_flash_mode == FLASH_PROGRAM) {
     es40_flash_mode = FLASH_ARRAY;
     if (writable) {
-        value &= es40_env[offset];
-        if (value != es40_env[offset]) {
-            if (!es40_nv_write (offset, &value, 1))
+        value &= array[offset];
+        if (value != array[offset]) {
+            if (!es40_flash_store (index, &value, 1))
                 return FALSE;
-            es40_env[offset] = value;
+            array[offset] = value;
             }
         }
     return TRUE;
@@ -774,8 +846,13 @@ switch (es40_flash_mode) {
     case FLASH_ERASE_CONFIRM:
         es40_flash_mode = FLASH_ARRAY;
         if (writable && value == 0x30) {
-            memset (es40_env, 0xFF, sizeof (es40_env));
-            return es40_nv_write (0, es40_env, sizeof (es40_env));
+            offset &= ~(ES40_SECTOR_SIZE - 1);
+            memset (array + offset, 0xFF, ES40_SECTOR_SIZE);
+            return es40_flash_store (index & ~(ES40_SECTOR_SIZE - 1), array + offset, ES40_SECTOR_SIZE);
+            }
+        if (es40_flash_file && address == 0x5555 && value == 0x10) {
+            memset (array, 0xFF, ES40_FLASH_SIZE);
+            return es40_flash_store (0, array, ES40_FLASH_SIZE);
             }
         break;
     case FLASH_PROGRAM:
@@ -935,6 +1012,16 @@ t_uint64 pa;
 if ((es40_pci_reset & 0x20) || !es40_pci_dma_pa (0, addr, &pa))
     return FALSE;
 *value = (uint8)ReadPB (pa);
+return TRUE;
+}
+
+t_bool es40_isa_dma_write_byte (uint32 addr, uint8 value)
+{
+t_uint64 pa;
+
+if ((es40_pci_reset & 0x20) || !es40_pci_dma_pa (0, addr, &pa))
+    return FALSE;
+WritePB (pa, value);
 return TRUE;
 }
 
@@ -1451,6 +1538,13 @@ if (es40_tga && !(es40_pci_reset & 0x20)) {
         return TRUE;
         }
     }
+if (length == L_BYTE && !(es40_pci_reset & 0x20) &&
+    (pa - ES40_ISA_IO - 0x40 < 4 || pa == ES40_ISA_IO + 0x61)) {
+    uint32 port = (uint32)(pa - ES40_ISA_IO);
+    es40_pit_update ();
+    *value = alpha_pit_read (port);
+    return TRUE;
+    }
 if (length == L_BYTE && pa - ES40_ISA_IO < 0x10000 &&
     !(es40_pci_reset & 0x20) && wss_io_read ((uint32)(pa - ES40_ISA_IO), &byte)) {
     *value = byte;
@@ -1587,6 +1681,17 @@ if (es40_tga && !(es40_pci_reset & 0x20)) {
         alpha_kbc_write ((uint32)(pa - ES40_ISA_IO), (uint8)value);
         return TRUE;
         }
+    }
+if (length == L_BYTE && !(es40_pci_reset & 0x20) &&
+    (pa - ES40_ISA_IO - 0x40 < 4 || pa == ES40_ISA_IO + 0x61)) {
+    uint32 port = (uint32)(pa - ES40_ISA_IO);
+    es40_pit_update ();
+    alpha_pit_write (port, (uint8)value);
+    if (port == 0x40 || port == 0x43) {
+        sim_cancel (&es40_units[3]);
+        es40_pit_schedule ();
+        }
+    return TRUE;
     }
 if (length == L_BYTE && pa - ES40_ISA_IO < 0x10000 &&
     !(es40_pci_reset & 0x20) && wss_io_write ((uint32)(pa - ES40_ISA_IO), (uint8)value))
@@ -1756,6 +1861,8 @@ static MTAB es40_mod[] = {
       es40_set_nvram, NULL, NULL, "Keep current SRM settings in memory only" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 1, NULL, "FLASH",
       es40_set_flash, NULL, NULL, "Load a read-only 2 MiB raw system flash image" },
+    { MTAB_XTD | MTAB_VDV | MTAB_VALR | MTAB_NC, 2, NULL, "FLASHRW",
+      es40_set_flash, NULL, NULL, "Load or create a writable 2 MiB raw system flash image" },
     { MTAB_XTD | MTAB_VDV, 0, NULL, "NOFLASH",
       es40_set_flash, NULL, NULL, "Return to the simulated flash and SRM environment" },
     { MTAB_XTD | MTAB_VDV | MTAB_VALR, 0, NULL, "HALT",
@@ -1766,7 +1873,7 @@ static MTAB es40_mod[] = {
     };
 
 DEVICE es40_dev = {
-    .name = "ES40", .units = es40_units, .numunits = 3,
+    .name = "ES40", .units = es40_units, .numunits = 4,
     .modifiers = es40_mod, .aradix = 16, .awidth = 44, .aincr = 1,
     .dradix = 16, .dwidth = 64, .reset = es40_reset
     };

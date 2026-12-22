@@ -6,8 +6,8 @@ from pathlib import Path
 
 
 def run(simulator, es40):
-    commands = ["set on", "on error exit 1", "on step ignore",
-                "set cpu es40" if es40 else "set cpu alphaserver1000-4/266"]
+    model = "set cpu es40" if es40 else "set cpu alphaserver1000-4/266"
+    commands = ["set on", "on error exit 1", "on step ignore", model]
     if es40:
         # Byte accesses through the EV6 43-bit kernel superpage.
         commands.extend(("reset es40", "dep cpu palmode 1", "dep R13 4",
@@ -113,15 +113,70 @@ def run(simulator, es40):
     irq(True)
     command(8)
     result(0xc0, 0)
+    commands.append("attach -r dva0 test.img")
+    check(0x3f7, 0x80)
+    command(7, 0)
+    command(8)
+    result(0x20, 0)
+    check(0x3f7, 0)
+    command(4, 0)
+    result(0x78)
+    command(0x4a, 0)
+    result(0, 0, 0, 0, 0, 1, 2)
+    if es40:
+        # Direct window on hose 0 for the ISA bridge.
+        commands.extend(("dep cpu palmode 1", "dep R7 80180000000", "dep R22 1",
+                         "dep -l FF4 7EC71000", "dep PC FF4", "step 1"))
+    # Program channel 2 to read two sectors across the head boundary.
+    for port, byte in [(10, 6), (12, 0), (4, 0), (4, 0x20), (0x81, 1),
+                       (5, 0xff), (5, 3), (11, 0x46), (10, 2)]:
+        write(port, byte)
+    command(3, 0xdf, 2)
+    command(0xe6, 0, 0, 0, 18, 2, 18, 0x1b, 0xff)
+    result(4, 0, 0, 0, 1, 2, 2)
+    check(8, 4, 4)
+    check(8, 0, 4)
+    commands.extend(("if 12000!=4141414141414141 exit 1",
+                     "if 123F8!=4242424242424242 exit 1"))
+    command(0x46, 0, 0, 0, 19, 2, 19, 0x1b, 0xff)
+    result(0x40, 4, 0, 0, 0, 19, 2)
+    command(0x45, 0, 0, 0, 1, 2, 18, 0x1b, 0xff)
+    result(0x40, 2, 0, 0, 0, 1, 2)
+    # Programmed I/O keeps NDMA set until the last byte of the track.
+    command(3, 0xaf, 3)
+    command(0x46, 0, 0, 0, 18, 2, 18, 0x1b, 0xff)
+    for i in range(512):
+        if i in (0, 511):
+            check(0x3f4, 0xf0)
+        check(0x3f5, 0x41)
+    result(0x40, 0x80, 0, 1, 0, 1, 2)
+    command(0x46, 0, 0, 0, 18, 2, 18, 0x1b, 0xff)
+    check(0x3f5, 0x41)
+    commands.append("detach dva0")
+    result(0x40, 4, 0, 0, 0, 18, 2)
+    check(0x3f7, 0x80)
     commands.append("exit 0")
     with tempfile.TemporaryDirectory() as work:
         script = Path(work) / "fdc.ini"
+        image = Path(work) / "test.img"
+        data = bytearray(1440 * 1024)
+        data[17*512:19*512] = b"A" * 512 + b"B" * 512
+        image.write_bytes(data)
         script.write_text("\n".join(commands) + "\n")
         proc = subprocess.run([simulator.resolve(), script], cwd=work, text=True,
                               capture_output=True, timeout=30)
         if proc.returncode or "%SIM-ERROR" in proc.stdout:
             raise RuntimeError(proc.stdout[-1000:] + proc.stderr[-500:])
-    print("PASS", "ES40" if es40 else "Mikasa", "FDC reset, IRQ6, command phases and empty drive")
+        assert image.read_bytes() == data
+        # Reject truncated and oversized images without modifying the input.
+        for size in (len(data) - 1, len(data) + 1):
+            image.write_bytes(bytes(size))
+            script.write_text(model + "\nattach dva0 test.img\nquit\n")
+            proc = subprocess.run([simulator.resolve(), script], cwd=work, text=True,
+                                  capture_output=True, timeout=30)
+            assert "expected a 1440 KiB raw diskette" in proc.stdout
+            assert image.read_bytes() == bytes(size)
+    print("PASS", "ES40" if es40 else "Mikasa", "FDC reset, IRQ6, media checks, DMA and programmed I/O")
 
 
 if __name__ == "__main__":

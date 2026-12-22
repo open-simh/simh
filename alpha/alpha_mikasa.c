@@ -1300,6 +1300,7 @@ return enabled != 0;
 #define MIKASA_FDC_DSR_POWERDOWN    0x40
 #define MIKASA_FDC_DSR_RESET        0x80
 #define MIKASA_FDC_MSR_BUSY         0x10
+#define MIKASA_FDC_MSR_NDMA         0x20
 #define MIKASA_FDC_MSR_DIO          0x40
 #define MIKASA_FDC_MSR_RQM          0x80
 
@@ -2433,7 +2434,6 @@ static t_bool mikasa_disk_read (uint32 unit, t_uint64 lbn, t_uint64 bytes,
 static t_bool mikasa_disk_write (uint32 unit, t_uint64 lbn, t_uint64 bytes,
     uint8 *buf, t_uint64 *done, t_uint64 *status);
 static t_bool mikasa_pci_dma_addr_to_pa (uint32 addr, t_uint64 *pa);
-static t_bool mikasa_pci_dma_write_byte (uint32 addr, uint8 val);
 static t_bool mikasa_pci_dma_read_long (uint32 addr, uint32 *val);
 static void mikasa_write_phys_long (t_uint64 pa, t_uint64 dat);
 static void mikasa_write_phys_quad (t_uint64 pa, t_uint64 dat);
@@ -2494,7 +2494,6 @@ static uint8 mikasa_uart_read (uint32 port);
 static void mikasa_uart_write (uint32 port, uint8 val);
 static void mikasa_rtc_update_irq (void);
 static uint32 mikasa_rtc_periodic_hz (void);
-static void mikasa_pit_reset (void);
 static uint8 mikasa_pit_read (uint32 port);
 static void mikasa_pit_write (uint32 port, uint8 val);
 static void mikasa_pit_tick (void);
@@ -2697,6 +2696,7 @@ static struct {
     uint8 dor, dsr, config, pretrk, perpendicular;
     uint8 cmd[9], count, length;
     uint8 result[10], index, remaining;
+    uint32 pio_offset, pio_left;
     uint32 position[4];                    /* PCN reports only the low byte */
     uint8 st0[4], pending;
     uint8 specify[2];
@@ -3813,10 +3813,11 @@ sim_activate (uptr, delay);
 return SCPE_OK;
 }
 
-static void mikasa_pit_reset (void)
+void alpha_pit_reset (void)
 {
 uint32 i;
 
+mikasa_portb = 0;
 memset (mikasa_pit, 0, sizeof (mikasa_pit));
 for (i = 0; i < MIKASA_PIT_CHANNELS; i++) {
     mikasa_pit[i].access = MIKASA_PIT_ACCESS_LOHI;
@@ -3827,7 +3828,6 @@ for (i = 0; i < MIKASA_PIT_CHANNELS; i++) {
     mikasa_pit[i].out = TRUE;
     }
 mikasa_pit_accum = 0;
-mikasa_pic_set_irq (MIKASA_PIT_IRQ, FALSE);
 return;
 }
 
@@ -3855,12 +3855,27 @@ uint8 status = (pit->out ? MIKASA_PIT_STATUS_OUT : 0) |
 return status;
 }
 
+/* Keep the period in input clocks. The square-wave counter presented to
+   the CPU counts down by two in each half, with an extra high clock for
+   odd divisors. A divisor of 65536 reads back as zero. */
+static uint16 mikasa_pit_count (const MIKASA_PIT_CHANNEL *pit)
+{
+uint32 ticks = pit->counter;
+
+if (pit->mode == MIKASA_PIT_MODE_SQUARE && ticks) {
+    if (ticks > pit->reload / 2)
+        return (uint16)(ticks == pit->reload ? ticks : 2 * (ticks - pit->reload / 2));
+    return (uint16)(2 * ticks);
+    }
+return (uint16)ticks;
+}
+
 static void mikasa_pit_latch_count (uint32 chan)
 {
 MIKASA_PIT_CHANNEL *pit = &mikasa_pit[chan];
 
 if (!pit->latched) {
-    pit->latch = pit->counter & 0xFFFFu;
+    pit->latch = mikasa_pit_count (pit);
     pit->latched = TRUE;
     pit->read_state = 0;
     }
@@ -3916,7 +3931,7 @@ if (pit->status_latched) {
     return pit->status;
     }
 ret = mikasa_pit_read_counter (pit,
-    pit->latched ? pit->latch : (pit->counter & 0xFFFFu), &done);
+    pit->latched ? pit->latch : mikasa_pit_count (pit), &done);
 if (pit->latched && done)
     pit->latched = FALSE;
 sim_debug (MIKASA_DBG_BOOT, &mikasa_dev,
@@ -4043,8 +4058,22 @@ return;
 
 static void mikasa_pit_tick (void)
 {
-uint32 delta = mikasa_pit_delta ();
+if (alpha_pit_advance (mikasa_pit_delta ())) {
+    mikasa_pic_set_irq (MIKASA_PIT_IRQ, FALSE);
+    mikasa_pic_set_irq (MIKASA_PIT_IRQ, TRUE);
+    }
+}
+
+uint32 alpha_pit_irq_ticks (void)
+{
+return mikasa_pit[0].running ? mikasa_pit[0].counter : 0;
+}
+
+/* Return the rising edge of OUT0 to the board's interrupt controller. */
+t_bool alpha_pit_advance (uint32 delta)
+{
 uint32 chan;
+t_bool irq = FALSE;
 
 for (chan = 0; chan < MIKASA_PIT_CHANNELS; chan++) {
     MIKASA_PIT_CHANNEL *pit = &mikasa_pit[chan];
@@ -4054,6 +4083,10 @@ for (chan = 0; chan < MIKASA_PIT_CHANNELS; chan++) {
         continue;
     if (delta < pit->counter) {
         pit->counter -= delta;
+        if (pit->mode == MIKASA_PIT_MODE_SQUARE)
+            pit->out = pit->counter > pit->reload / 2;
+        else if (pit->mode == MIKASA_PIT_MODE_RATE)
+            pit->out = pit->counter != 1;
         continue;
         }
     remain = delta - pit->counter;
@@ -4061,9 +4094,7 @@ for (chan = 0; chan < MIKASA_PIT_CHANNELS; chan++) {
     if (chan == 0) {
         sim_debug (MIKASA_DBG_IO, &mikasa_dev,
             "PIT0 IRQ reload=%u remain=%u\n", pit->reload, remain);
-        /* Model the rising edge and leave OUT high until the next pulse. */
-        mikasa_pic_set_irq (MIKASA_PIT_IRQ, FALSE);
-        mikasa_pic_set_irq (MIKASA_PIT_IRQ, TRUE);
+        irq = TRUE;
         }
     if ((pit->mode == MIKASA_PIT_MODE_TERMINAL) ||
         (pit->mode == MIKASA_PIT_MODE_ONESHOT) ||
@@ -4073,13 +4104,13 @@ for (chan = 0; chan < MIKASA_PIT_CHANNELS; chan++) {
         pit->counter = 0;
         continue;
         }
-    if (pit->reload != 0)
-        remain = remain % pit->reload;
-    pit->counter = pit->reload - remain;
-    if (pit->counter == 0)
-        pit->counter = pit->reload;
+    pit->counter = pit->reload - remain % pit->reload;
+    if (pit->mode == MIKASA_PIT_MODE_SQUARE)
+        pit->out = pit->counter > pit->reload / 2;
+    else if (pit->mode == MIKASA_PIT_MODE_RATE)
+        pit->out = pit->counter != 1;
     }
-return;
+return irq;
 }
 
 static void mikasa_pit_set_gate (uint32 chan, t_bool state)
@@ -4093,6 +4124,10 @@ pit = &mikasa_pit[chan];
 old = pit->gate;
 pit->gate = state;
 if (!state) {
+    if (pit->mode == MIKASA_PIT_MODE_RATE || pit->mode == MIKASA_PIT_MODE_SQUARE) {
+        pit->counter = pit->reload;
+        pit->out = TRUE;
+        }
     pit->running = FALSE;
     return;
     }
@@ -4123,6 +4158,19 @@ mikasa_portb = val & (MIKASA_PORTB_GATE2 | MIKASA_PORTB_SPKR);
 mikasa_pit_set_gate (2, (val & MIKASA_PORTB_GATE2) != 0);
 sim_debug (MIKASA_DBG_IO, &mikasa_dev, "PORTB write %02X\n", val);
 return;
+}
+
+uint8 alpha_pit_read (uint32 port)
+{
+return port == MIKASA_ISA_PORTB ? mikasa_portb_read () : mikasa_pit_read (port);
+}
+
+void alpha_pit_write (uint32 port, uint8 value)
+{
+if (port == MIKASA_ISA_PORTB)
+    mikasa_portb_write (value);
+else
+    mikasa_pit_write (port, value);
 }
 
 static uint8 mikasa_ocp_read (uint32 reg)
@@ -9979,7 +10027,110 @@ sim_debug (MIKASA_DBG_IO, &mikasa_dev, "VGA write %03X=%02X\n", port, val);
 return;
 }
 
-/* PC/AT floppy controller with an empty drive A. The command FIFO and
+/* A 1.44 MB PC floppy has 80 cylinders, two heads and 18 512-byte sectors.
+   Treat distribution diskettes as write protected. */
+#define DVA_SECTORS 18u
+#define DVA_CYLINDERS 80u
+#define DVA_SIZE (DVA_CYLINDERS * 2 * DVA_SECTORS * 512)
+static UNIT dva_unit = {
+    UDATA (NULL, UNIT_FIX | UNIT_ATTABLE | UNIT_ROABLE | UNIT_BUFABLE | UNIT_MUSTBUF, DVA_SIZE)
+    };
+static t_bool dva_changed;
+static DEBTAB dva_debug[] = { { "IO", 1 }, { NULL } };
+
+static t_stat dva_attach (UNIT *uptr, CONST char *path)
+{
+int32 saved = sim_switches;
+t_stat status;
+
+if (cpu_model != ALPHA_PLATFORM_ES40 && cpu_model != ALPHA_PLATFORM_MIKASA)
+    return SCPE_NOFNC;
+sim_switches |= SWMASK ('R');
+status = attach_unit (uptr, path);
+sim_switches = saved;
+if (status != SCPE_OK)
+    return status;
+if (uptr->hwmark != DVA_SIZE || sim_fsize_ex (uptr->fileref) != DVA_SIZE) {
+    detach_unit (uptr);
+    return sim_messagef (SCPE_FMT, "DVA0: expected a 1440 KiB raw diskette\n");
+    }
+dva_changed = TRUE;
+return SCPE_OK;
+}
+
+static t_stat dva_detach (UNIT *uptr)
+{
+if (mikasa_fdc.pio_left) {
+    mikasa_fdc.pio_left = 0;
+    mikasa_fdc.result[0] |= 0x40;
+    mikasa_fdc.result[1] = 0x04;
+    }
+return detach_unit (uptr);
+}
+
+DEVICE dva_dev = {
+    .name = "DVA", .units = &dva_unit, .numunits = 1,
+    .aradix = 16, .awidth = 32, .aincr = 1, .dradix = 16, .dwidth = 8,
+    .attach = dva_attach, .detach = dva_detach, .flags = DEV_DEBUG, .debflags = dva_debug
+    };
+
+static uint32 dva_offset (const uint8 *id)
+{
+return ((id[0] * 2 + id[1]) * DVA_SECTORS + id[2] - 1) * 512;
+}
+
+/* Advance the CHRN result past the transferred sector. A multi-track
+   read continues on head 1 only when it started on head 0. */
+static uint8 dva_advance (const uint8 *cmd, uint8 *id, t_bool terminal)
+{
+if (id[2] == cmd[6]) {
+    id[2] = 1;
+    if ((cmd[0] & 0x80) && !id[1])
+        id[1] = 1;
+    else {
+        if (cmd[0] & 0x80)
+            id[1] = 0;
+        ++id[0];
+        return terminal ? 0 : 0x80;                    /* End of cylinder */
+        }
+    }
+else
+    ++id[2];
+return !terminal && id[2] > DVA_SECTORS ? 0x04 : 0;
+}
+
+static uint8 dva_read (const uint8 *cmd, uint8 *id)
+{
+uint32 i, offset;
+uint8 status;
+t_bool terminal = FALSE;
+const uint8 *data = (const uint8 *)dva_unit.filebuf;
+
+if (id[0] >= DVA_CYLINDERS || id[1] > 1 || id[1] != ((cmd[1] >> 2) & 1) ||
+    !id[2] || id[2] > DVA_SECTORS || id[3] != 2 || id[2] > cmd[6])
+    return 0x04;                                        /* No data */
+if (mikasa_fdc.config & 0x40)                           /* Implied seek */
+    mikasa_fdc.position[0] = id[0];
+if (mikasa_fdc.position[0] != id[0])
+    return 0x04;
+if (mikasa_fdc.specify[1] & 1) {                       /* Programmed I/O */
+    mikasa_fdc.pio_offset = dva_offset (id);
+    mikasa_fdc.pio_left = 512;
+    return 0;
+    }
+if (!(mikasa_fdc.dor & MIKASA_FDC_DOR_GATE))
+    return 0x10;
+do {
+    offset = dva_offset (id);
+    for (i = 0; i < 512 && !terminal; ++i)
+        if (!alpha_dma_receive (2, data[offset + i], &terminal))
+            return 0x10;                                /* Overrun */
+    status = dva_advance (cmd, id, terminal);
+    } while (!terminal && !status);
+return status;
+}
+
+/* PC/AT floppy controller. The command FIFO and
    result FIFO share port 3F5, but writes to the data rate register must
    never appear in the main status register at port 3F4. */
 void alpha_fdc_clear (void)
@@ -10003,6 +10154,7 @@ uint32 i;
 
 mikasa_fdc_irq (FALSE);
 mikasa_fdc.dsr &= ~MIKASA_FDC_DSR_POWERDOWN;
+mikasa_fdc.pio_left = 0;
 mikasa_fdc.count = mikasa_fdc.remaining = 0;
 mikasa_fdc.config = 0x20;                   /* FIFO disabled, polling enabled */
 mikasa_fdc.pretrk = 0;
@@ -10056,6 +10208,8 @@ switch (op) {
         break;
     case 0x04:                              /* Sense drive status */
         result[0] = 0x28 | (cmd[1] & 7);
+        if (!drive && (dva_unit.flags & UNIT_ATT))
+            result[0] |= 0x40;                          /* Write protected */
         if (drive == 0 && mikasa_fdc.position[0] == 0)
             result[0] |= 0x10;
         mikasa_fdc.remaining = 1;
@@ -10082,6 +10236,8 @@ switch (op) {
             *position = 0;
             mikasa_fdc.st0[drive] |= 0x50;  /* Seek past track zero */
             }
+        if (!drive && (dva_unit.flags & UNIT_ATT))
+            dva_changed = FALSE;
         mikasa_fdc.pending |= 1u << drive;
         mikasa_fdc_irq (TRUE);
         break;
@@ -10125,12 +10281,29 @@ switch (op) {
         mikasa_fdc.pretrk = cmd[3];
         break;
     case 0x02: case 0x05: case 0x06: case 0x09: case 0x0A: case 0x0C: case 0x0D:
-        /* No medium. Terminate data commands without requesting DMA. */
         memset (result, 0, 7);
         result[0] = 0x40 | (cmd[1] & 7);
         result[1] = 0x01;                   /* Missing address mark */
         if (mikasa_fdc.length == 9)
             memcpy (result + 3, cmd + 2, 4);
+        if (!drive && (dva_unit.flags & UNIT_ATT)) {
+            if (op == 0x0A && mikasa_fdc.position[0] < DVA_CYLINDERS) {
+                result[1] = 0;
+                result[3] = (uint8) mikasa_fdc.position[0];
+                result[4] = (cmd[1] >> 2) & 1;
+                result[5] = 1;
+                result[6] = 2;
+                }
+            else if (op == 0x06)
+                result[1] = dva_read (cmd, result + 3);
+            else if (op == 0x05 || op == 0x09 || op == 0x0D)
+                result[1] = 0x02;                      /* Not writable */
+            if (!result[1])
+                result[0] = result[4] << 2;
+            }
+        sim_debug (1, &dva_dev, "FDC %02X unit/head %02X CHRN %u/%u/%u/%u EOT %u PCN %u ST %02X %02X %02X\n",
+                   cmd[0], cmd[1], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6], mikasa_fdc.position[drive],
+                   result[0], result[1], result[2]);
         mikasa_fdc.remaining = 7;
         mikasa_fdc_irq (TRUE);
         break;
@@ -10149,7 +10322,7 @@ switch (reg) {
         if (!(mikasa_fdc.dor & MIKASA_FDC_DOR_RUN) ||
             (mikasa_fdc.dsr & MIKASA_FDC_DSR_POWERDOWN))
             return 0;
-        return MIKASA_FDC_MSR_RQM |
+        return MIKASA_FDC_MSR_RQM | (mikasa_fdc.pio_left ? MIKASA_FDC_MSR_NDMA : 0) |
             (mikasa_fdc.remaining ? MIKASA_FDC_MSR_DIO | MIKASA_FDC_MSR_BUSY :
             (mikasa_fdc.count ? MIKASA_FDC_MSR_BUSY : 0));
     case 5:
@@ -10157,9 +10330,23 @@ switch (reg) {
             return 0xFF;
         if (mikasa_fdc.irq)
             mikasa_fdc_irq (FALSE);
+        if (mikasa_fdc.pio_left) {
+            uint8 byte = ((uint8 *)dva_unit.filebuf)[mikasa_fdc.pio_offset++];
+            if (!--mikasa_fdc.pio_left) {
+                uint8 *result = mikasa_fdc.result;
+                result[1] = dva_advance (mikasa_fdc.cmd, result + 3, FALSE);
+                result[0] = (result[1] ? 0x40 : 0) | (result[4] << 2);
+                if (!result[1]) {
+                    mikasa_fdc.pio_offset = dva_offset (result + 3);
+                    mikasa_fdc.pio_left = 512;
+                    }
+                }
+            mikasa_fdc_irq (TRUE);
+            return byte;
+            }
         mikasa_fdc.remaining--;
         return mikasa_fdc.result[mikasa_fdc.index++];
-    case 7: return 0x80;                    /* Disk change */
+    case 7: return !(dva_unit.flags & UNIT_ATT) || (mikasa_fdc.dor & 3) || dva_changed ? 0x80 : 0;
     default: return 0;
     }
 }
@@ -10172,6 +10359,7 @@ switch (reg) {
     case 2:
         mikasa_fdc.dor = val;
         if (!(val & MIKASA_FDC_DOR_RUN)) {
+            mikasa_fdc.pio_left = 0;
             mikasa_fdc.count = mikasa_fdc.remaining = mikasa_fdc.pending = 0;
             mikasa_fdc_irq (FALSE);
             }
@@ -31497,7 +31685,7 @@ if (!mikasa_pci_dma_addr_to_pa (addr, &pa))
 return TRUE;
 }
 
-static t_bool mikasa_pci_dma_write_byte (uint32 addr, uint8 val)
+t_bool mikasa_pci_dma_write_byte (uint32 addr, uint8 val)
 {
 t_uint64 pa;
 
@@ -47984,8 +48172,8 @@ memset (mikasa_dma_page_reg, 0, sizeof (mikasa_dma_page_reg));
 mikasa_irq_update ();
 mikasa_cfg_index = 0;
 memset (mikasa_cfg_reg, 0, sizeof (mikasa_cfg_reg));
-mikasa_portb = 0;
-mikasa_pit_reset ();
+alpha_pit_reset ();
+mikasa_pic_set_irq (MIKASA_PIT_IRQ, FALSE);
 alpha_kbc_reset ();
 mikasa_rtc_index = 0;
 mikasa_rtc_periodic_accum = 0;

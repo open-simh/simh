@@ -63,6 +63,25 @@ def main():
         raw.write_bytes(bytes([0xA5]) * 0x200000)
         run(root, ERASE + program(0) + [(ENV, 0xA5, 'read')], 'set es40 flash=raw.bin')
         assert raw.read_bytes() == bytes([0xA5]) * 0x200000
+        # A separate writable flash starts erased. Program across a sector
+        # boundary and verify protection status and persistence after reload.
+        setup = 'set es40 flashrw=update.bin'
+        select = UNLOCK + [(0x5555, 0x90)]
+        reset = [(0, 0xF0)]
+        last = 0x1FFFFF
+        run(root, select + [(0x100002, 0, 'read')] + reset
+            + program(0xF0, last) + program(0x5F, last)
+            + program(0x34, 0x1EFFFF) + program(0x42), setup)
+        run(root, [(last, 0x50, 'read'), (ENV, 0x42, 'read')]
+            + ERASE[:-1] + [(0x1F0100, 0x30)], setup)
+        run(root, [(last, 0xFF, 'read'), (0x1EFFFF, 0x34, 'read'),
+                   (ENV, 0x42, 'read')] + select + [(2, 1, 'read')] + reset
+            + ERASE + program(0, last), 'set es40 flash=update.bin')
+        run(root, ['set noon', 'set es40 flashrw=bad.nvr', 'set on',
+                   (ENV, 0x42, 'read'), (last, 0xFF, 'read')]
+            + ERASE[:-1] + [(0x5555, 0x10)], setup)
+        assert bad.read_bytes() == bytes(81928)
+        assert (root / 'update.bin').read_bytes() == b'\xff' * 0x200000
     print('PASS ES40 environment flash and RMC EEPROM persistence')
 
 
