@@ -34,9 +34,14 @@ def console(binary):
             try:
                 yield stream, stream
             finally:
-                stream.close()
+                # Keep the terminal alive until libedit has read the quit line.
+                deadline = time.monotonic() + 10
+                while sim.poll() is None:
+                    remaining = max(0, deadline - time.monotonic())
+                    if not select.select([stream], [], [], remaining)[0] or not stream.read(4096):
+                        break
                 try:
-                    sim.wait(timeout=10)
+                    sim.wait(timeout=max(1, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     sim.kill()
                     sim.wait()
