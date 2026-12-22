@@ -635,6 +635,40 @@ DEVICE cpu_dev = {
     NULL, &cpu_set_size, NULL
     };
 
+/* SIMH calibrates once a second.  Correct the phase between calibrations
+   when instruction throughput changes, keeping one timer service per tick.
+   Spread the correction over several ticks and leave PALcode time to run. */
+int32 alpha_rtc_delay (ALPHA_RTC_PHASE *phase, uint32 rate, int32 timer)
+{
+int32 delay = sim_rtcn_calb (rate, timer);
+double now, error, scale;
+
+/* Slower rates can be SIMH's calibration source, which requires using
+   the calibrated delay unchanged. */
+if (rate <= 1000 || sim_step || delay <= 0) {
+    phase->rate = 0;
+    return delay > 0 ? delay : 1;
+    }
+now = sim_timer_running_time ();
+if (rate != phase->rate || now < phase->deadline - 1.0 || now > phase->deadline + 2.0) {
+    phase->deadline = now;
+    phase->rate = rate;
+    }
+/* Express the phase error in ticks.  Multiply the delay when early and
+   divide when late, so losing a few ticks cannot drive it to zero. */
+error = (phase->deadline - now) * rate / 4.0;
+phase->deadline += 1.0 / rate;
+scale = error < 0 ? 1.0 / (1.0 - error) : 1.0 + error;
+if (scale < 1.0 / 64)
+    scale = 1.0 / 64;
+if (scale > 32.0)
+    scale = 32.0;
+if (delay * scale > INT32_MAX)
+    return INT32_MAX;
+delay = (int32) (delay * scale + 0.5);
+return delay > 0 ? delay : 1;
+}
+
 static void alpha_idle (uint32 timer, t_bool respect_ipl)
 {
 if (sim_idle_enab && !sim_step && !pal_eval_intr (respect_ipl)) {

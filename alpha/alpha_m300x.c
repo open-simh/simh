@@ -112,8 +112,7 @@ static double rtc_second, rtc_periodic;
 t_uint64 m300x_pcc_step = 0;
 static t_bool m300x_rt = FALSE;
 static time_t rt_last_sec;
-static double rt_deadline;
-static uint32 rt_rate;
+static ALPHA_RTC_PHASE rt_phase;
 extern void m300x_sfb_clock (double cycles_per_instruction);
 static t_bool rtc_initialized;
 static enum { RTC_LOCAL, RTC_UTC, RTC_OSF } m300x_rtc_mode = RTC_LOCAL;
@@ -230,40 +229,6 @@ if (rtc[RTC_CSRC] & rtc[RTC_CSRB] & (RTC_PF | RTC_AF | RTC_UF)) {
     }
 }
 
-/* SIMH calibrates once a second.  Correct the phase between calibrations
-   when instruction throughput changes, keeping one timer service per tick.
-   Spread the correction over several ticks and leave PALcode time to run. */
-static int32 rtc_realtime_delay (uint32 rate)
-{
-int32 delay = sim_rtcn_calb (rate, M300X_CLOCK_TMR);
-double now, error, scale;
-
-/* Slower rates can be SIMH's calibration source, which requires using
-   the calibrated delay unchanged. */
-if (rate <= 1000 || sim_step || delay <= 0) {
-    rt_rate = 0;
-    return delay > 0 ? delay : 1;
-    }
-now = sim_timer_running_time ();
-if (rate != rt_rate || now < rt_deadline - 1.0 || now > rt_deadline + 2.0) {
-    rt_deadline = now;
-    rt_rate = rate;
-    }
-/* Express the phase error in ticks.  Multiply the delay when early and
-   divide when late, so losing a few ticks cannot drive it to zero. */
-error = (rt_deadline - now) * rate / 4.0;
-rt_deadline += 1.0 / rate;
-scale = error < 0 ? 1.0 / (1.0 - error) : 1.0 + error;
-if (scale < 1.0 / 64)
-    scale = 1.0 / 64;
-if (scale > 32.0)
-    scale = 32.0;
-if (delay * scale > INT32_MAX)
-    return INT32_MAX;
-delay = (int32) (delay * scale + 0.5);
-return delay > 0 ? delay : 1;
-}
-
 static t_stat m300x_rtc_svc (UNIT *uptr)
 {
 double now = sim_gtime ();
@@ -292,7 +257,7 @@ if (m300x_rt) {
     if (hz)
         rtc[RTC_CSRC] |= RTC_PF;
     rtc_update_irq ();
-    delay = rtc_realtime_delay (service_hz);
+    delay = alpha_rtc_delay (&rt_phase, service_hz, M300X_CLOCK_TMR);
     if (delay > 0)
         m300x_pcc_step = ((t_uint64) alpha_cpu_get_profile ()->frequency_hz << 32) /
             ((t_uint64) service_hz * (uint32) delay);
@@ -345,7 +310,7 @@ if (restart && !m300x_rt)
 if (m300x_rt) {
     if (!sim_is_active (&m300x_unit[0])) {
         rt_last_sec = time (NULL);
-        rt_rate = 0;
+        rt_phase.rate = 0;
         sim_activate (&m300x_unit[0], sim_rtcn_init_unit (&m300x_unit[0],
             (int32) (clock / (hz? hz: 64)), M300X_CLOCK_TMR));
         }

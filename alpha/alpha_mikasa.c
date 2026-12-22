@@ -2684,6 +2684,7 @@ static uint8 mikasa_rtc_reg[128] = { 0 };
 static uint32 mikasa_rtc_periodic_accum = 0;
 static uint32 mikasa_rtc_phase = 0;
 static uint32 mikasa_clock_service_hz = MIKASA_CLOCK_HZ;
+static ALPHA_RTC_PHASE mikasa_clock_phase;
 static uint32 mikasa_poll_accum = 0;
 static time_t mikasa_rtc_last_update = 0;
 static time_t mikasa_rtc_last_alarm = 0;
@@ -3730,6 +3731,7 @@ return;
 
 void mikasa_clock_start (void)
 {
+mikasa_clock_phase.rate = 0;
 mikasa_unit.wait = MIKASA_CLOCK_DELAY;
 sim_activate (&mikasa_unit, sim_rtcn_init_unit (&mikasa_unit,
     mikasa_unit.wait, MIKASA_CLOCK_TMR));
@@ -3800,7 +3802,7 @@ if (next_hz != mikasa_clock_service_hz) {
     mikasa_rtc_periodic_accum = mikasa_rtc_periodic_accum * next_hz / mikasa_clock_service_hz;
     mikasa_clock_service_hz = next_hz;
     }
-delay = sim_rtcn_calb (mikasa_clock_service_hz, MIKASA_CLOCK_TMR);
+delay = alpha_rtc_delay (&mikasa_clock_phase, mikasa_clock_service_hz, MIKASA_CLOCK_TMR);
 /* SRM measures RPCC across periodic RTC interrupts. Spread this interval's
    oscillator cycles over the same instruction count as the board clock.
    The optional SCCSCALE accelerator only applies before RTC startup. */

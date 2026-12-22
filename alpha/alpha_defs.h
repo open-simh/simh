@@ -184,6 +184,13 @@ typedef struct {
     uint32 dc_stat_chip_id;
     } ALPHA_CPU_PROFILE;
 
+typedef struct {
+    double deadline;
+    uint32 rate;
+    } ALPHA_RTC_PHASE;
+
+int32 alpha_rtc_delay (ALPHA_RTC_PHASE *phase, uint32 rate, int32 timer);
+
 #define MIKASA_CLOCK_TMR 0
 #define M300X_CLOCK_TMR 0
 void mikasa_clock_start (void);

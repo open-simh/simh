@@ -1,4 +1,4 @@
-"""Check Mikasa RTC year encoding and preservation of the active CMOS image."""
+"""Check Mikasa RTC timing, year encoding and preservation of the active CMOS image."""
 import re
 import subprocess
 import tempfile
@@ -59,9 +59,54 @@ quit
     assert years[2] in osf and years[3] in local, result.stdout
 
 
+def check_periodic_clock(simulator):
+    # Enable periodic interrupts at the default 1024 Hz, then poll register C.
+    # CSERVE returns the periodic flag in bit 14 and clears it on every read.
+    commands = f"""set cpu alphaserver1000-4/266
+dep -l 1000 9
+dep R1 4
+dep R16 11
+{write_cmos(0x0B, 0x42)}
+dep R17 1C0000E00
+dep R18 C
+dep PC 1000
+step 1
+dep R16 10
+dep R17 1C0000E20
+dep R8 4000
+dep R7 100
+dep -m 1004 AND R0,R8,R3
+dep -m 1008 BEQ R3,1000
+dep -m 100C LDA R7,FFFF(R7)
+dep -m 1010 BNE R7,1000
+dep PC 1000
+break 1014
+set runlimit 3 seconds
+go
+ex R7
+show clocks
+quit
+"""
+    out = subprocess.check_output([simulator], input=commands, text=True,
+                                  stderr=subprocess.STDOUT, timeout=15)
+    assert re.search(r"R7:\s*0+\b", out) and "Breakpoint, PC: 1014" in out, out
+
+    def milliseconds(label):
+        match = re.search(label + r":\s+(\d+):(\d+):(\d+)\.(\d+)", out)
+        assert match, out
+        h, m, s, ms = map(int, match.groups())
+        return ((h * 60 + m) * 60 + s) * 1000 + ms
+
+    # 256 ticks take 250 ms. Allow startup jitter and slower hosts, but
+    # catch a burst before SIMH's first one-second calibration.
+    elapsed = (milliseconds("Wall Clock Time Now") - milliseconds("Tick Start Time")) % 86400000
+    assert elapsed >= 200, f"256 periodic ticks in {elapsed} ms\n{out}"
+
+
 def run():
     simulator = Path(__file__).resolve().parents[2] / "BIN/alpha"
     check_clock(simulator)
+    check_periodic_clock(simulator)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         for size in (3, 129):
@@ -89,4 +134,4 @@ quit
 
 if __name__ == "__main__":
     run()
-    print("PASS Mikasa RTC year and NVRAM image selection")
+    print("PASS Mikasa periodic clock, RTC year and NVRAM image selection")
