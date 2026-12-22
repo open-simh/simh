@@ -9324,7 +9324,7 @@ mikasa_tulip_cfg[11] = 0x500B1011u;      /* DEC DE500-BA */
 mikasa_tulip_cfg[15] = 0x100u | irq;
 mikasa_tulip_init_srom ();
 memset (mikasa_tulip_srom, 0, 20);
-mikasa_tulip_srom[18] = 1;              /* SROM format version */
+mikasa_tulip_srom[18] = 3;              /* 21143 extended SIA and SYM media blocks */
 mikasa_tulip_srom[19] = 1;              /* one controller */
 mikasa_tulip_srom[25] = 2;              /* distinct from the Mikasa adapter */
 mikasa_tulip_srom[26] = 4;

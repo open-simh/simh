@@ -121,13 +121,18 @@ def run():
                     io(bar+0x48,0x800)
                     return word
 
-                station = b''.join(rom_word(i).to_bytes(2, 'little') for i in (10, 11, 12))
-                assert station == bytes.fromhex('08002b000002')
-                assert rom_word(9) == 0x0101            # format 1, one controller
-                assert rom_word(13) == 0x1e04          # slot 4, media table at byte 30
-                assert rom_word(15) == 0x0100          # 10BASE-T with NWay
-                assert rom_word(24) == 0x0304          # 100BASE-TX half-duplex media
-                assert rom_word(28) == 0x0488          # second SYM media block
+                rom = b''.join(rom_word(i).to_bytes(2, 'little') for i in range(64))
+                assert int.from_bytes(rom[126:], 'little') == (zlib.crc32(rom[:126]) & 0xffff)
+                assert rom[18:20] == bytes([3, 1])     # extended media, one controller
+                assert rom[20:26] == bytes.fromhex('08002b000002')
+                assert rom[26] == 4                    # PCI slot
+                leaf = int.from_bytes(rom[27:29], 'little')
+                assert leaf == 30
+                assert rom[leaf:leaf + 3] == bytes([0, 1, 4])  # NWay, four media blocks
+                offset = leaf + 3
+                for length, block, medium in ((6, 2, 0), (6, 2, 4), (8, 4, 3), (8, 4, 5)):
+                    assert rom[offset:offset + 3] == bytes([0x80 | length, block, medium])
+                    offset += 1 + length
                 # The 21143 SYM selection sequence leaves the 10 Mb/s SIA in reset.
                 io(bar+0x30, 0)
                 io(bar+0x68, 0)
