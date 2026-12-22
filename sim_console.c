@@ -301,7 +301,7 @@ if (tmxr_poll_conn (&sim_con_tmxr) >= 0)                /* poll connect */
     sim_con_ldsc.rcve = 1;                              /* rcv enabled */
 sim_activate_after(uptr, 1000000);                      /* check again in 1 second */
 if (!sim_con_console_port)                              /* WRU poll needed */
-    sim_poll_kbd();                                     /* sets global stop_cpu when WRU received */
+    sim_poll_kbd_interrupt ();                         /* sets stop_cpu when WRU is received */
 if (sim_con_ldsc.conn)
     tmxr_send_buffered_data (&sim_con_ldsc);            /* try to flush any buffered data */
 return SCPE_OK;
@@ -2889,6 +2889,13 @@ t_stat sim_show_cons_send_input (FILE *st, DEVICE *dptr, UNIT *uptr, int32 flag,
 {
 fprintf (st, "Console Send processing:\n");
 return sim_show_send_input (st, &sim_con_send);
+}
+
+/* Preserve the SEND queue for the emulated console during interrupt polls. */
+void sim_poll_kbd_interrupt (void)
+{
+if (sim_con_send.extoff == sim_con_send.insoff)
+    (void) sim_poll_kbd ();
 }
 
 /* Poll for character */

@@ -217,7 +217,7 @@ MTAB lk_mod[] = {
 
 DEVICE lk_dev = {
     "LK", &lk_unit, lk_reg, lk_mod,
-    1, DEV_RDX, 20, 1, DEV_RDX, 8,
+    1, 16, 20, 1, 16, 8,
     NULL, NULL, &lk_reset,
     NULL, NULL, NULL,
     NULL, DEV_DIS | DEV_DEBUG, 0,
@@ -373,6 +373,14 @@ if (data & 1) {                                         /* peripheral command */
                 }
             break;
 
+#if !defined(VM_VAX)
+        case 0xE9:
+            /* Hosts identify the LK201 by its rejection of LK401 mode. */
+            sim_debug (DBG_CMD, &lk_dev, "LK401 mode unavailable\n");
+            LK_SEND_CHAR (LK_INERR);
+            break;
+#endif
+
         case 0xAB:
             sim_debug (DBG_CMD, &lk_dev, "request keyboard ID\n");
             LK_SEND_CHAR (0x01);
@@ -381,6 +389,10 @@ if (data & 1) {                                         /* peripheral command */
 
         case 0xFD:
             sim_debug (DBG_CMD, &lk_dev, "jump to power-up\n");
+#if !defined(VM_VAX)
+            /* DEC 3000 restarts an unfinished keyboard self-test. */
+            lk_reset (&lk_dev);
+#endif
             LK_SEND_CHAR (0x01);
             LK_SEND_CHAR (0x00);
             LK_SEND_CHAR (0x00);

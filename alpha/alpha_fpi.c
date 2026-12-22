@@ -76,8 +76,6 @@
 #define FMZERO          0x8000000000000000              /* minus zero (fp) */
 #define FPINF           0x7FF0000000000000              /* plus infinity (fp) */
 #define FMINF           0xFFF0000000000000              /* minus infinity (fp) */
-#define FPMAX           0x7FEFFFFFFFFFFFFF              /* plus MAX (fp) */
-#define FMMAX           0xFFEFFFFFFFFFFFFF              /* minus MAX (fp) */
 #define IPMAX           0x7FFFFFFFFFFFFFFF              /* plus MAX (int) */
 #define IMMAX           0x8000000000000000              /* minus MAX (int) */
 
@@ -343,6 +341,7 @@ else {
     sticky = 0;                                         /* no rounding */
     }
 rndm = I_GETFRND (ir);                                  /* get round mode */
+if (rndm == I_FRND_D) rndm = FPCR_GETFRND (fpcr);       /* dynamic? use FPCR */
 if (((rndm == I_FRND_N) && (sticky & Q_SIGN)) ||        /* nearest? */
     ((rndm == I_FRND_P) && !a.sign && sticky) ||        /* +inf and +? */
     ((rndm == I_FRND_M) && a.sign && sticky)) {         /* -inf and -? */
@@ -544,8 +543,8 @@ if (b.sign) {                                           /* minus? */
     ieee_trap (TRAP_INV, 1, FPCR_INVD, ir);             /* signal inv op */
     return CQNAN;
     }
-b.exp = ((b.exp - T_BIAS) >> 1) + T_BIAS - 1;           /* result exponent */
 b.frac = fsqrt64 (b.frac, b.exp);                       /* result fraction */
+b.exp = ((b.exp - T_BIAS) >> 1) + T_BIAS;               /* result exponent */
 return ieee_rpack (&b, ir, dp);                         /* round and pack */
 }
 
@@ -626,6 +625,8 @@ t_uint64 ieee_rpack (UFP *r, uint32 ir, uint32 dp)
 {
 static const t_uint64 stdrnd[2] = { UF_SRND, UF_TRND };
 static const t_uint64 infrnd[2] = { UF_SINF, UF_TINF };
+static const t_uint64 fracmask[2] = { FPR_FRAC & (~0ULL << S_V_FRAC), FPR_FRAC };
+static const t_uint64 lowbit[2] = { 1ULL << S_V_FRAC, 1 };
 static const int32 expmax[2] = { T_BIAS - S_BIAS + S_M_EXP - 1, T_M_EXP - 1 };
 static const int32 expmin[2] = { T_BIAS - S_BIAS, 0 };
 t_uint64 rndadd, rndbits, res;
@@ -653,7 +654,8 @@ if (r->exp > expmax[dp]) {                              /* ovflo? */
     ieee_trap (TRAP_INE, Q_SUI (ir), FPCR_INED, ir);    /* set inexact */
     if (rndadd)                                         /* did we round? */
         return (r->sign? FMINF: FPINF);                 /* return infinity */
-    return (r->sign? FMMAX: FPMAX);                     /* no, return max */
+    return ((t_uint64) r->sign << FPR_V_SIGN) |         /* max finite for format */
+        ((t_uint64) expmax[dp] << FPR_V_EXP) | fracmask[dp];
     }
 if (r->exp <= expmin[dp]) {                             /* underflow? */
     ieee_trap (TRAP_UNF, ir & I_FTRP_U,                 /* set underflow trap */
@@ -663,9 +665,9 @@ if (r->exp <= expmin[dp]) {                             /* underflow? */
     }
 res = (((t_uint64) r->sign) << FPR_V_SIGN) |            /* form result */
     (((t_uint64) r->exp) << FPR_V_EXP) |
-    ((r->frac >> FPR_GUARD) & FPR_FRAC);
+    ((r->frac >> FPR_GUARD) & fracmask[dp]);
 if ((rndm == I_FRND_N) && (rndbits == stdrnd[dp]))      /* nearest and halfway? */
-    res = res & ~1;                                     /* clear lo bit */
+    res = res & ~lowbit[dp];                            /* round to even */
 return res;
 }
 
@@ -710,7 +712,9 @@ if ((zsig & 0x1FF) <= 5) {                              /* close to even? */
         }
     if ((remh | reml) != 0 ) sticky = 1;                /* not exact? */
     }
-return zsig;
+/* Newton's result has its leading bit at 62. Both packers expect
+   bit 63, with any inexact remainder folded into the low bit. */
+return (zsig << 1) | sticky;
 }
 
 /* Estimate 32b SQRT

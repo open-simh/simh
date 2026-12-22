@@ -102,7 +102,7 @@ MTAB vs_mod[] = {
 
 DEVICE vs_dev = {
     "VS", &vs_unit, vs_reg, vs_mod,
-    1, DEV_RDX, 20, 1, DEV_RDX, 8,
+    1, 16, 20, 1, 16, 8,
     NULL, NULL, &vs_reset,
     NULL, NULL, NULL,
     NULL, DEV_DIS | DEV_DEBUG, 0,

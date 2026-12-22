@@ -44,6 +44,7 @@
 #define CMD_RDCAP       0x25                            /* read capacity */
 #define CMD_READ6       0x08                            /* read (6 bytes) */
 #define CMD_READ10      0x28                            /* read (10 bytes) */
+#define CMD_RDTOC       0x43                            /* read table of contents */
 #define CMD_RDLONG      0x3E                            /* read long */
 #define CMD_WRITE6      0x0A                            /* write (6 bytes) */
 #define CMD_WRITE10     0x2A                            /* write (10 bytes) */
@@ -78,6 +79,7 @@
 #define ASC_OK          0                               /* no additional sense information */
 #define ASC_INVCOM      0x20                            /* invalid command operation code */
 #define ASC_INVCDB      0x24                            /* invalid field in cdb */
+#define ASC_WRPROT      0x27                            /* write protected */
 #define ASC_NOMEDIA     0x3A                            /* media not present */
 
 #define PUTL(b,x,v)     b[x] = (v >> 24) & 0xFF; \
@@ -399,34 +401,14 @@ if ((bus->lun != 0) || (uptr->flags & UNIT_DIS)) {
     bus->buf_b += 36;
 //    scsi_status (bus, STS_CHK, KEY_ILLREQ, ASC_INVCOM);
     }
+else if (data[1] & 0x01) {                              /* EVPD */
+    /* These targets implement no vital product data pages.  Returning
+       standard INQUIRY data here would advertise a malformed page list. */
+    scsi_status (bus, STS_CHK, KEY_ILLREQ, ASC_INVCDB);
+    return;
+    }
 else {
     bus->buf[bus->buf_b++] = (dev->pqual << 5) | dev->devtype;   /* device class */
-#if 0
-    if (data[0] & 0x01) {                               /* vital product data */
-
-        switch (data[2]) {                              /* page code */
-
-            case 0x00:                                  /* list of supported pages */
-                bus->buf[bus->buf_b++] = 0x00;          /* page code */
-                bus->buf[bus->buf_b++] = 0x00;          /* reserved */
-                bus->buf[bus->buf_b++] = 0x02;          /* page length */
-                bus->buf[bus->buf_b++] = 0x00;          /* page 0 is supported. */
-                bus->buf[bus->buf_b++] = 0x80;          /* page 0x80 is supported. */
-                break;
-
-            case 0x80:                                  /* unit serial # page */
-                bus->buf[bus->buf_b++] = 0x80;          /* page code */
-                bus->buf[bus->buf_b++] = 0x00;          /* reserved */
-                bus->buf[bus->buf_b++] = 4;             /* serial number length */
-                sprintf (&bus->buf[l], "%-4s", "1234");
-                l += 4;
-                break;
-
-            default:
-                sim_printf ("SCSI: Vital product data page %02x not implemented\n", data[2]);
-                }
-        }
-#endif
     if (dev->removeable)
         bus->buf[bus->buf_b++] = 0x80;                  /* removable */
     else
@@ -542,6 +524,11 @@ else if (bus->phase == SCSI_DATO) {
     }
 }
 
+/* Fixed disk read/write error recovery parameters (page 01h). */
+const uint8 scsi_disk_error_recovery_page[12] = {
+    0x01, 0x0A, 0x26, 8, 0x78, 0, 0, 0, 8, 0, 0, 0
+    };
+
 /* Mode Sense common fields */
 
 void scsi_mode_sense (SCSI_BUS *bus, uint8 *data, uint32 len)
@@ -563,18 +550,9 @@ bus->buf[bus->buf_b++] = (dev->block_size >> 8) & 0xFF;
 bus->buf[bus->buf_b++] = (dev->block_size >> 0) & 0xFF;
 
 if ((pc == 0x1) || (pc == 0x3F)) {
-    bus->buf[bus->buf_b++] = 0x1;                       /* R/W error recovery page */
-    bus->buf[bus->buf_b++] = 0xA;                       /* page length */
-    bus->buf[bus->buf_b++] = 0x26;                      /* TB, PER, DTE */
-    bus->buf[bus->buf_b++] = 0x8;                       /* read retry count */
-    bus->buf[bus->buf_b++] = 0x78;                      /* correction span */
-    bus->buf[bus->buf_b++] = 0;
-    bus->buf[bus->buf_b++] = 0;
-    bus->buf[bus->buf_b++] = 0;
-    bus->buf[bus->buf_b++] = 0x8;                       /* write retry count */
-    bus->buf[bus->buf_b++] = 0;
-    bus->buf[bus->buf_b++] = 0;
-    bus->buf[bus->buf_b++] = 0;
+    memcpy (bus->buf + bus->buf_b, scsi_disk_error_recovery_page,
+        sizeof (scsi_disk_error_recovery_page));
+    bus->buf_b += sizeof (scsi_disk_error_recovery_page);
     }
 if ((pc == 0x2) || (pc == 0x3F)) {
     bus->buf[bus->buf_b++] = 0x2;                       /* disconnect-reconnect page */
@@ -658,6 +636,11 @@ if ((pc == 0xA) || (pc == 0x3F)) {
     }
 }
 
+static t_bool scsi_disk_write_protected (SCSI_BUS *bus)
+{
+return bus->enforce_disk_write_protect && sim_disk_wrp (bus->dev[bus->target]);
+}
+
 /* Command - Mode Sense (6 byte command) */
 
 void scsi_mode_sense6 (SCSI_BUS *bus, uint8 *data, uint32 len)
@@ -679,7 +662,7 @@ if (pc == 0x8) {
 memset (&bus->buf[0], 0, data[4]);                      /* allocation len */
 bus->buf[bus->buf_b++] = 0x0;                           /* mode data length */
 bus->buf[bus->buf_b++] = 0x0;                           /* medium type */
-if (dev->devtype == SCSI_CDROM)
+if ((dev->devtype == SCSI_CDROM) || scsi_disk_write_protected (bus))
     bus->buf[bus->buf_b++] = 0x80;                      /* dev specific param */
 else
     bus->buf[bus->buf_b++] = 0x0;                       /* dev specific param */
@@ -714,7 +697,7 @@ memset (&bus->buf[0], 0, GETW (data, 7));               /* allocation len */
 bus->buf[bus->buf_b++] = 0x0;                           /* mode data length (15:8) */
 bus->buf[bus->buf_b++] = 0x0;                           /* mode data length (7:0) */
 bus->buf[bus->buf_b++] = 0x0;                           /* medium type */
-bus->buf[bus->buf_b++] = 0x0;                           /* dev specific param */
+bus->buf[bus->buf_b++] = scsi_disk_write_protected (bus) ? 0x80 : 0; /* dev specific param */
 bus->buf[bus->buf_b++] = 0x0;                           /* reserved */
 bus->buf[bus->buf_b++] = 0x0;                           /* reserved */
 bus->buf[bus->buf_b++] = 0x0;                           /* block descriptor len (15:8) */
@@ -765,6 +748,72 @@ PUTL (bus->buf, 4, dev->block_size);                    /* block size */
 bus->buf_b = 8;
 scsi_set_phase (bus, SCSI_DATI);                        /* data in phase next */
 scsi_set_req (bus);                                     /* request to send data */
+}
+
+/* Build the TOC of a single Mode 1 data track in a 20-byte buffer.
+   Return the full response length, or zero for an invalid CDB. */
+
+uint32 scsi_build_toc (const uint8 *cdb, uint32 blocks, uint32 block_size, uint8 *buf)
+{
+uint32 format = cdb[2] & 0x0F;
+uint32 track = cdb[6];
+uint32 off = 4;
+uint32 addr, frames;
+
+if (format == 0)                                        /* older drives use the control byte */
+    format = cdb[9] >> 6;
+if (format > 1 || (format == 1 && track != 0) ||
+    (track > 1 && track != 0xAA))
+    return 0;
+
+memset (buf, 0, 20);
+buf[2] = buf[3] = 1;                                    /* first and last track or session */
+if (track == 0)
+    track = 1;
+for (;;) {
+    buf[off + 1] = 0x14;                                /* position, data track */
+    buf[off + 2] = (uint8)track;
+    addr = (track == 1) ? 0 : blocks;
+    if (cdb[1] & 2) {                                   /* absolute minute/second/frame */
+        frames = (uint32)(((t_uint64)addr * block_size) / 2048) + 150;
+        buf[off + 5] = frames / (60 * 75);
+        buf[off + 6] = (frames / 75) % 60;
+        buf[off + 7] = frames % 75;
+        }
+    else {
+        PUTL (buf, off + 4, addr);
+        }
+    off += 8;
+    if (format == 1 || track == 0xAA)                   /* session information omits lead-out */
+        break;
+    track = 0xAA;
+    }
+PUTW (buf, 0, (off - 2));
+return off;
+}
+
+static void scsi_read_toc (SCSI_BUS *bus, uint8 *data)
+{
+UNIT *uptr = bus->dev[bus->target];
+SCSI_DEV *dev = (SCSI_DEV *)uptr->up7;
+
+scsi_debug_cmd (bus, "Read TOC\n");
+if (!(uptr->flags & UNIT_ATT)) {
+    scsi_status (bus, STS_CHK, KEY_NOTRDY, ASC_NOMEDIA);
+    return;
+    }
+bus->buf_b = scsi_build_toc (data, (uint32)uptr->capac, dev->block_size, bus->buf);
+if (bus->buf_b == 0) {
+    scsi_status (bus, STS_CHK, KEY_ILLREQ, ASC_INVCDB);
+    return;
+    }
+scsi_check_alloc (bus, GETW (data, 7));
+if (bus->buf_b == 0) {
+    scsi_status (bus, STS_OK, KEY_OK, ASC_OK);
+    return;
+    }
+scsi_set_phase (bus, SCSI_DATI);
+scsi_set_req (bus);
 }
 
 /* Command - Read (6 byte command), disk version */
@@ -1233,6 +1282,11 @@ scsi_status (bus, STS_OK, KEY_OK, ASC_OK);              /* GOOD status */
 
 void scsi_disk_command (SCSI_BUS *bus, uint8 *data, uint32 len)
 {
+if (((data[0] == CMD_WRITE6) || (data[0] == CMD_WRITE10)) &&
+    (bus->phase == SCSI_CMD) && scsi_disk_write_protected (bus)) {
+    scsi_status (bus, STS_CHK, KEY_PROT, ASC_WRPROT);
+    return;
+    }
 switch (data[0]) {
 
     /* FIXME: FORMAT UNIT */
@@ -1445,6 +1499,10 @@ switch (data[0]) {
 
     case CMD_RDCAP:                                     /* mandatory */
         scsi_read_capacity (bus, data, len);
+        break;
+
+    case CMD_RDTOC:
+        scsi_read_toc (bus, data);
         break;
 
     case CMD_RDLONG:                                    /* optional */

@@ -49,6 +49,15 @@
 
 #include "alpha_defs.h"
 #include "alpha_ev5_defs.h"
+#include "alpha_ev4_ipr.h"
+#include "alpha_ev4_state.h"
+#include <stdlib.h>
+
+/* getenv of the trace switches in the PAL and MMU code is asked millions of
+   times a second: the answers are kept until the next RUN or CONTINUE. */
+#define getenv(name)    alpha_getenv_cached (name)
+
+#define EV4_PALO_INTR   0x00E0
 
 t_uint64 ev5_palshad[PALSHAD_SIZE] = { 0 };             /* PAL shadow reg */
 t_uint64 ev5_palsave[PALSHAD_SIZE] = { 0 };             /* PAL save main */
@@ -94,6 +103,19 @@ t_stat ev5_palent_d (t_uint64 fpc, uint32 off, uint32 sta);
 t_stat pal_proc_reset_hwre (DEVICE *dptr);
 t_stat pal_proc_intr_ev5 (uint32 lvl);
 uint32 pal_eval_intr_ev5 (uint32 flag);
+t_stat ev4_pal_19 (uint32 ir);
+t_stat ev4_pal_1d (uint32 ir);
+static t_bool pal_hwre_enabled (void);
+static t_bool ev4_ipr_is_mikasa (void);
+static uint32 ev4_mikasa_eval_vms_intr (uint32 flag);
+t_bool ev4_icsr_hwe (void);
+t_uint64 ev4_hirr_bits (uint32 pins);
+t_uint64 ev4_read_icsr (void);
+t_uint64 ev4_read_ibox_ipr (uint32 idx);
+t_uint64 ev4_read_abox_ipr (uint32 idx);
+void ev4_write_icsr (t_uint64 val);
+void ev4_write_ibox_ipr (uint32 idx, t_uint64 val);
+void ev4_write_abox_ipr (uint32 idx, t_uint64 val);
 
 extern t_uint64 R[32];
 extern t_uint64 PC;
@@ -102,10 +124,11 @@ extern t_uint64 p1;
 extern uint32 ir;
 extern uint32 vax_flag, lock_flag;
 extern uint32 fpen;
-extern uint32 pcc_h, pcc_l, pcc_enb;
+extern uint32 pcc_h, pcc_enb;
 extern uint32 trap_summ;
 extern uint32 arch_mask;
 extern uint32 pal_mode, pal_type;
+extern uint32 cpu_model;
 extern uint32 int_req[IPL_HLVL];
 extern uint32 itlb_cm, dtlb_cm;
 extern uint32 itlb_asn, dtlb_asn;
@@ -116,7 +139,7 @@ extern t_uint64 pcq[PCQ_SIZE];                          /* PC queue */
 extern int32 pcq_p;                                     /* PC queue ptr */
 
 extern int32 parse_reg (const char *cptr);
-
+extern t_bool mikasa_pal_uses_simh_ipl (void);
 /* EV5PAL data structures
 
    ev5pal_dev   device descriptor
@@ -177,7 +200,7 @@ DEVICE ev5pal_dev = {
 /* EV5 interrupt dispatch - reached from top of instruction loop -
    dispatch to PALcode */
 
-t_stat pal_proc_intr (uint32 lvl)
+t_stat ev5_pal_proc_intr (uint32 lvl)
 {
 return ev5_palent (PC, PALO_INTR);
 }
@@ -185,7 +208,7 @@ return ev5_palent (PC, PALO_INTR);
 /* EV5 trap dispatch - reached from bottom of instruction loop -
    trap_mask and trap_summ are set up correctly - dispatch to PALcode */
 
-t_stat pal_proc_trap (uint32 summ)
+t_stat ev5_pal_proc_trap (uint32 summ)
 {
 return ev5_palent (PC, PALO_TRAP);
 }
@@ -193,7 +216,7 @@ return ev5_palent (PC, PALO_TRAP);
 /* EV5 exception dispatch - reached from ABORT handler -
    set up any exception-specific registers - dispatch to PALcode */
 
-t_stat pal_proc_excp (uint32 abval)
+t_stat ev5_pal_proc_excp (uint32 abval)
 {
 switch (abval) {
 
@@ -266,7 +289,7 @@ return SCPE_OK;
 /* EV5 call PAL - reached from instruction decoder -
    compute offset from function code - dispatch to PALcode */
 
-t_stat pal_proc_inst (uint32 fnc)
+t_stat ev5_pal_proc_inst (uint32 fnc)
 {
 uint32 off = (fnc & 0x3F) << 6;
 
@@ -286,7 +309,13 @@ uint32 pal_eval_intr (uint32 flag)
 uint32 i, req = 0;
 uint32 lvl = flag? ev5_ipl: 0;
 
+if (cpu_model == ALPHA_PLATFORM_ES40)
+    return ev6_eval_intr (flag);
 if (flag && pal_mode) return 0;
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return ev4_m300x_intr_summary ();
+if (ev4_ipr_is_mikasa ())
+    return ev4_mikasa_eval_vms_intr (flag);
 if (ev5_mchk) req = IPL_1F;
 else if (ev5_crd && (ev5_icsr & ICSR_CRDE)) req = IPL_CRD;
 else if (ev5_pwrfl) req = IPL_PWRFL;
@@ -307,6 +336,77 @@ if ((req < IPL_AST) && (ev5_astrr & ev5_asten & ast_map[itlb_cm]))
 if (req <= lvl) req = 0;
 if (ev5_sli && (ev5_icsr & ICSR_SLE)) req = req | IPL_SLI;
 if (ev5_isr & ISR_HALT) req = req | IPL_HALT;
+return req;
+}
+
+static uint32 ev4_mikasa_eval_vms_intr (uint32 flag)
+{
+uint32 i;
+uint32 lvl = flag ? (ev5_ipl & 0x1F) : 0;
+uint32 req = 0;
+static uint32 intr_trace_count = 0;
+static const int32 sw_int_mask[32] = {
+    0xFFFE, 0xFFFC, 0xFFF8, 0xFFF0,
+    0xFFE0, 0xFFC0, 0xFF80, 0xFF00,
+    0xFE00, 0xFC00, 0xF800, 0xF000,
+    0xE000, 0xC000, 0x8000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000
+    };
+
+if (flag && (ev5_isr & ISR_HALT)) {
+    req = IPL_HALT;
+    goto done;
+    }
+
+/* Machine checks are synchronous even during a probe at IPL 31. */
+if (ev5_mchk && pal_type == PAL_VMS && mikasa_pal_uses_simh_ipl ())
+    return IPL_1F;
+
+for (i = IPL_HMAX; i >= IPL_HMIN; i--) {
+    if (i <= lvl)
+        goto done;
+    if ((i == IPL_HMIN + MIKASA_RTC_HWRE_LEVEL) &&
+        pal_type == PAL_VMS && mikasa_pal_uses_simh_ipl () &&
+        lvl >= MIKASA_VMS_CLOCK_IPL)
+        continue;
+    if (((ev4_state.hier >> (i - IPL_HMIN)) & 1) &&
+        int_req[i - IPL_HMIN]) {
+        req = i;
+        goto done;
+        }
+    }
+if (ev4_state.sirr & sw_int_mask[lvl]) {
+    for (i = IPL_SMAX; i > lvl; i--) {
+        if ((ev4_state.sirr >> i) & 1) {
+            req = ((i < IPL_AST) &&
+                (ev5_astrr & ev4_state.aster & ast_map[itlb_cm])) ?
+                IPL_AST : i;
+            goto done;
+            }
+        }
+    }
+req = ((lvl < IPL_AST) &&
+    (ev5_astrr & ev4_state.aster & ast_map[itlb_cm])) ? IPL_AST : 0;
+
+done:
+if ((cpu_model == ALPHA_MODEL_MIKASA_4_266) &&
+    (intr_trace_count < 512) &&
+    (PC >= 0xFFFFFFFF82019000ULL) &&
+    (PC <= 0xFFFFFFFF82019400ULL) &&
+    (getenv ("MIKASA_TRACE_INTR") != NULL)) {
+    sim_printf ("MIKASA EVAL_INTR flag=%u pc=%llX lvl=%X req=%X "
+        "ev5_ipl=%X hier=%X int=%X/%X/%X/%X/%X/%X sirr=%X "
+        "ev5_sirr=%X aster=%X astrr=%X itlb_cm=%X isr=%llX\n",
+        flag, (unsigned long long) PC, lvl, req, ev5_ipl,
+        ev4_state.hier, int_req[0], int_req[1], int_req[2], int_req[3],
+        int_req[4], int_req[5], ev4_state.sirr, ev5_sirr,
+        ev4_state.aster, ev5_astrr, itlb_cm,
+        (unsigned long long) ev5_isr);
+    intr_trace_count++;
+    }
 return req;
 }
 
@@ -351,7 +451,9 @@ t_uint64 dsp, ea, res;
 uint32 ra, rb, acc, mode;
 
 if (!pal_mode && (!(itlb_cm == MODE_K) ||               /* pal mode, or kernel */
-    !(ev5_icsr & ICSR_HWE))) ABORT (EXC_RSVI);          /* and enabled? */
+    !pal_hwre_enabled ())) ABORT (EXC_RSVI);            /* and enabled? */
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return ev4_hw_memory (ir, FALSE);
 ra = I_GETRA (ir);                                      /* get ra */
 rb = I_GETRB (ir);                                      /* get rb */
 dsp = HW_LD_GETDSP (ir);                                /* get displacement */
@@ -383,7 +485,9 @@ t_uint64 dsp, ea;
 uint32 ra, rb, acc, mode;
 
 if (!pal_mode && (!(itlb_cm == MODE_K) ||               /* pal mode, or kernel */
-    !(ev5_icsr & ICSR_HWE))) ABORT (EXC_RSVI);          /* and enabled? */
+    !pal_hwre_enabled ())) ABORT (EXC_RSVI);            /* and enabled? */
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return ev4_hw_memory (ir, TRUE);
 ra = I_GETRA (ir);                                      /* get ra */
 rb = I_GETRB (ir);                                      /* get rb */
 dsp = HW_LD_GETDSP (ir);                                /* get displacement */
@@ -410,7 +514,9 @@ t_stat pal_1e (uint32 ir)
 uint32 new_pal = ((uint32) ev5_excaddr) & 1;
 
 if (!pal_mode && (!(itlb_cm == MODE_K) ||               /* pal mode, or kernel */
-    !(ev5_icsr & ICSR_HWE))) ABORT (EXC_RSVI);          /* and enabled? */
+    !pal_hwre_enabled ())) ABORT (EXC_RSVI);            /* and enabled? */
+if (ev4_ipr_is_mikasa () || cpu_model == ALPHA_PLATFORM_M300X)
+    return ev4_rei ();
 PCQ_ENTRY;
 PC = ev5_excaddr;
 if (pal_mode && !new_pal && (ev5_icsr & ICSR_SDE)) {    /* leaving PAL mode? */
@@ -429,10 +535,14 @@ uint32 fnc, ra;
 static const uint32 itbr_map_gh[4] = {
     ITBR_PTE_GH0, ITBR_PTE_GH1, ITBR_PTE_GH2, ITBR_PTE_GH3 };
 
-if (!pal_mode && (!(itlb_cm == MODE_K) ||               /* pal mode, or kernel */
-    !(ev5_icsr & ICSR_HWE))) ABORT (EXC_RSVI);          /* and enabled? */
 fnc = I_GETMDSP (ir);
 ra = I_GETRA (ir);
+if (ev4_ipr_is_mikasa ())
+    return ev4_pal_mfpr (ir);
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return ev4_pal_19 (ir);
+if (!pal_mode && (!(itlb_cm == MODE_K) ||               /* pal mode, or kernel */
+    !pal_hwre_enabled ())) ABORT (EXC_RSVI);            /* and enabled? */
 switch (fnc) {
 
     case ISR:                                           /* intr summary */
@@ -566,7 +676,7 @@ switch (fnc) {
         break;
 
     case CC:
-        res = (((t_uint64) pcc_h) << 32) | ((t_uint64) pcc_l);
+        res = (((t_uint64) pcc_h) << 32) | ((t_uint64) PCC_L);
         break;
 
     case DC_TEST_CTL:
@@ -599,8 +709,12 @@ uint32 fnc = I_GETMDSP (ir);
 uint32 ra = I_GETRA (ir);
 t_uint64 val = R[ra];
 
+if (ev4_ipr_is_mikasa ())
+    return ev4_pal_mtpr (ir);
+if (cpu_model == ALPHA_PLATFORM_M300X)
+    return ev4_pal_1d (ir);
 if (!pal_mode && (!(itlb_cm == MODE_K) ||               /* pal mode, or kernel */
-    !(ev5_icsr & ICSR_HWE))) ABORT (EXC_RSVI);          /* and enabled? */
+    !pal_hwre_enabled ())) ABORT (EXC_RSVI);            /* and enabled? */
 switch (fnc) {
 
     case ITB_TAG:
@@ -652,6 +766,8 @@ switch (fnc) {
 
     case PAL_BASE:
         ev5_palbase = val & PAL_BASE_RW;
+        if (ev4_ipr_is_mikasa ())
+            mikasa_palbase_changed (ev5_palbase);
         break;
 
     case ICM:
@@ -754,9 +870,10 @@ switch (fnc) {
         break;
 
     case CC_CTL:
-        pcc_l = ((uint32) val) & (M32 & ~CC_CTL_MBZ);
+        PCC_L = ((uint32) val) & (M32 & ~CC_CTL_MBZ);
         if (val & CC_CTL_ENB) pcc_enb = 1;
         else pcc_enb = 0;
+        alpha_pcc_update_add ();
         break;
 
     case DC_TEST_CTL:
@@ -774,6 +891,64 @@ switch (fnc) {
 return SCPE_OK;
 }
 
+static t_bool ev4_ipr_is_mikasa (void)
+{
+return cpu_model == ALPHA_MODEL_MIKASA_4_266;
+}
+
+static t_bool pal_hwre_enabled (void)
+{
+if (ev4_ipr_is_mikasa () || cpu_model == ALPHA_PLATFORM_M300X)
+    return ev4_icsr_hwe ();
+return (ev5_icsr & ICSR_HWE) != 0;
+}
+
+t_stat ev4_pal_19 (uint32 ir)
+{
+uint32 fnc = I_GETMDSP (ir);
+uint32 ra = I_GETRA (ir);
+uint32 idx = fnc & 0x1F;
+uint32 is_paltemp = fnc & 0x80;
+uint32 is_abox = fnc & 0x40;
+uint32 is_ibox = fnc & 0x20;
+t_uint64 res = 0;
+
+if (!pal_mode && (!(itlb_cm == MODE_K) ||               /* pal mode, or kernel */
+    !pal_hwre_enabled ())) ABORT (EXC_RSVI);            /* and enabled? */
+if (is_paltemp)
+    res = ev5_paltemp[idx];
+else if (is_ibox)
+    res = ev4_read_ibox_ipr (idx);
+else if (is_abox)
+    res = ev4_read_abox_ipr (idx);
+else
+    return SCPE_OK;
+if (ra != 31)
+    R[ra] = res & M64;
+return SCPE_OK;
+}
+
+t_stat ev4_pal_1d (uint32 ir)
+{
+uint32 fnc = I_GETMDSP (ir);
+uint32 ra = I_GETRA (ir);
+uint32 idx = fnc & 0x1F;
+uint32 is_paltemp = fnc & 0x80;
+uint32 is_abox = fnc & 0x40;
+uint32 is_ibox = fnc & 0x20;
+t_uint64 val = R[ra];
+
+if (!pal_mode && (!(itlb_cm == MODE_K) ||               /* pal mode, or kernel */
+    !pal_hwre_enabled ())) ABORT (EXC_RSVI);            /* and enabled? */
+if (is_paltemp)
+    ev5_paltemp[idx] = val;
+if (is_ibox)
+    ev4_write_ibox_ipr (idx, val);
+if (is_abox)
+    ev4_write_abox_ipr (idx, val);
+return SCPE_OK;
+}
+
 /* EV5 PALcode reset */
 
 t_stat pal_proc_reset_hwre (DEVICE *dptr)
@@ -783,6 +958,7 @@ ev5_mchk = 0;
 ev5_pwrfl = 0;
 ev5_crd = 0;
 ev5_sli = 0;
+ev4_ipr_reset ();
 itlb_set_cm (MODE_K);
 itlb_set_asn (0);
 itlb_set_spage (0);
@@ -959,4 +1135,3 @@ switch (I_GETOP (val)) {
 if (*cptr != 0) return SCPE_ARG;
 return -3;
 }
-
