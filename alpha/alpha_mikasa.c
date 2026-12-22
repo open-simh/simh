@@ -46439,6 +46439,11 @@ if (mikasa_pal_decode_vms_veneer_call (fnc, &fnc)) {
 if (mikasa_pal_route_os_events () && (fnc < 0x40) &&
     (mikasa_pal_current_mode () != MODE_K))
     ABORT (EXC_RSVI);
+if ((pal_type == PAL_UNIX) && (fnc == EV4_OSF_PAL_WHAMI_ENTRY)) {
+    /* OSF/1 needs only the processor ID, without the SWPPAL signature. */
+    R[0] = mikasa_pal_whami () & MIKASA_WHAMI_M_ID;
+    return SCPE_OK;
+    }
 if (mikasa_pal_sysboot_pre_handoff_pdsc (fnc, &pdsc_va, &entry_va)) {
     static uint32 pre_handoff_trace_count = 0;
 
