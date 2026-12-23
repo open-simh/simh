@@ -3397,7 +3397,7 @@ if (IP_VERSION(IP) != 4) {
   ++dev->jumbo_dropped; /* Non IPv4 jumbo frames are dropped */
   return;
   }
-if ((IP_HLEN(IP) > len) || (ntohs(IP->total_len) > len)) {
+if ((IP_HLEN(IP) < 20) || (14 + IP_HLEN(IP) > len) || (14 + ntohs(IP->total_len) > len)) {
   ++dev->jumbo_dropped; /* Bogus header length frames are dropped */
   return;
   }
@@ -3408,7 +3408,7 @@ if (IP_FRAG_OFFSET(IP) || IP_FRAG_MF(IP)) {
 switch (IP->proto) {
   case IPPROTO_UDP:
     UDP = (struct UDPHeader *)(((char *)IP)+IP_HLEN(IP));
-    if (ntohs(UDP->length) > (len-IP_HLEN(IP))) {
+    if (ntohs(UDP->length) > (len-(14+IP_HLEN(IP)))) {
       ++dev->jumbo_dropped; /* Bogus UDP packet length (packet contained length exceeds packet size) frames are dropped */
       return;
       }
@@ -3430,7 +3430,7 @@ switch (IP->proto) {
     break;
   case IPPROTO_TCP:
     TCP = (struct TCPHeader *)(((char *)IP)+IP_HLEN(IP));
-    if ((TCP_DATA_OFFSET(TCP) > (len-IP_HLEN(IP))) || (TCP_DATA_OFFSET(TCP) < 20)) {
+    if ((TCP_DATA_OFFSET(TCP) > (len-(14+IP_HLEN(IP)))) || (TCP_DATA_OFFSET(TCP) < 20)) {
       ++dev->jumbo_dropped; /* Bogus TCP packet header length (packet contained length exceeds packet size) frames are dropped */
       return;
       }
@@ -3579,7 +3579,8 @@ if (ntohs(*proto) != 0x0800)
 IP = (struct IPHeader *)&msg[14];
 if (IP_VERSION(IP) != 4)
   return; /* Only interested in IPv4 frames */
-if ((IP_HLEN(IP) > len) || (ntohs(IP->total_len) > len))
+if ((IP_HLEN(IP) < 20) || (14 + IP_HLEN(IP) > len) ||
+    (14 + ntohs(IP->total_len) > len) || (ntohs(IP->total_len) < IP_HLEN(IP)))
   return; /* Bogus header length */
 orig_checksum = IP->checksum;
 IP->checksum = 0;
@@ -3590,8 +3591,10 @@ if (IP_FRAG_OFFSET(IP) || IP_FRAG_MF(IP))
   return; /* Insufficient data to compute payload checksum */
 switch (IP->proto) {
   case IPPROTO_UDP:
+    if (len-(14+IP_HLEN(IP)) < 8)
+      return; /* UDP header doesn't fit in the frame */
     UDP = (struct UDPHeader *)(((char *)IP)+IP_HLEN(IP));
-    if (ntohs(UDP->length) > (len-IP_HLEN(IP)))
+    if (ntohs(UDP->length) > (len-(14+IP_HLEN(IP))))
       return; /* packet contained length exceeds packet size */
     if (UDP->checksum == 0)
       return; /* UDP Checksums are disabled */
@@ -3602,6 +3605,8 @@ switch (IP->proto) {
       eth_packet_trace (dev, msg, len, "reading UDP header Checksum Fixed");
     break;
   case IPPROTO_TCP:
+    if (len-(14+IP_HLEN(IP)) < 20)
+      return; /* TCP header doesn't fit in the frame */
     TCP = (struct TCPHeader *)(((char *)IP)+IP_HLEN(IP));
     orig_checksum = TCP->checksum;
     TCP->checksum = 0;
@@ -3610,6 +3615,8 @@ switch (IP->proto) {
       eth_packet_trace (dev, msg, len, "reading TCP header Checksum Fixed");
     break;
   case IPPROTO_ICMP:
+    if (len-(14+IP_HLEN(IP)) < 4)
+      return; /* ICMP header doesn't fit in the frame */
     ICMP = (struct ICMPHeader *)(((char *)IP)+IP_HLEN(IP));
     orig_checksum = ICMP->checksum;
     ICMP->checksum = 0;
