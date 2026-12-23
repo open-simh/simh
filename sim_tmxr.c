@@ -6346,6 +6346,13 @@ while (1) {
         return 0;
     /* Size reported by framer includes status, subtract that */
     flen  = (framer_rpkt.msg[14] + (framer_rpkt.msg[15] << 8)) - 2;
+    if ((flen < 0) || (flen > (int)framer_rpkt.len - 18)) {
+        /* Malformed frame: length outside what was received.  Drop it */
+        sim_debug (TMXR_DBG_RCV, line->dptr,
+                   "framer: dropping malformed frame, length %d, received %d\n",
+                   flen, (int)framer_rpkt.len);
+        continue;
+        }
     fstat = framer_rpkt.msg[16] + (framer_rpkt.msg[17] << 8);
     if (framer_rpkt.msg[18] == 021) {
         /* DC1, so it's a framer status message.  Save it. */
@@ -6377,6 +6384,11 @@ static int tmxr_framer_write (TMLN *line, const char *buf, int32 length)
 t_stat ret;
 ETH_PACK framer_tx;
 
+if (length > ETH_MAX_PACKET - 16) {                     /* can't fit in one ethernet frame */
+    sim_debug (TMXR_DBG_XMT, line->dptr,
+               "framer: dropping %d byte frame (too large)\n", length);
+    return length;                                      /* report it as written; DDCMP recovers */
+    }
 tmxr_setup_framer (line, &framer_tx, length);
 memcpy (&framer_tx.msg[16], buf, length);
 /* Send the request */
