@@ -8986,6 +8986,15 @@ for ( ;; ) {                                            /* device loop */
                     r = SCPE_INCOMP;
                     goto Cleanup_Return;
                     }
+                if (!(dptr->flags & DEV_DYNM) &&        /* fixed size memory array? */
+                    (dptr->awidth > 0) &&
+                    (dptr->awidth < 8 * sizeof (t_addr)) &&
+                    (high > ((t_addr)1 << dptr->awidth))) {/* beyond the address space? */
+                    sim_printf ("Can't change memory size: %s%d\n",
+                                sim_dname (dptr), unitno);
+                    r = SCPE_INCOMP;
+                    goto Cleanup_Return;
+                    }
                 uptr->capac = high;                     /* new memory size */
                 sim_printf ("Memory size changed: %s%d = ", sim_dname (dptr), unitno);
                 fprint_capac (stdout, dptr, uptr);
@@ -9001,6 +9010,10 @@ for ( ;; ) {                                            /* device loop */
             for (k = 0; k < high; ) {                   /* loop thru mem */
                 if (sim_fread (&blkcnt, sizeof (blkcnt), 1, rfile) == 0) {/* block count */
                     r = SCPE_IOERR;
+                    goto Cleanup_Return;
+                    }
+                if ((blkcnt > SRBSIZ) || (blkcnt < -SRBSIZ)) {/* more than a save block? */
+                    r = SCPE_IOERR;                     /* would overflow mbuf */
                     goto Cleanup_Return;
                     }
                 if (blkcnt < 0)                         /* compressed? */
