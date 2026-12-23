@@ -3289,18 +3289,24 @@ if (container_size && (container_size != (t_offset)-1)) {
     }
 
 if ((uptr->flags & UNIT_RO) == 0) {
-    t_bool readonly;
+    t_bool readonly = FALSE;
     int32 saved_quiet = sim_quiet;
 
     sim_quiet = 1;
     get_filesystem_size (uptr, &readonly);
     if (readonly) {
+        t_stat r;
+
+        /* The recursive attach below completes the attach (footer, async
+           I/O, buffering) on a new context; ctx is stale after the detach,
+           so nothing more may be done here. */
         sim_disk_detach (uptr);
         sim_switches |= SWMASK ('R');
-        sim_disk_attach_ex2 (uptr, cptr, sector_size, xfer_element_size, dontchangecapac,
-                            dbit, dtype, pdp11tracksize, completion_delay, drivetypes,
-                            reserved_sectors);
-
+        r = sim_disk_attach_ex2 (uptr, cptr, sector_size, xfer_element_size, dontchangecapac,
+                                 dbit, dtype, pdp11tracksize, completion_delay, drivetypes,
+                                 reserved_sectors);
+        sim_quiet = saved_quiet;
+        return r;
         }
     sim_quiet = saved_quiet;
     }
