@@ -2999,7 +2999,7 @@ while (*tptr) {
                     strcpy (buffered, "32768");
                 else {
                     i = (int32) get_uint (cptr, 10, 1024*1024, &r);
-                    if (r || (i == 0))
+                    if (r || (i < TMXR_MAXBUF))
                         return sim_messagef (SCPE_ARG, "Invalid Buffered Specifier: %s\n", cptr);
                     sprintf(buffered, "%d", i);
                     }
