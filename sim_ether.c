@@ -4071,7 +4071,7 @@ t_stat eth_filter_hash_ex(ETH_DEV* dev, int addr_count, const ETH_MAC addresses[
                           ETH_BOOL match_broadcast, ETH_MULTIHASH* const hash)
 {
 int i;
-char buf[116+66*ETH_FILTER_MAX];
+char buf[160+66*ETH_FILTER_MAX];
 char mac[20];
 t_stat status;
 #ifdef USE_BPF
@@ -4362,7 +4362,7 @@ int eth_opened;
 ETH_LIST  eth_list[ETH_MAX_DEVICE];
 int eth_device_count;
 int reflections, all_multicast, promiscuous;
-char buf[116+66*ETH_FILTER_MAX];
+char buf[160+66*ETH_FILTER_MAX];
 char mac[20];
 ETH_MAC filter_address[3] = {
     {0x04, 0x05, 0x06, 0x07, 0x08, 0x09},
