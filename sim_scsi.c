@@ -370,6 +370,19 @@ if (bus->buf_b > alloc)                                 /* check allocation */
     bus->buf_b = alloc;
 }
 
+/* Check that a data transfer of 'bytes' bytes fits in the bus transfer buffer.
+   If not, respond with CHECK CONDITION / ILLEGAL REQUEST (invalid field in CDB)
+   and return FALSE; the caller must not touch the buffer. */
+
+static t_bool scsi_xfer_fits (SCSI_BUS *bus, t_uint64 bytes)
+{
+if (bytes > (t_uint64)bus->maxfr) {
+    scsi_status (bus, STS_CHK, KEY_ILLREQ, ASC_INVCDB);
+    return FALSE;
+    }
+return TRUE;
+}
+
 /* Command - Test Unit Ready */
 
 void scsi_test_ready (SCSI_BUS *bus, uint8 *data, uint32 len)
@@ -529,6 +542,8 @@ void scsi_mode_sel10 (SCSI_BUS *bus, uint8 *data, uint32 len)
 {
 if (bus->phase == SCSI_CMD) {
     scsi_debug_cmd (bus, "Mode Select(10) - CMD\n");
+    if (!scsi_xfer_fits (bus, GETW (data, 7)))
+        return;
     memcpy (&bus->cmd[0], &data[0], 10);
     bus->buf_b = GETW (data, 7);
     scsi_set_phase (bus, SCSI_DATO);                    /* data out phase next */
@@ -710,6 +725,8 @@ if (pc == 0x8) {
     return;
     }
 
+if (!scsi_xfer_fits (bus, GETW (data, 7)))
+    return;
 memset (&bus->buf[0], 0, GETW (data, 7));               /* allocation len */
 bus->buf[bus->buf_b++] = 0x0;                           /* mode data length (15:8) */
 bus->buf[bus->buf_b++] = 0x0;                           /* mode data length (7:0) */
@@ -784,6 +801,9 @@ if (sects == 0)
 
 scsi_debug_cmd (bus, "Read(6) lba %d blks %d\n", lba, sects);
 
+if (!scsi_xfer_fits (bus, (t_uint64)sects * dev->block_size))
+    return;
+
 if (uptr->flags & UNIT_ATT)
     r = sim_disk_rdsect (uptr, lba, &bus->buf[0], &sectsread, sects);
 else {
@@ -821,6 +841,23 @@ if (sects == 0) {                                       /* no data to read */
     }
 
 scsi_debug_cmd (bus, "Read(6) blks %d fixed %d\n", sects, (data[1] & 0x1));
+
+if (uptr->flags & UNIT_ATT) {
+    if (uptr->flags & SCSI_QIC) {                       /* QIC reads 512 byte blocks, */
+        if (data[1] & 0x1) {                            /* in fixed block mode only */
+            if (!scsi_xfer_fits (bus, (t_uint64)sects * SCSI_QIC_BLKSZ))
+                return;
+            }
+        }
+    else {
+        if (!scsi_xfer_fits (bus, (data[1] & 0x1) ? ((t_uint64)sects * dev->block_size) : (t_uint64)sects))
+            return;
+        }
+    }
+else {
+    if (!scsi_xfer_fits (bus, (t_uint64)sects * dev->block_size))
+        return;
+    }
 
 if (uptr->flags & UNIT_ATT) {
     if (uptr->flags & SCSI_QIC) {
@@ -924,6 +961,9 @@ if (sects == 0) {                                       /* no data to read */
     return;
     }
 
+if (!scsi_xfer_fits (bus, (t_uint64)sects * dev->block_size))
+    return;
+
 if (uptr->flags & UNIT_ATT)
     r = sim_disk_rdsect (uptr, lba, &bus->buf[0], &sectsread, sects);
 else {
@@ -943,6 +983,7 @@ scsi_set_req (bus);                                     /* request to send data 
 void scsi_read_long (SCSI_BUS *bus, uint8 *data, uint32 len)
 {
 UNIT *uptr = bus->dev[bus->target];
+SCSI_DEV *dev = (SCSI_DEV *)uptr->up7;
 t_lba lba;
 t_seccnt sects, sectsread;
 t_stat r;
@@ -951,6 +992,10 @@ lba = GETL (data, 2);
 sects = GETW (data, 7);
 
 scsi_debug_cmd (bus, "Read Long lba %d bytes %d\n", lba, sects);
+
+if (!scsi_xfer_fits (bus, (t_uint64)sects) ||
+    !scsi_xfer_fits (bus, (t_uint64)((sects >> 9) + 1) * dev->block_size))
+    return;
 
 if (uptr->flags & UNIT_ATT)
     r = sim_disk_rdsect (uptr, lba, &bus->buf[0], &sectsread, ((sects >> 9) + 1));
@@ -978,6 +1023,8 @@ if (bus->phase == SCSI_CMD) {
     memcpy (&bus->cmd[0], &data[0], 6);
     sects = bus->cmd[4];
     if (sects == 0) sects = 256;
+    if (!scsi_xfer_fits (bus, (t_uint64)sects * dev->block_size))
+        return;
     bus->buf_b = (sects * dev->block_size);
     scsi_set_phase (bus, SCSI_DATO);                    /* data out phase next */
     scsi_set_req (bus);                                 /* request data */
@@ -1009,6 +1056,8 @@ if (bus->phase == SCSI_CMD) {
     scsi_debug_cmd (bus, "Write(6) - CMD\n");
     memcpy (&bus->cmd[0], &data[0], 6);                 /* save current cmd */
     sects = GETW (bus->cmd, 3) | (bus->cmd[2] << 16);
+    if (!scsi_xfer_fits (bus, (data[1] & 0x1) ? ((t_uint64)sects * dev->block_size) : (t_uint64)sects))
+        return;
     if (data[1] & 0x1)                                  /* FIXED */
         sects = sects * dev->block_size;
     bus->buf_b = sects;
@@ -1050,6 +1099,8 @@ if (bus->phase == SCSI_CMD) {
     sects = GETW (bus->cmd, 7);
     if (sects == 0)                                     /* no data to write */
         scsi_status (bus, STS_OK, KEY_OK, ASC_OK);
+    else if (!scsi_xfer_fits (bus, (t_uint64)sects * dev->block_size))
+        return;
     else {
         bus->buf_b = (sects * dev->block_size);
         scsi_set_phase (bus, SCSI_DATO);                /* data out phase next */
@@ -1691,6 +1742,7 @@ if (bus->buf == NULL)
     bus->buf = (uint8 *)calloc (maxfr, sizeof(uint8));
 if (bus->buf == NULL)
     return SCPE_MEM;
+bus->maxfr = maxfr;
 return SCPE_OK;
 }
 
