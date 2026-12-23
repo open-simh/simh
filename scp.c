@@ -13316,6 +13316,8 @@ size_t i;
 /* Validate the match string */
 if (switches & EXP_TYP_REGEX) {
 #if USE_REGEX
+    if (strlen (match) < 2)                             /* need room for the surrounding quotes */
+        return sim_messagef (SCPE_ARG, "String must be quote delimited\n");
     match_buf = (uint8 *) calloc (strlen (match) - 2 + 1, 1);
     if (NULL == match_buf)
         return SCPE_MEM;
