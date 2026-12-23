@@ -1703,6 +1703,8 @@ if (!cptr || !*cptr)
     return SCPE_ARG;
 if (!(uptr->flags & UNIT_ATTABLE))
     return SCPE_NOATT;
+if (strlen (cptr) + 32 > sizeof (attach_string))        /* must fit with prefix */
+    return SCPE_ARG;
 sprintf (attach_string, "Line=%d,%s", dup, cptr);
 r = tmxr_open_master (&dup_desc, attach_string);                 /* open master socket */
 free (uptr->filename);

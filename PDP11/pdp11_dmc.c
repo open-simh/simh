@@ -4002,6 +4002,8 @@ if (!cptr || !*cptr)
 if (!(uptr->flags & UNIT_ATTABLE))
     return SCPE_NOATT;
 if (0 == strncasecmp (cptr, "SYNC", 4)) {
+    if (strlen (cptr) + 32 > sizeof (attach_string))    /* must fit with prefix */
+        return SCPE_ARG;
     sprintf (attach_string, "Line=%d,%s", dmc, cptr);
     ans = tmxr_open_master (mp, attach_string);
 }
@@ -4010,13 +4012,15 @@ else {
         sim_printf ("Peer must be specified before attach\n");
         return SCPE_ARG;
     }
+    if (strlen (peer) + strlen (cptr) + 32 > sizeof (attach_string))/* must fit with prefix */
+        return SCPE_ARG;
     sprintf (attach_string, "Line=%d,Connect=%s,%s", dmc, peer, cptr);
     ans = tmxr_open_master (mp, attach_string);                 /* open master socket */
 }
 if (ans != SCPE_OK)
     return ans;
 mp->dptr = dptr;
-strncpy (port, cptr, sizeof(dmc_port[0]));
+strlcpy (port, cptr, sizeof(dmc_port[0]));
 uptr->filename = (char *)malloc (strlen(port)+1);
 strcpy (uptr->filename, port);
 uptr->flags |= UNIT_ATT;
