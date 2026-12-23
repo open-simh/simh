@@ -3079,7 +3079,7 @@ while (stat != SCPE_EXIT) {                             /* in case exit */
         }
     if ((sim_on_check[sim_do_depth]) &&
         (stat != SCPE_OK)) {
-        if ((stat <= SCPE_MAX_ERR) && sim_on_actions[sim_do_depth][stat])
+        if ((stat > 0) && (stat <= SCPE_MAX_ERR) && sim_on_actions[sim_do_depth][stat])
             sim_brk_setact (sim_on_actions[sim_do_depth][stat]);
         else
             sim_brk_setact (sim_on_actions[sim_do_depth][0]);
@@ -4287,7 +4287,7 @@ do {
     if (staying &&
         (sim_on_check[sim_do_depth]) &&
         (stat != SCPE_OK)) {
-        if ((stat <= SCPE_MAX_ERR) && sim_on_actions[sim_do_depth][stat])
+        if ((stat > 0) && (stat <= SCPE_MAX_ERR) && sim_on_actions[sim_do_depth][stat])
             sim_brk_setact (sim_on_actions[sim_do_depth][stat]);
         else
             sim_brk_setact (sim_on_actions[sim_do_depth][0]);
@@ -13785,7 +13785,7 @@ if (cond == (1+SCPE_MAX_ERR-SCPE_BASE)) {       /* not found? */
     cond = (t_stat) numeric_cond;
     }
 *stat = cond;
-if (cond > SCPE_MAX_ERR)
+if ((cond < 0) || (cond > SCPE_MAX_ERR))
     return SCPE_ARG;
 return SCPE_OK;
 }
