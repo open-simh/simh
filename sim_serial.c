@@ -370,12 +370,17 @@ return SCPE_OK;
 
 SERHANDLE sim_open_serial (char *name, TMLN *lp, t_stat *stat)
 {
-char temp1[1024], devname [1024];
+char temp1[1024], devname [CBUFSIZE];
 char *savname = name;
 SERHANDLE port = INVALID_HANDLE;
 CONST char *config;
 t_stat status;
 
+if (strlen (name) >= sizeof (devname)) {                /* name (and optional config) must fit devname */
+    if (stat)
+        *stat = SCPE_ARG;
+    return INVALID_HANDLE;
+    }
 config = get_glyph_nc (name, devname, ';');             /* separate port name from optional config params */
 
 if ((config == NULL) || (*config == '\0'))

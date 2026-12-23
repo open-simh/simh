@@ -559,17 +559,17 @@ char lmsg[80] = "";
 char msgbuf[512] = "";
 
 if (((!lp->notelnet) && (!lp->nomessage)) || (sim_switches & SWMASK ('V'))) {
-    sprintf (cmsg, "\n\r\nConnected to the %s simulator ", sim_name);
+    snprintf (cmsg, sizeof (cmsg), "\n\r\nConnected to the %s simulator ", sim_name);
 
     if (mp->dptr) {                                     /* device defined? */
-        sprintf (dmsg, "%s device",                     /* report device name */
-                       sim_dname (mp->dptr));
+        snprintf (dmsg, sizeof (dmsg), "%s device",     /* report device name */
+                        sim_dname (mp->dptr));
 
         if (mp->lines > 1)                              /* more than one line? */
-            sprintf (lmsg, ", line %d", (int)(lp-mp->ldsc));/* report the line number */
+            snprintf (lmsg, sizeof (lmsg), ", line %d", (int)(lp-mp->ldsc));/* report the line number */
         }
 
-    sprintf (msgbuf, "%s%s%s\r\n\n", cmsg, dmsg, lmsg);
+    snprintf (msgbuf, sizeof (msgbuf), "%s%s%s\r\n\n", cmsg, dmsg, lmsg);
     }
 
 if (!mp->buffered) {
@@ -2922,6 +2922,16 @@ t_stat r = SCPE_OK;
 snprintf (dev_name, sizeof(dev_name), "%s%s", mp->uptr ? sim_dname (find_dev_from_unit (mp->uptr)) : "", mp->uptr ? " " : "");
 if (*tptr == '\0')
     return SCPE_ARG;
+while (*tptr) {                                 /* each comma separated token must fit the parse buffers */
+    size_t toklen = strcspn (tptr, ",");
+
+    if (toklen >= CBUFSIZE)
+        return sim_messagef (SCPE_ARG, "Attach specifier too long: %.40s...\n", tptr);
+    tptr += toklen;
+    if (*tptr)
+        ++tptr;
+    }
+tptr = cptr;
 for (i = 0; i < mp->lines; i++) {               /* initialize lines */
     lp = mp->ldsc + i;
     lp->mp = mp;                                /* set the back pointer */
@@ -5235,6 +5245,14 @@ tmxr_linemsgvf (lp, fmt, arglist);
 va_end (arglist);
 }
 
+#if !defined(va_copy)
+#if defined(__va_copy)
+#define va_copy(dest, src) __va_copy(dest, src)
+#else
+#define va_copy(dest, src) ((dest) = (src))             /* va_list is a simple pointer (e.g. older MSVC) */
+#endif
+#endif
+
 void tmxr_linemsgvf (TMLN *lp, const char *fmt, va_list arglist)
 {
 char stackbuf[STACKBUFSIZE];
@@ -5244,11 +5262,15 @@ int32 i, len;
 
 buf[bufsize-1] = '\0';
 while (1) {                                         /* format passed string, args */
+    va_list arglist_copy;                           /* each attempt needs a fresh copy of arglist */
+
+    va_copy (arglist_copy, arglist);
 #if defined(NO_vsnprintf)
-    len = vsprintf (buf, fmt, arglist);
+    len = vsprintf (buf, fmt, arglist_copy);
 #else                                               /* !defined(NO_vsnprintf) */
-    len = vsnprintf (buf, bufsize-1, fmt, arglist);
+    len = vsnprintf (buf, bufsize-1, fmt, arglist_copy);
 #endif                                              /* NO_vsnprintf */
+    va_end (arglist_copy);
 
 /* If the formatted result didn't fit into the buffer, then grow the buffer and try again */
 
