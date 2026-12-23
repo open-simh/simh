@@ -1250,7 +1250,7 @@ sim_card_attach(UNIT * uptr, CONST char *cptr)
     t_stat               r = SCPE_OK;
     int                  eof = 0;
     struct card_context *data;
-    char                 gbuf[30];
+    char                 gbuf[4*CBUFSIZE];
     unsigned int         i;
     char                *saved_filename;
     t_bool               was_attached = (uptr->flags & UNIT_ATT);

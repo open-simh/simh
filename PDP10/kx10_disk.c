@@ -231,7 +231,7 @@ t_stat disk_show_fmt (FILE *st, UNIT *uptr, int32 val, CONST void *desc)
 t_stat disk_attach (UNIT *uptr, CONST char *cptr)
 {
     t_stat r;
-    char                 gbuf[30];
+    char                 gbuf[4*CBUFSIZE];
 
     /* Reset to SIMH format on attach */
     uptr->flags &= ~UNIT_FMT;
