@@ -638,7 +638,7 @@ static int check_nxm (uint64 data, int *n, uint64 *data2, int *n2)
     if (addr + *n > MEMSIZE) {
         if (MEMSIZE < (ADDR+1)) {
             sim_debug(DEBUG_EXP, &ai_dev, "Access outside core memory\n");
-            *n = MEMSIZE - addr;
+            *n = (addr >= MEMSIZE) ? 0 : (int)(MEMSIZE - addr);
             channel_error (DNXM);
             return 1;
         } else {
