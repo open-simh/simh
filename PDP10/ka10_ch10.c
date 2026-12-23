@@ -278,7 +278,11 @@ int ch10_receive (void)
 
   if ((RXD & ch10_status) == 0) {
     count = (count + 1) & 01776;
-    rx_count = count;
+    if (count > sizeof rx_buffer) {
+        sim_debug (DBG_ERR, &ch10_dev, "Oversized packet\n");
+        return 1;
+    }
+    rx_count = (int)count;
     memcpy (rx_buffer, p, rx_count);
     rx_pos = 0;
     sim_debug (DBG_TRC, &ch10_dev, "Rx count, %d\n", rx_count);

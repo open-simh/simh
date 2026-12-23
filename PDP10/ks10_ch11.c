@@ -235,7 +235,7 @@ ch11_read(DEVICE *dptr, t_addr addr, uint16 *data, int32 access)
         break;
 
     case 004:  /* Read buffer */
-        if (rx_count == 0) {
+        if (rx_count <= 0) {
           *data = 0;
           sim_debug (DBG_ERR, &ch11_dev, "Read empty buffer\n");
         } else {
@@ -376,8 +376,12 @@ ch11_receive (struct pdp_dib *dibp)
 
   if ((CSR_RDN & ch11_csr) == 0) {
     count = (count + 1) & 01776;
-    memcpy (rx_buffer, p + CHUDP_HEADER, count);
-    rx_count = count - CHUDP_HEADER;
+    if ((count <= CHUDP_HEADER) || ((count - CHUDP_HEADER) > sizeof rx_buffer)) {
+        sim_debug (DBG_ERR, &ch11_dev, "Bad packet length %d\n", (int)count);
+        return 1;
+    }
+    memcpy (rx_buffer, p + CHUDP_HEADER, count - CHUDP_HEADER);
+    rx_count = (int)(count - CHUDP_HEADER);
     rx_pos = 0;
     sim_debug (DBG_TRC, &ch11_dev, "Rx count, %d\n", rx_count);
     ch11_validate (p + CHUDP_HEADER, count - CHUDP_HEADER);
