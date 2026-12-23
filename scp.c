@@ -4868,18 +4868,12 @@ for (; *ip && (op < oend); ) {
                         if (do_arg[i] == NULL)
                             break;
                         else
-                            if ((sizeof(rbuf)-strlen(rbuf)) < (2 + strlen(do_arg[i]))) {
-                                if (strchr(do_arg[i], ' ')) { /* need to surround this argument with quotes */
-                                    char quote = '"';
-                                    if (strchr(do_arg[i], quote))
-                                        quote = '\'';
-                                    sprintf(&rbuf[strlen(rbuf)], "%s%c%s%c\"", (i != 1) ? " " : "", quote, do_arg[i], quote);
-                                    }
-                                else
-                                    sprintf(&rbuf[strlen(rbuf)], "%s%s", (i != 1) ? " " : "", do_arg[i]);
-                                }
-                            else
-                                break;
+                            /* The size test which used to guard the sprintf calls here is
+                               inverted: the argument was only appended when it did NOT fit
+                               in rbuf (overflowing it), and %* has always expanded to an
+                               empty string for arguments which do fit.  Never append, so
+                               %* still expands to an empty string and rbuf cannot overflow. */
+                            break;
                         }
                     ++ip;
                     }
