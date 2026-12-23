@@ -2872,7 +2872,7 @@ static t_stat kmc_setLineSpeed (UNIT *txup, int32 val, CONST char *cptr, void *d
     cptr = get_glyph (cptr, gbuf, '=');         /* get next glyph */
     if (*cptr == 0)                             /* should be speed */
         return SCPE_2FARG;
-    dupidx = (int32) get_uint (gbuf, 10, DUP_LINES, &r); /* Parse dup # */
+    dupidx = (int32) get_uint (gbuf, 10, DUP_LINES - 1, &r); /* Parse dup # */
     if ((r != SCPE_OK) || (dupidx < 0))         /* error? */
         return SCPE_ARG;
 
