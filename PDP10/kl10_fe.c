@@ -856,6 +856,8 @@ void dte_primary(UNIT *uptr) {
     int      cnt;
     struct   _dte_queue *in;
     uint16   data1, *dp;
+    uint16   w;
+    int      skipped;
 
     if ((uptr->STATUS & DTE_11DB) == 0)
         return;
@@ -910,19 +912,30 @@ error:
         in->dcnt = (uint16)(iword & 0177777);
         /* Read in data */
         dp = &in->data[0];
+        skipped = 0;
         for (cnt = in->dcnt; cnt > 0; cnt --) {
             /* Read in data */
-            s = Mem_read_byte(0, dp, 0);
+            s = Mem_read_byte(0, &w, 0);
             if (s == 0)
                goto error;
             in->sz = s;
             sim_debug(DEBUG_DATA, &dte_dev,
                    "DTE: Read Idata: %06o %03o %03o %06o cnt=%o\n",
-                    *dp, *dp >> 8, *dp & 0377,
-                    ((*dp & 0377) << 8) | ((*dp >> 8) & 0377), cnt);
-            dp++;
+                    w, w >> 8, w & 0377,
+                    ((w & 0377) << 8) | ((w >> 8) & 0377), cnt);
+            /* Keep reading so the guest pointer moves, but store only
+               what fits in the packet buffer */
+            if (dp < &in->data[sizeof(in->data) / sizeof(in->data[0])])
+               *dp++ = w;
+            else
+               skipped = 1;
             if (s <= 8)
                cnt--;
+        }
+        /* Count only what was stored */
+        if (skipped) {
+            cnt = (int)(dp - &in->data[0]);
+            in->dcnt = (uint16)((in->sz <= 8) ? cnt * 2 : cnt);
         }
         uptr->STATUS &= ~DTE_IND;
         dte_in_ptr = (dte_in_ptr + 1) & 0xf;
@@ -954,12 +967,16 @@ error:
         dp = &in->data[0];
         for (; cnt > 0; cnt -=2) {
             /* Read in data */
-            if (!Mem_read_byte(0, dp, 0))
+            if (!Mem_read_byte(0, &w, 0))
                goto error;
             sim_debug(DEBUG_DATA, &dte_dev, "DTE: Read data: %06o %03o %03o\n",
-                          *dp, *dp >> 8, *dp & 0377);
-            dp++;
-            in->dcnt += 2;
+                          w, w >> 8, w & 0377);
+            /* Keep reading so the guest pointer moves, but store only
+               what fits in the packet buffer */
+            if (dp < &in->data[sizeof(in->data) / sizeof(in->data[0])]) {
+               *dp++ = w;
+               in->dcnt += 2;
+            }
         }
         if (in->func & PRI_IND_FLG) {
             uptr->STATUS |= DTE_IND;
