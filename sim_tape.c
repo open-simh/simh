@@ -817,6 +817,11 @@ switch (MT_GET_FMT (uptr)) {
                         while ((len > 0) &&
                                ((block[len - 1] == '\r') || (block[len - 1] == '\n')))
                             --len;
+                        if (len > tape->block_size) {   /* unterminated last line longer than any other */
+                            sim_messagef (SCPE_ARG, "Text file: %s has a line longer than %d\n", cptr, (int)tape->block_size);
+                            error = TRUE;
+                            break;
+                            }
                         memset (block + len, ' ', tape->block_size - len);
                         if (sim_switches & SWMASK ('C')) {
                             uint32 i;
@@ -4524,9 +4529,10 @@ static void ansi_make_HDR2 (HDR2 *hdr, t_bool fixed_record, size_t block_size, s
     memcpy (hdr->buffer_offset, "00", 2);
     }
 
-static void ansi_fill_text_buffer (FILE *f, char *buf, size_t buf_size, size_t record_skip_ending, t_bool fixed_text)
+static t_bool ansi_fill_text_buffer (FILE *f, char *buf, size_t buf_size, size_t record_skip_ending, t_bool fixed_text)
     {
     long start;
+    t_bool too_long = FALSE;
     char *tmp = (char *)calloc (2 + buf_size, sizeof (*buf));
     size_t offset = 0;
 
@@ -4546,6 +4552,8 @@ static void ansi_fill_text_buffer (FILE *f, char *buf, size_t buf_size, size_t r
                 rec_size -= record_skip_ending;
             if ((rec_size + 4) > (buf_size - offset)) { /* room for record? */
                 (void)fseek (f, start, SEEK_SET);
+                if (offset == 0)                        /* can never fit, even in an empty block */
+                    too_long = TRUE;
                 break;
                 }
             sprintf (rec_size_str, "%04u", (int)(rec_size + 4));
@@ -4582,6 +4590,7 @@ static void ansi_fill_text_buffer (FILE *f, char *buf, size_t buf_size, size_t r
             memset (buf + offset, '^', buf_size - offset);
         }
     free (tmp);
+    return too_long;
     }
 
 static t_bool memory_tape_add_block (MEMORY_TAPE *tape, uint8 *block, size_t size)
@@ -5001,11 +5010,17 @@ block = (uint8 *)calloc (tape->block_size, 1);
 while (!feof (f) && !error) {
     size_t data_read = tape->block_size;
 
-    if (lf_line_endings || crlf_line_endings)           /* Text file? */
-        ansi_fill_text_buffer (f, (char *)block, tape->block_size,
-                               crlf_line_endings ? ansi->skip_crlf_line_endings : ansi->skip_lf_line_endings,
-                               ansi->fixed_text);
-
+    if (lf_line_endings || crlf_line_endings) {         /* Text file? */
+        if (ansi_fill_text_buffer (f, (char *)block, tape->block_size,
+                                   crlf_line_endings ? ansi->skip_crlf_line_endings : ansi->skip_lf_line_endings,
+                                   ansi->fixed_text)) {
+            /* An unterminated last line is longer than the block can hold */
+            sim_messagef (SCPE_ARG, "Text file: %s has a line which does not fit in the block size (%d)\n",
+                                    filename, (int)tape->block_size);
+            error = TRUE;
+            data_read = 0;
+            }
+        }
     else {                                              /* Binary file */
         size_t runt = 0;
 
@@ -5015,6 +5030,9 @@ while (!feof (f) && !error) {
         /* Pad short records with zeros */
         if (runt > 0) {
             size_t nPad = max_record_size - runt;
+
+            if (data_read + nPad > tape->block_size)    /* never pad past the block */
+                nPad = tape->block_size - data_read;
             memset (block + data_read, 0, nPad);
             data_read += nPad;
             }
