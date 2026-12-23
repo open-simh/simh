@@ -186,7 +186,8 @@ t_stat cp_devio(uint32 dev, uint64 *data) {
          break;
     case DATAO:
          col = *data & 0xfff;
-         cp_buffer[uptr->COL++] = col;
+         if (uptr->COL < 80)
+             cp_buffer[uptr->COL++] = col;
          uptr->STATUS &= ~DATA_REQ;
          clr_interrupt(dev);
          sim_debug(DEBUG_DATAIO, &cp_dev, "CP: DATAO %012llo %d\n", *data,
