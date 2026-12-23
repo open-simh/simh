@@ -617,8 +617,8 @@ BRKTYPTAB *sim_brk_type_desc = NULL;                /* type descriptions */
 uint32 sim_brk_dflt = 0;
 uint32 sim_brk_match_type;
 t_addr sim_brk_match_addr;
-char *sim_brk_act[MAX_DO_NEST_LVL];
-char *sim_brk_act_buf[MAX_DO_NEST_LVL];
+char *sim_brk_act[MAX_DO_NEST_LVL+1];
+char *sim_brk_act_buf[MAX_DO_NEST_LVL+1];
 BRKTAB **sim_brk_tab = NULL;
 int32 sim_brk_ent = 0;
 int32 sim_brk_lnt = 0;
@@ -4124,6 +4124,13 @@ if ((strcasecmp (do_arg[0], "<stdin>") != 0) &&
 else
     strlcpy (cbuf, do_arg[0], sizeof (cbuf));           /* store name of successfully opened file */
 if (flag >= 0) {                                        /* Only bump nesting from command or nested */
+    if (sim_do_depth >= MAX_DO_NEST_LVL) {              /* nest too deep? (CALL, DO <stdin>) */
+        if (fpin)
+            fclose (fpin);
+        sim_quiet = saved_sim_quiet;                    /* restore modes changed above */
+        sim_on_inherit = saved_sim_on_inherit;
+        return SCPE_NEST;
+        }
     ++sim_do_depth;
     if (sim_on_inherit) {                               /* inherit ON condition actions? */
         sim_on_check[sim_do_depth] = sim_on_check[sim_do_depth-1]; /* inherit On mode */
