@@ -925,7 +925,7 @@ if (uptr->FNC == RLCS_WRITE) {                          /* write? */
         rlcs = rlcs | RLCS_ERR | RLCS_NXM;              /* nxm */
         wc = wc - t;                                    /* adj xfer lnt */
         }
-    if (wc) {                                           /* any xfer? */
+    if (wc > 0) {                                       /* any xfer? */
         awc = (wc + (RL_NUMWD - 1)) & ~(RL_NUMWD - 1);  /* clr to */
         for (i = wc; i < awc; i++)                      /* end of blk */
             rlxb[i] = 0;
@@ -954,7 +954,7 @@ rlmp = (rlmp + wc) & 0177777;                           /* final word count */
 if (rlmp != 0)                                          /* completed? */
     rlcs |= RLCS_ERR | RLCS_INCMP | RLCS_HDE;
 
-ma += (wc << 1);                                        /* final byte addr */
+ma += (wc * 2);                                         /* final byte addr */
 rlbae = (ma >> 16) & RLBAE_IMP;                         /* upper 6b */
 rlba = ma & RLBA_IMP;                                   /* lower 16b */
 rlcs = (rlcs & ~RLCS_MEX) | ((rlbae & RLCS_M_MEX) << RLCS_V_MEX);
