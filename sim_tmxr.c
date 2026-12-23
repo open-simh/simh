@@ -799,7 +799,7 @@ return written;
 
 static void tmxr_rmvrc (TMLN *lp, int32 p)
 {
-for ( ; p < lp->rxbpi; p++) {                           /* work from "p" through end of buffer */
+for ( ; p < lp->rxbpi - 1; p++) {                       /* work from "p" through last character */
     lp->rxb[p] = lp->rxb[p + 1];                        /* slide following character down */
     lp->rbr[p] = lp->rbr[p + 1];                        /* adjust break status too */
     }
