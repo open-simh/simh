@@ -4347,7 +4347,7 @@ if (!dptr)
 
 for (i=0; i<tmxr_open_device_count; ++i)
     if (tmxr_open_devices[i]->dptr == dptr) {
-        int line = (int)get_uint (cptr, 10, tmxr_open_devices[i]->lines, &r);
+        int line = (int)get_uint (cptr, 10, tmxr_open_devices[i]->lines - 1, &r);
         if (r != SCPE_OK)
             return r;
         if (lp)
