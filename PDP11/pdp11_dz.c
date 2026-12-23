@@ -803,6 +803,21 @@ if ((dz_desc.lines % DZ_LINES) != 0) {      /* Transition from Qbus to Unibus de
     memset (dz_ldsc + dz_desc.lines, 0, sizeof(*dz_ldsc)*(newln-dz_desc.lines));
     dz_desc.lines = newln;
     }
+if (dz_desc.lines > (MAX_DZ_MUXES * DZ_LINES)) {        /* Unibus to Qbus: too many muxes? */
+    TMLN *newldsc;
+
+    for (i = (MAX_DZ_MUXES * DZ_LINES); i < dz_desc.lines; i++) {
+        if (dz_ldsc[i].conn) {
+            tmxr_linemsg (&dz_ldsc[i], "\r\nOperator disconnected line\r\n");
+            tmxr_send_buffered_data (&dz_ldsc[i]);
+            }
+        tmxr_detach_ln (&dz_ldsc[i]);                   /* completely reset line */
+        }
+    dz_desc.lines = MAX_DZ_MUXES * DZ_LINES;
+    newldsc = (TMLN *)realloc (dz_ldsc, dz_desc.lines * sizeof(*dz_ldsc));
+    if (newldsc != NULL)                                /* (shrinking, keep old block on failure) */
+        dz_desc.ldsc = dz_ldsc = newldsc;
+    }
 tmxr_set_port_speed_control (&dz_desc);
 for (i = 0; i < dz_desc.lines/DZ_LINES; i++)            /* init muxes */
     dz_clear (i, TRUE);
