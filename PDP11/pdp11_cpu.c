@@ -726,6 +726,7 @@ return (t_value)PC;
 t_stat sim_instr (void)
 {
 int abortval, i;
+uint16 mods;
 volatile int32 trapea;                                  /* used by setjmp */
 InstHistory *hst_ent = NULL;
 
@@ -798,11 +799,14 @@ if (abortval == ABRT_BKPT) {
         PSW = inst_psw;
         put_PSW (inst_psw, 0);
         }
-    /* Undo register changes. */
-    while (reg_mods) {
-        int rnum = reg_mods & 7;
-        int delta = (reg_mods >> 3) & 037;
-        reg_mods >>= 8;
+    /* Undo register changes.  Walk an unsigned copy: reg_mods is int16, and
+       an arithmetic right shift of a negative value (second change byte
+       has bit 7 set, i.e. an autodecrement) never reaches zero. */
+    mods = (uint16) reg_mods;
+    while (mods) {
+        int rnum = mods & 7;
+        int delta = (mods >> 3) & 037;
+        mods >>= 8;
         if (delta & 020)                                /* negative delta */
             delta = -(-delta & 037);                    /* get signed value */
         if (rnum != 7)

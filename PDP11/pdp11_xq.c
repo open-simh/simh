@@ -747,15 +747,17 @@ t_stat xq_show_filters (FILE* st, UNIT* uptr, int32 val, CONST void* desc)
   if (xq->var->mode == XQ_T_DELQA_PLUS) {
     eth_mac_fmt(xq->var->init.phys, buffer);
     fprintf(st, "Physical Address=%s\n", buffer);
-    for (i=1; i<xq->var->etherface->addr_count; i++) {
-      eth_mac_fmt(xq->var->etherface->filter_address[i], buffer);
-      fprintf(st, "Additional Filter:[%2d]: %s\n", (int)i, buffer);
-    }
-    if (xq->var->etherface->hash_filter) {
-      fprintf(st, "Multicast Hash: ");
-      for (i=0; i<sizeof(xq->var->etherface->hash); ++i)
-        fprintf(st, "%02X ", xq->var->etherface->hash[i]);
-      fprintf(st, "\n");
+    if (xq->var->etherface) {           /* not attached (or detached)? */
+      for (i=1; i<xq->var->etherface->addr_count; i++) {
+        eth_mac_fmt(xq->var->etherface->filter_address[i], buffer);
+        fprintf(st, "Additional Filter:[%2d]: %s\n", (int)i, buffer);
+      }
+      if (xq->var->etherface->hash_filter) {
+        fprintf(st, "Multicast Hash: ");
+        for (i=0; i<sizeof(xq->var->etherface->hash); ++i)
+          fprintf(st, "%02X ", xq->var->etherface->hash[i]);
+        fprintf(st, "\n");
+      }
     }
     if (xq->var->init.mode & XQ_IN_MO_PRO)
       fprintf(st, "Promiscuous Receive Mode\n");
@@ -1103,6 +1105,7 @@ t_stat xq_process_rbdl(CTLR* xq)
   int32 rstatus, wstatus;
   uint16 b_length, w_length, rbl;
   uint32 address, start_rbdl_ba;
+  uint32 idle = 0;                      /* descriptor visits without progress */
   int dcount;
   ETH_ITEM* item;
   uint8* rbuf;
@@ -1120,6 +1123,16 @@ t_stat xq_process_rbdl(CTLR* xq)
 
   /* process buffer descriptors */
   while(1) {
+
+    /* A list that cycles without moving any data or removing a packet can
+       never end (guest memory cannot change while we run).  Descriptor
+       addresses are 22 bits, so this many visits without progress means
+       a cycle: stop as the cycle check above does, leaving RL clear and
+       rbdl_ba where it is. */
+    if (++idle > (1u << 22)) {
+      sim_debug(DBG_RBL, xq->dev, "RBDL no progress after %u descriptors, stopping\n", idle - 1);
+      break;
+      }
 
     /* get receive bdl flags and descriptor bits from memory */
     rstatus = Map_ReadW (xq->var->rbdl_ba,     4, &xq->var->rbdl_buf[0]);
@@ -1231,6 +1244,8 @@ t_stat xq_process_rbdl(CTLR* xq)
     /* send data to host */
     wstatus = Map_WriteB(address, rbl, rbuf);
     if (wstatus) return xq_nxm_error(xq);
+    if (rbl > 0)
+      idle = 0;                         /* data moved: progress */
 
     /* set receive size into RBL - RBL<10:8> maps into Status1<10:8>,
        RBL<7:0> maps into Status2<7:0>, and Status2<15:8> (copy) */
@@ -1291,6 +1306,7 @@ t_stat xq_process_rbdl(CTLR* xq)
     /* remove packet from queue */
     if (item->packet.used >= item->packet.len) {
       ethq_remove(&xq->var->ReadQ);
+      idle = 0;                         /* packet consumed: progress */
 
       /* signal reception complete */
       xq_csr_set_clr(xq, XQ_CSR_RI, 0);
@@ -1492,6 +1508,7 @@ t_stat xq_process_xbdl(CTLR* xq)
   uint16 b_length, w_length;
   int32 rstatus, wstatus;
   uint32 address;
+  uint32 visits = 0;                    /* descriptors visited in this call */
   t_stat status;
 
   sim_debug(DBG_TRC, xq->dev, "xq_process_xbdl()\n");
@@ -1503,6 +1520,19 @@ t_stat xq_process_xbdl(CTLR* xq)
 
   /* process buffer descriptors until not valid */
   while (1) {
+
+    /* Descriptor addresses are 22 bits, so a list that visits more than 2^22
+       descriptors in one pass must be revisiting some: it can never end
+       (guest memory cannot change while we run).  Give up as an idle
+       device would, leaving the CSR and xbdl_ba untouched; the transmitter
+       restarts when the guest writes XBDL again. */
+    if (++visits > (1u << 22)) {
+      sim_debug(DBG_WRN, xq->dev, "Transmit descriptor list does not end, stopping\n");
+      xq->var->write_buffer.len = 0;
+      free (xq->var->write_buffer.oversize);
+      xq->var->write_buffer.oversize = NULL;
+      return SCPE_OK;
+      }
 
     /* Get transmit bdl from memory */
     rstatus = Map_ReadW (xq->var->xbdl_ba,    12, &xq->var->xbdl_buf[0]);
@@ -1537,8 +1567,23 @@ t_stat xq_process_xbdl(CTLR* xq)
     if (xq->var->xbdl_buf[1] & XQ_DSC_L) b_length -= 1;
 
     /* add to transmit buffer, making sure it's not too big */
+    if ((xq->var->write_buffer.len + b_length) < xq->var->write_buffer.len) {
+      /* 32 bit length would wrap */
+      xq->var->write_buffer.len = 0;
+      free (xq->var->write_buffer.oversize);
+      xq->var->write_buffer.oversize = NULL;
+      return xq_nxm_error(xq);
+      }
     if ((xq->var->write_buffer.len + b_length) > sizeof(xq->var->write_buffer.msg)) {
-      xq->var->write_buffer.oversize = (uint8*)realloc (xq->var->write_buffer.oversize, xq->var->write_buffer.len + b_length);
+      uint8 *newbuf = (uint8*)realloc (xq->var->write_buffer.oversize, xq->var->write_buffer.len + b_length);
+
+      if (newbuf == NULL) {
+        xq->var->write_buffer.len = 0;
+        free (xq->var->write_buffer.oversize);
+        xq->var->write_buffer.oversize = NULL;
+        return xq_nxm_error(xq);
+        }
+      xq->var->write_buffer.oversize = newbuf;
       if (xq->var->write_buffer.len <= sizeof(xq->var->write_buffer.msg))
         memcpy (xq->var->write_buffer.oversize, xq->var->write_buffer.msg, xq->var->write_buffer.len);
       }
@@ -1620,6 +1665,7 @@ void xq_show_debug_bdl(CTLR* xq, uint32 bdl_ba)
   uint16 bdl_buf[6];
   uint16 b_length, w_length;
   uint32 address, initial_bdl_ba = bdl_ba;
+  uint32 visits = 0;
   int32 rstatus;
 
   if ((!sim_deb) || (!(xq->dev->dctrl & DBG_TRC)))/* Do nothing if not debugging */
@@ -1628,6 +1674,11 @@ void xq_show_debug_bdl(CTLR* xq, uint32 bdl_ba)
   sim_debug(DBG_TRC, xq->dev, "  Descriptor list at: 0x%X\n", bdl_ba);
 
   while (1) {
+
+    /* a chain that cycles without returning to the first descriptor
+       would never end; 22 bit addresses allow at most 2^22 descriptors */
+    if (++visits > (1u << 22))
+      break;
 
     /* get the beginning of the buffer descriptor */
     rstatus = Map_ReadW (bdl_ba, 6, &bdl_buf[0]);
