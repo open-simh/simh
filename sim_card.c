@@ -845,12 +845,12 @@ _sim_parse_card(UNIT *uptr, DEVICE *dptr, struct _card_buffer *buf, uint16 (*ima
         sim_debug(DEBUG_CARD, dptr, "-%" SIZE_T_FMT "u-", i);
 
         /* Scan to end of line, ignore anything after last column */
-        while (buf->buffer[i] != '\n' && buf->buffer[i] != '\r' && i < buf->len) {
+        while (i < buf->len && buf->buffer[i] != '\n' && buf->buffer[i] != '\r') {
             i++;
         }
-        if (buf->buffer[i] == '\r')
+        if (i < buf->len && buf->buffer[i] == '\r')
             i++;
-        if (buf->buffer[i] == '\n')
+        if (i < buf->len && buf->buffer[i] == '\n')
             i++;
         sim_debug(DEBUG_CARD, dptr, "]\n");
         break;
@@ -909,11 +909,8 @@ _sim_parse_card(UNIT *uptr, DEVICE *dptr, struct _card_buffer *buf, uint16 (*ima
         if ((uptr->flags & UNIT_CARD_MODE) != MODE_AUTO) {
             if (i < buf->len && col >= 80 && (buf->buffer[i] & 0x80) == 0) {
                 (*image)[0] |= CARD_ERR;
-                while ((buf->buffer[i] & 0x80) == 0) {
-                    if (i > buf->len)
-                       break;
+                while (i < buf->len && (buf->buffer[i] & 0x80) == 0)
                     i++;
-                }
             }
         }
         break;
@@ -943,11 +940,8 @@ _sim_parse_card(UNIT *uptr, DEVICE *dptr, struct _card_buffer *buf, uint16 (*ima
         if ((uptr->flags & UNIT_CARD_MODE) != MODE_AUTO) {
             if (i < buf->len && col >= 80 && (buf->buffer[i] & 0x80) == 0) {
                 (*image)[0] |= CARD_ERR;
-                while ((buf->buffer[i] & 0x80) == 0) {
-                    if (i > buf->len)
-                       break;
+                while (i < buf->len && (buf->buffer[i] & 0x80) == 0)
                     i++;
-                }
             }
         }
         sim_debug(DEBUG_CARD, dptr, "]\n");
@@ -1016,6 +1010,14 @@ _sim_read_deck(UNIT * uptr, int eof)
                    sim_uname(uptr), uptr->filename, sim_error_text(r), cards);
         }
         data->hopper_cards++;
+        if ((r == SCPE_OK) && (buf.len > 0) && (buf.size == 0)) {
+            /* No progress through the data: would loop forever */
+            r = sim_messagef(SCPE_OPENERR, "%s: %s format error in card %d\n",
+                   sim_uname(uptr), uptr->filename, cards);
+            break;
+        }
+        if (buf.size > buf.len)
+            buf.size = buf.len;
         /* Move data to start at beginning of buffer */
         /* Data is moved down to simplify the decoding of one card */
         l = buf.len - buf.size;
