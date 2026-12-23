@@ -4470,7 +4470,8 @@ static void ansi_make_HDR1 (HDR1 *hdr1, VOL1 *vol, HDR4 *hdr4, const char *filen
     {
     const char *fn;
     struct stat statb;
-    char extra_name_used[3] = "00";
+    char extra_name_used[12] = "00";
+    size_t extra_len;
     char *fn_cpy, *c, *ext;
 
     memset (&statb, 0, sizeof (statb));
@@ -4497,7 +4498,10 @@ static void ansi_make_HDR1 (HDR1 *hdr1, VOL1 *vol, HDR4 *hdr4, const char *filen
     to_ansi_a (hdr1->file_ident, fn, sizeof (hdr1->file_ident));
     if (strlen (fn) > 17) {
         to_ansi_a (hdr4->extra_name, fn + 17, sizeof (hdr4->extra_name));
-        sprintf (extra_name_used, "%02d", (int)(strlen (fn) - 17));
+        extra_len = strlen (fn) - 17;
+        if (extra_len > 99)                         /* field is 2 digits */
+            extra_len = 99;
+        snprintf (extra_name_used, sizeof (extra_name_used), "%02d", (int)extra_len);
         }
     memcpy (hdr4->extra_name_used, extra_name_used, 2);
     memcpy (hdr1->file_set, vol->ident, sizeof (hdr1->file_set));
@@ -4925,7 +4929,7 @@ struct ansi_tape_parameters *ansi = &ansi_args[tape->ansi_type];
 uint8 *block = NULL;
 size_t rms_record_size, max_record_size;
 t_bool lf_line_endings, crlf_line_endings;
-char file_sequence[5];
+char file_sequence[12];
 int block_count = 0;
 char block_count_string[17];
 int error = FALSE;
@@ -4980,7 +4984,7 @@ if (max_record_size > tape->block_size) {
     return TRUE;
     }
 ansi_make_HDR1 (&hdr1, &tape->vol1, &hdr4, filename, tape->ansi_type);
-sprintf (file_sequence, "%04d", 1 + tape->file_count);
+snprintf (file_sequence, sizeof (file_sequence), "%04d", (int)((tape->file_count < 9999) ? 1 + tape->file_count : 9999));
 memcpy (hdr1.file_sequence, file_sequence, sizeof (hdr1.file_sequence));
 ansi_make_HDR2 (&hdr2, !lf_line_endings && !crlf_line_endings, tape->block_size, max_record_size, tape->ansi_type);
 
