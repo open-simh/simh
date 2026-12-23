@@ -1178,7 +1178,7 @@ cty:
                                inci(&cty_out);
                            }
 #if (NUM_DEVS_TTY > 0)
-                           for(ln = 0; ln <= tty_desc.lines; ln++) {
+                           for(ln = 0; ln < tty_desc.lines; ln++) {
                                otty = &tty_out[ln];
                                if (!(full(otty))) {
                                    otty->buff[otty->in_ptr] = ch;
@@ -1348,9 +1348,10 @@ cty:
 
                   sim_debug(DEBUG_DETAIL, &dte_dev, "Flush out %d %o\n",
                                       ln, cmd->data[0]);
-                  if (ln == (NUM_DLS - PRI_CTYDV))
+                  if (ln == (NUM_DLS - PRI_CTYDV) ||
+                          cmd->data[0] == PRI_CTYDV)
                       cty_out.in_ptr = cty_out.out_ptr = 0;
-                  else
+                  else if (ln >= 0 && ln < NUM_LINES_TTY)
                       tty_out[ln].in_ptr = tty_out[ln].out_ptr = 0;
                   data1[0] = (ln + NUM_DLS) | (PRI_EMDLS << 8);
                   if (dte_queue(PRI_EMLBE, PRI_EMDLS, 1, data1) == 0)
@@ -1374,7 +1375,7 @@ cty:
 #if (NUM_DEVS_TTY > 0)
                if (dev == PRI_EMDLS) {
                   int   ln = cmd->sdev - NUM_DLS;
-                  if (ln >= 0) {
+                  if (ln >= 0 && ln < tty_desc.lines) {
                       TMLN  *lp = &tty_ldsc[ln];
                       tmxr_linemsg (lp, "\r\nLine Hangup\r\n");
                       tmxr_reset_ln(lp);
@@ -1386,7 +1387,7 @@ cty:
         case PRI_EMXOF:            /* XOFF line */
                if (dev == PRI_EMDLS) {
                   int   ln = cmd->sdev - NUM_DLS;
-                  if (ln >= 0) {
+                  if (ln >= 0 && ln < tty_desc.lines) {
                       tty_ldsc[ln].rcve = 0;
                   }
                }
@@ -1395,7 +1396,7 @@ cty:
         case PRI_EMXON:            /* XON line */
                if (dev == PRI_EMDLS) {
                   int   ln = cmd->sdev - NUM_DLS;
-                  if (ln >= 0) {
+                  if (ln >= 0 && ln < tty_desc.lines) {
                       tty_ldsc[ln].rcve = 1;
                   }
                }
@@ -1582,6 +1583,8 @@ dte_input()
                word = (uint64)ch;
 #if (NUM_DEVS_TTY > 0)
            } else {
+               if (uptr->CNT < 0 || uptr->CNT >= tty_desc.lines)
+                   uptr->CNT = 0;
                ln = uptr->CNT;
                while ((word & SMASK) != 0) {
                    if (not_empty(&tty_in[ln])) {
