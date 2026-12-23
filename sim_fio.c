@@ -192,15 +192,13 @@ void sim_byte_swap_data (void *bptr, size_t size, size_t count)
             {
                 /* Either there aren't any intrinsics that do byte swapping or
                  * it's not a well known size. */
-                uint8 *dptr;
+                uint8 *p = sptr;                            /* base of this item */
                 size_t k;
-                const size_t midpoint = (size + 1) / 2;
 
-                dptr = sptr + size - 1;
-                for (k = size - 1; k >= midpoint; k--) {
-                    uint8 by = *sptr;                       /* swap end-for-end */
-                    *sptr++ = *dptr;
-                    *dptr-- = by;
+                for (k = 0; k < size / 2; k++) {
+                    uint8 by = p[k];                        /* swap end-for-end */
+                    p[k] = p[size - 1 - k];
+                    p[size - 1 - k] = by;
                 }
             }
 

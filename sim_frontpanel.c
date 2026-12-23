@@ -278,12 +278,21 @@ return p;
 static void __panel_debug (PANEL *p, int dbits, const char *fmt, const char *buf, int bufsize, ...) GCC_FMT_ATTR(3, 6);
 #define _panel_debug(p, dbits, fmt, buf, bufsize, ...) do { if (p && p->Debug && ((dbits) & p->debug)) __panel_debug (p, dbits, fmt, buf, bufsize, ##__VA_ARGS__);} while (0)
 
+#if !defined(va_copy)
+#if defined(__va_copy)
+#define va_copy(dest, src) __va_copy(dest, src)
+#else
+#define va_copy(dest, src) ((dest) = (src))             /* va_list is a simple pointer (e.g. older MSVC) */
+#endif
+#endif
+
 static void __panel_vdebug (PANEL *p, int dbits, const char *fmt, const char *buf, int bufsize, va_list arglist)
 {
 size_t obufsize = 10240 + 9*bufsize;
 
 while (p && p->Debug && (dbits & p->debug)) {
     int i, len;
+    va_list arglist_copy;                           /* each attempt needs a fresh copy of arglist */
     struct timespec time_now;
     char timestamp[32];
     char threadname[50];
@@ -294,9 +303,13 @@ while (p && p->Debug && (dbits & p->debug)) {
     sprintf (threadname, "%s:%s ", p->parent ? p->device_name : "CPU", (pthread_getspecific (panel_thread_id)) ? (char *)pthread_getspecific (panel_thread_id) : "");
 
     obuf[obufsize - 1] = '\0';
-    len = vsnprintf (obuf, obufsize - 1, fmt, arglist);
-    if (len < 0)
+    va_copy (arglist_copy, arglist);
+    len = vsnprintf (obuf, obufsize - 1, fmt, arglist_copy);
+    va_end (arglist_copy);
+    if (len < 0) {
+        free (obuf);
         return;
+        }
     /* If the formatted result didn't fit into the buffer, then grow the buffer and try again */
     if (len >= (int)(obufsize - 9*bufsize)) {
         obufsize = len + 1 + 9*bufsize;
@@ -2622,14 +2635,18 @@ char stackbuf[1024];
 int bufsize = sizeof(stackbuf);
 char *buf = stackbuf;
 int len, status_echo_len = 0, sent_len;
-int post_fix_len = completion_status ? 7 + sizeof (command_done_echo) + sizeof (command_status) : 1;
+int post_fix_len = completion_status ? 7 + (int)strlen (command_done_echo) + (int)strlen (command_status) : 1;
 int ret;
 
 if (completion_status && completion_string)         /* one or the other, but */
     return -1;                                      /* not both */
 
 while (1) {                                         /* format passed string, args */
-    len = vsnprintf (buf, bufsize-1, fmt, arglist);
+    va_list arglist_copy;                           /* each attempt needs a fresh copy of arglist */
+
+    va_copy (arglist_copy, arglist);
+    len = vsnprintf (buf, bufsize-1, fmt, arglist_copy);
+    va_end (arglist_copy);
 
     if (len < 0)
         return sim_panel_set_error (NULL, "Format encoding error while processing '%s'", fmt);

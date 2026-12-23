@@ -817,6 +817,11 @@ switch (MT_GET_FMT (uptr)) {
                         while ((len > 0) &&
                                ((block[len - 1] == '\r') || (block[len - 1] == '\n')))
                             --len;
+                        if (len > tape->block_size) {   /* unterminated last line longer than any other */
+                            sim_messagef (SCPE_ARG, "Text file: %s has a line longer than %d\n", cptr, (int)tape->block_size);
+                            error = TRUE;
+                            break;
+                            }
                         memset (block + len, ' ', tape->block_size - len);
                         if (sim_switches & SWMASK ('C')) {
                             uint32 i;
@@ -4465,7 +4470,8 @@ static void ansi_make_HDR1 (HDR1 *hdr1, VOL1 *vol, HDR4 *hdr4, const char *filen
     {
     const char *fn;
     struct stat statb;
-    char extra_name_used[3] = "00";
+    char extra_name_used[12] = "00";
+    size_t extra_len;
     char *fn_cpy, *c, *ext;
 
     memset (&statb, 0, sizeof (statb));
@@ -4492,7 +4498,10 @@ static void ansi_make_HDR1 (HDR1 *hdr1, VOL1 *vol, HDR4 *hdr4, const char *filen
     to_ansi_a (hdr1->file_ident, fn, sizeof (hdr1->file_ident));
     if (strlen (fn) > 17) {
         to_ansi_a (hdr4->extra_name, fn + 17, sizeof (hdr4->extra_name));
-        sprintf (extra_name_used, "%02d", (int)(strlen (fn) - 17));
+        extra_len = strlen (fn) - 17;
+        if (extra_len > 99)                         /* field is 2 digits */
+            extra_len = 99;
+        snprintf (extra_name_used, sizeof (extra_name_used), "%02d", (int)extra_len);
         }
     memcpy (hdr4->extra_name_used, extra_name_used, 2);
     memcpy (hdr1->file_set, vol->ident, sizeof (hdr1->file_set));
@@ -4524,9 +4533,10 @@ static void ansi_make_HDR2 (HDR2 *hdr, t_bool fixed_record, size_t block_size, s
     memcpy (hdr->buffer_offset, "00", 2);
     }
 
-static void ansi_fill_text_buffer (FILE *f, char *buf, size_t buf_size, size_t record_skip_ending, t_bool fixed_text)
+static t_bool ansi_fill_text_buffer (FILE *f, char *buf, size_t buf_size, size_t record_skip_ending, t_bool fixed_text)
     {
     long start;
+    t_bool too_long = FALSE;
     char *tmp = (char *)calloc (2 + buf_size, sizeof (*buf));
     size_t offset = 0;
 
@@ -4546,6 +4556,8 @@ static void ansi_fill_text_buffer (FILE *f, char *buf, size_t buf_size, size_t r
                 rec_size -= record_skip_ending;
             if ((rec_size + 4) > (buf_size - offset)) { /* room for record? */
                 (void)fseek (f, start, SEEK_SET);
+                if (offset == 0)                        /* can never fit, even in an empty block */
+                    too_long = TRUE;
                 break;
                 }
             sprintf (rec_size_str, "%04u", (int)(rec_size + 4));
@@ -4582,6 +4594,7 @@ static void ansi_fill_text_buffer (FILE *f, char *buf, size_t buf_size, size_t r
             memset (buf + offset, '^', buf_size - offset);
         }
     free (tmp);
+    return too_long;
     }
 
 static t_bool memory_tape_add_block (MEMORY_TAPE *tape, uint8 *block, size_t size)
@@ -4916,7 +4929,7 @@ struct ansi_tape_parameters *ansi = &ansi_args[tape->ansi_type];
 uint8 *block = NULL;
 size_t rms_record_size, max_record_size;
 t_bool lf_line_endings, crlf_line_endings;
-char file_sequence[5];
+char file_sequence[12];
 int block_count = 0;
 char block_count_string[17];
 int error = FALSE;
@@ -4971,7 +4984,7 @@ if (max_record_size > tape->block_size) {
     return TRUE;
     }
 ansi_make_HDR1 (&hdr1, &tape->vol1, &hdr4, filename, tape->ansi_type);
-sprintf (file_sequence, "%04d", 1 + tape->file_count);
+snprintf (file_sequence, sizeof (file_sequence), "%04d", (int)((tape->file_count < 9999) ? 1 + tape->file_count : 9999));
 memcpy (hdr1.file_sequence, file_sequence, sizeof (hdr1.file_sequence));
 ansi_make_HDR2 (&hdr2, !lf_line_endings && !crlf_line_endings, tape->block_size, max_record_size, tape->ansi_type);
 
@@ -5001,11 +5014,17 @@ block = (uint8 *)calloc (tape->block_size, 1);
 while (!feof (f) && !error) {
     size_t data_read = tape->block_size;
 
-    if (lf_line_endings || crlf_line_endings)           /* Text file? */
-        ansi_fill_text_buffer (f, (char *)block, tape->block_size,
-                               crlf_line_endings ? ansi->skip_crlf_line_endings : ansi->skip_lf_line_endings,
-                               ansi->fixed_text);
-
+    if (lf_line_endings || crlf_line_endings) {         /* Text file? */
+        if (ansi_fill_text_buffer (f, (char *)block, tape->block_size,
+                                   crlf_line_endings ? ansi->skip_crlf_line_endings : ansi->skip_lf_line_endings,
+                                   ansi->fixed_text)) {
+            /* An unterminated last line is longer than the block can hold */
+            sim_messagef (SCPE_ARG, "Text file: %s has a line which does not fit in the block size (%d)\n",
+                                    filename, (int)tape->block_size);
+            error = TRUE;
+            data_read = 0;
+            }
+        }
     else {                                              /* Binary file */
         size_t runt = 0;
 
@@ -5015,6 +5034,9 @@ while (!feof (f) && !error) {
         /* Pad short records with zeros */
         if (runt > 0) {
             size_t nPad = max_record_size - runt;
+
+            if (data_read + nPad > tape->block_size)    /* never pad past the block */
+                nPad = tape->block_size - data_read;
             memset (block + data_read, 0, nPad);
             data_read += nPad;
             }

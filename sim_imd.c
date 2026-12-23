@@ -195,6 +195,12 @@ static t_stat diskParse(DISK_INFO *myDisk, uint32 isVerbose)
             return (SCPE_IERR);
         }
 
+        if (imd.nsects > MAX_SPT) {
+            sim_printf("SIM_IMD: Invalid number of sectors %d, a maximum of %d sectors per track are supported.\n",
+                imd.nsects, MAX_SPT);
+            return (SCPE_OPENERR);
+        }
+
         myDisk->track[imd.cyl][imd.head].mode = imd.mode;
         myDisk->track[imd.cyl][imd.head].nsects = imd.nsects;
         myDisk->track[imd.cyl][imd.head].sectsize = sectorSize;
@@ -393,10 +399,10 @@ t_stat diskCreate(FILE *fileref, const char *ctlr_comment)
         if ((result == NULL) || (strcmp(curptr, ".\n") == 0)) {
             remaining = 0;
         } else {
-            len = strlen(curptr) - 1;
-            if (curptr[len] != '\n')
-                len++;
-            remaining -= len;
+            len = strlen(curptr);
+            if ((len > 0) && (curptr[len - 1] == '\n'))
+                len--;
+            remaining -= len + 2;               /* line plus CR LF */
             curptr += len;
             *curptr++ = 0x0d;
             *curptr++ = 0x0a;
@@ -480,11 +486,11 @@ t_stat sectSeek(DISK_INFO *myDisk,
              uint32 Cyl,
              uint32 Head)
 {
-    if(Cyl >= myDisk->ntracks) {
+    if((Cyl >= MAX_CYL) || (Cyl >= myDisk->ntracks)) {
         return(SCPE_IOERR);
     }
 
-    if(Head >= myDisk->nsides) {
+    if((Head >= MAX_HEAD) || (Head >= myDisk->nsides)) {
         return(SCPE_IOERR);
     }
 
@@ -536,6 +542,11 @@ t_stat sectRead(DISK_INFO *myDisk,
     }
 
     start_sect = myDisk->track[Cyl][Head].start_sector;
+
+    if((Sector < start_sect) || ((Sector - start_sect) >= MAX_SPT)) {
+        *flags |= IMD_DISK_IO_ERROR_GENERAL;
+        return(SCPE_IOERR);
+    }
 
     sectorFileOffset = myDisk->track[Cyl][Head].sectorOffsetMap[Sector-start_sect];
 
@@ -639,6 +650,11 @@ t_stat sectWrite(DISK_INFO *myDisk,
     }
 
     start_sect = myDisk->track[Cyl][Head].start_sector;
+
+    if((Sector < start_sect) || ((Sector - start_sect) >= MAX_SPT)) {
+        *flags = IMD_DISK_IO_ERROR_GENERAL;
+        return(SCPE_IOERR);
+    }
 
     sectorFileOffset = myDisk->track[Cyl][Head].sectorOffsetMap[Sector-start_sect];
 

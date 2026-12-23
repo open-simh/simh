@@ -1540,10 +1540,11 @@ while (sim_disk_rdsect(uptr, (t_lba)(sectfactor * cur_pos / sizeof (*Desc)), (ui
         sim_messagef (SCPE_OK, "%s: '%s' Contains an ISO 9660 filesystem\n", sim_uname (uptr), uptr->filename);
         if (Primary) {
             char VolId[sizeof (Primary->VolumeIdentifier) + 1];
+            uint16 lbs = Primary->LogicalBlockSize[1 - sim_end];
 
             memcpy (VolId, Primary->VolumeIdentifier, sizeof (Primary->VolumeIdentifier));
             VolId[sizeof (Primary->VolumeIdentifier)] = '\0';
-            sim_messagef (SCPE_OK, "%s: Volume Identifier: %s   Containing %u %u Byte Sectors\n", sim_uname (uptr), sim_trim_endspc (VolId), (uint32)(ctx->container_size / Primary->LogicalBlockSize[1 - sim_end]), (uint32)Primary->LogicalBlockSize[1 - sim_end]);
+            sim_messagef (SCPE_OK, "%s: Volume Identifier: %s   Containing %u %u Byte Sectors\n", sim_uname (uptr), sim_trim_endspc (VolId), (uint32)(lbs ? (ctx->container_size / lbs) : 0), (uint32)lbs);
             }
         break;
         }
@@ -3289,18 +3290,24 @@ if (container_size && (container_size != (t_offset)-1)) {
     }
 
 if ((uptr->flags & UNIT_RO) == 0) {
-    t_bool readonly;
+    t_bool readonly = FALSE;
     int32 saved_quiet = sim_quiet;
 
     sim_quiet = 1;
     get_filesystem_size (uptr, &readonly);
     if (readonly) {
+        t_stat r;
+
+        /* The recursive attach below completes the attach (footer, async
+           I/O, buffering) on a new context; ctx is stale after the detach,
+           so nothing more may be done here. */
         sim_disk_detach (uptr);
         sim_switches |= SWMASK ('R');
-        sim_disk_attach_ex2 (uptr, cptr, sector_size, xfer_element_size, dontchangecapac,
-                            dbit, dtype, pdp11tracksize, completion_delay, drivetypes,
-                            reserved_sectors);
-
+        r = sim_disk_attach_ex2 (uptr, cptr, sector_size, xfer_element_size, dontchangecapac,
+                                 dbit, dtype, pdp11tracksize, completion_delay, drivetypes,
+                                 reserved_sectors);
+        sim_quiet = saved_quiet;
+        return r;
         }
     sim_quiet = saved_quiet;
     }
@@ -5197,6 +5204,7 @@ if ((sDynamic) &&
             for (j=0; j<8; ++j) {
                 uint8 *Pdata;
                 uint32 PdataSize;
+                uint32 DataLen;
                 char ParentName[512];
                 char CheckPath[512];
                 uint32 ParentModificationTime;
@@ -5206,6 +5214,11 @@ if ((sDynamic) &&
                 memset (ParentName, '\0', sizeof(ParentName));
                 memset (CheckPath, '\0', sizeof(CheckPath));
                 PdataSize = NtoHl(sDynamic->ParentLocatorEntries[j].PlatformDataSpace);
+                if ((PdataSize == 0) || (PdataSize > 65536))    /* bogus locator size */
+                    continue;
+                DataLen = NtoHl(sDynamic->ParentLocatorEntries[j].PlatformDataLength);
+                if (DataLen > PdataSize)
+                    DataLen = PdataSize;
                 Pdata = (uint8*) calloc (1, PdataSize+2);
                 if (!Pdata)
                     continue;
@@ -5217,7 +5230,7 @@ if ((sDynamic) &&
                     free (Pdata);
                     continue;
                     }
-                for (i=0; i<NtoHl(sDynamic->ParentLocatorEntries[j].PlatformDataLength); i+=2)
+                for (i=0; (i < DataLen) && ((i/2) < (sizeof (ParentName) - 1)); i+=2)
                     if ((Pdata[i] == '\0') && (Pdata[i+1] == '\0')) {
                         ParentName[i/2] = '\0';
                         break;
@@ -5233,7 +5246,11 @@ if ((sDynamic) &&
                         const char *c;
 
                         if ((c = strrchr (szVHDPath, '\\'))) {
-                            memcpy (CheckPath, szVHDPath, c-szVHDPath+1);
+                            size_t dirlen = c-szVHDPath+1;
+
+                            if (dirlen > sizeof (CheckPath) - 1)
+                                dirlen = sizeof (CheckPath) - 1;
+                            memcpy (CheckPath, szVHDPath, dirlen);
                             strlcat (CheckPath, ParentName, sizeof (CheckPath));
                             }
                         }
@@ -5498,7 +5515,11 @@ static FILE *sim_vhd_disk_merge (const char *szVHDPath, char **ParentVHD)
         }
     SectorSize = 512;
     BlockSize = NtoHl (hVHD->Dynamic.BlockSize);
-    BlockData = malloc (BlockSize*SectorSize);
+    if ((BlockSize < SectorSize) || ((BlockSize & (BlockSize - 1)) != 0)) {
+        Status = EINVAL;                                /* Invalid block size */
+        goto Cleanup_Return;
+        }
+    BlockData = malloc (BlockSize);
     if (NULL == BlockData) {
         Status = errno;
         goto Cleanup_Return;
@@ -5527,6 +5548,10 @@ static FILE *sim_vhd_disk_merge (const char *szVHDPath, char **ParentVHD)
 
         if (hVHD->BAT[BlockNumber] == VHD_BAT_FREE_ENTRY)
             continue;
+        if (((uint64)BlockNumber*SectorsPerBlock) >= ((uint64)NtoHll (hVHD->Footer.CurrentSize))/SectorSize) {
+            errno = EINVAL;                             /* Block is beyond the end of the disk */
+            break;
+            }
         ++NeededBlock;
         BlockOffset = SectorSize*((uint64)(NtoHl (hVHD->BAT[BlockNumber]) + BitMapSectors));
         if (((uint64)BlockNumber*SectorsPerBlock + BlockSectors) > ((uint64)NtoHll (hVHD->Footer.CurrentSize))/SectorSize)
@@ -6175,7 +6200,8 @@ while (BytesToRead && (r == SCPE_OK)) {
 
     if (BlockNumber != (Offset + BytesToRead) / DynamicBlockSize)
         BytesInRead = (uint32)(((BlockNumber + 1) * DynamicBlockSize) - Offset);
-    if (hVHD->BAT[BlockNumber] == VHD_BAT_FREE_ENTRY) {
+    if ((BlockNumber >= NtoHl (hVHD->Dynamic.MaxTableEntries)) ||   /* No BAT entry: unallocated */
+        (hVHD->BAT[BlockNumber] == VHD_BAT_FREE_ENTRY)) {
         if (!hVHD->Parent) {
             memset (buf, 0, BytesInRead);
             BytesThisRead = BytesInRead;

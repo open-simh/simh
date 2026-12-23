@@ -559,17 +559,17 @@ char lmsg[80] = "";
 char msgbuf[512] = "";
 
 if (((!lp->notelnet) && (!lp->nomessage)) || (sim_switches & SWMASK ('V'))) {
-    sprintf (cmsg, "\n\r\nConnected to the %s simulator ", sim_name);
+    snprintf (cmsg, sizeof (cmsg), "\n\r\nConnected to the %s simulator ", sim_name);
 
     if (mp->dptr) {                                     /* device defined? */
-        sprintf (dmsg, "%s device",                     /* report device name */
-                       sim_dname (mp->dptr));
+        snprintf (dmsg, sizeof (dmsg), "%s device",     /* report device name */
+                        sim_dname (mp->dptr));
 
         if (mp->lines > 1)                              /* more than one line? */
-            sprintf (lmsg, ", line %d", (int)(lp-mp->ldsc));/* report the line number */
+            snprintf (lmsg, sizeof (lmsg), ", line %d", (int)(lp-mp->ldsc));/* report the line number */
         }
 
-    sprintf (msgbuf, "%s%s%s\r\n\n", cmsg, dmsg, lmsg);
+    snprintf (msgbuf, sizeof (msgbuf), "%s%s%s\r\n\n", cmsg, dmsg, lmsg);
     }
 
 if (!mp->buffered) {
@@ -799,7 +799,7 @@ return written;
 
 static void tmxr_rmvrc (TMLN *lp, int32 p)
 {
-for ( ; p < lp->rxbpi; p++) {                           /* work from "p" through end of buffer */
+for ( ; p < lp->rxbpi - 1; p++) {                       /* work from "p" through last character */
     lp->rxb[p] = lp->rxb[p + 1];                        /* slide following character down */
     lp->rbr[p] = lp->rbr[p + 1];                        /* adjust break status too */
     }
@@ -2922,6 +2922,16 @@ t_stat r = SCPE_OK;
 snprintf (dev_name, sizeof(dev_name), "%s%s", mp->uptr ? sim_dname (find_dev_from_unit (mp->uptr)) : "", mp->uptr ? " " : "");
 if (*tptr == '\0')
     return SCPE_ARG;
+while (*tptr) {                                 /* each comma separated token must fit the parse buffers */
+    size_t toklen = strcspn (tptr, ",");
+
+    if (toklen >= CBUFSIZE)
+        return sim_messagef (SCPE_ARG, "Attach specifier too long: %.40s...\n", tptr);
+    tptr += toklen;
+    if (*tptr)
+        ++tptr;
+    }
+tptr = cptr;
 for (i = 0; i < mp->lines; i++) {               /* initialize lines */
     lp = mp->ldsc + i;
     lp->mp = mp;                                /* set the back pointer */
@@ -2999,7 +3009,7 @@ while (*tptr) {
                     strcpy (buffered, "32768");
                 else {
                     i = (int32) get_uint (cptr, 10, 1024*1024, &r);
-                    if (r || (i == 0))
+                    if (r || (i < TMXR_MAXBUF))
                         return sim_messagef (SCPE_ARG, "Invalid Buffered Specifier: %s\n", cptr);
                     sprintf(buffered, "%d", i);
                     }
@@ -4337,7 +4347,7 @@ if (!dptr)
 
 for (i=0; i<tmxr_open_device_count; ++i)
     if (tmxr_open_devices[i]->dptr == dptr) {
-        int line = (int)get_uint (cptr, 10, tmxr_open_devices[i]->lines, &r);
+        int line = (int)get_uint (cptr, 10, tmxr_open_devices[i]->lines - 1, &r);
         if (r != SCPE_OK)
             return r;
         if (lp)
@@ -5235,6 +5245,14 @@ tmxr_linemsgvf (lp, fmt, arglist);
 va_end (arglist);
 }
 
+#if !defined(va_copy)
+#if defined(__va_copy)
+#define va_copy(dest, src) __va_copy(dest, src)
+#else
+#define va_copy(dest, src) ((dest) = (src))             /* va_list is a simple pointer (e.g. older MSVC) */
+#endif
+#endif
+
 void tmxr_linemsgvf (TMLN *lp, const char *fmt, va_list arglist)
 {
 char stackbuf[STACKBUFSIZE];
@@ -5244,11 +5262,15 @@ int32 i, len;
 
 buf[bufsize-1] = '\0';
 while (1) {                                         /* format passed string, args */
+    va_list arglist_copy;                           /* each attempt needs a fresh copy of arglist */
+
+    va_copy (arglist_copy, arglist);
 #if defined(NO_vsnprintf)
-    len = vsprintf (buf, fmt, arglist);
+    len = vsprintf (buf, fmt, arglist_copy);
 #else                                               /* !defined(NO_vsnprintf) */
-    len = vsnprintf (buf, bufsize-1, fmt, arglist);
+    len = vsnprintf (buf, bufsize-1, fmt, arglist_copy);
 #endif                                              /* NO_vsnprintf */
+    va_end (arglist_copy);
 
 /* If the formatted result didn't fit into the buffer, then grow the buffer and try again */
 
@@ -5483,6 +5505,7 @@ strlcpy (lp->txlogname, cptr, CBUFSIZE);                /* save file name */
 r = sim_open_logfile (cptr, TRUE, &lp->txlog, &lp->txlogref);/* open log */
 if ((r != SCPE_OK) || (lp->txlog == NULL)) {            /* error? */
     free (lp->txlogname);                               /* free buffer */
+    lp->txlogname = NULL;                               /* don't leave it dangling */
     return SCPE_OPENERR;
     }
 if (mp->uptr)                                           /* attached?, then update attach string */
@@ -6323,6 +6346,13 @@ while (1) {
         return 0;
     /* Size reported by framer includes status, subtract that */
     flen  = (framer_rpkt.msg[14] + (framer_rpkt.msg[15] << 8)) - 2;
+    if ((flen < 0) || (flen > (int)framer_rpkt.len - 18)) {
+        /* Malformed frame: length outside what was received.  Drop it */
+        sim_debug (TMXR_DBG_RCV, line->dptr,
+                   "framer: dropping malformed frame, length %d, received %d\n",
+                   flen, (int)framer_rpkt.len);
+        continue;
+        }
     fstat = framer_rpkt.msg[16] + (framer_rpkt.msg[17] << 8);
     if (framer_rpkt.msg[18] == 021) {
         /* DC1, so it's a framer status message.  Save it. */
@@ -6354,6 +6384,11 @@ static int tmxr_framer_write (TMLN *line, const char *buf, int32 length)
 t_stat ret;
 ETH_PACK framer_tx;
 
+if (length > ETH_MAX_PACKET - 16) {                     /* can't fit in one ethernet frame */
+    sim_debug (TMXR_DBG_XMT, line->dptr,
+               "framer: dropping %d byte frame (too large)\n", length);
+    return length;                                      /* report it as written; DDCMP recovers */
+    }
 tmxr_setup_framer (line, &framer_tx, length);
 memcpy (&framer_tx.msg[16], buf, length);
 /* Send the request */

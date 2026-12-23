@@ -531,7 +531,7 @@ FILE *stdnul;
 SCHTAB *get_rsearch (CONST char *cptr, int32 radix, SCHTAB *schptr);
 SCHTAB *get_asearch (CONST char *cptr, int32 radix, SCHTAB *schptr);
 int32 test_search (t_value *val, SCHTAB *schptr);
-static const char *get_glyph_gen (const char *iptr, char *optr, char mchar, t_bool uc, t_bool quote, char escape_char);
+static const char *get_glyph_gen (const char *iptr, char *optr, size_t osize, char mchar, t_bool uc, t_bool quote, char escape_char);
 typedef enum {
     SW_ERROR,           /* Parse Error */
     SW_BITMASK,         /* Bitmask Value or Not a switch */
@@ -617,8 +617,8 @@ BRKTYPTAB *sim_brk_type_desc = NULL;                /* type descriptions */
 uint32 sim_brk_dflt = 0;
 uint32 sim_brk_match_type;
 t_addr sim_brk_match_addr;
-char *sim_brk_act[MAX_DO_NEST_LVL];
-char *sim_brk_act_buf[MAX_DO_NEST_LVL];
+char *sim_brk_act[MAX_DO_NEST_LVL+1];
+char *sim_brk_act_buf[MAX_DO_NEST_LVL+1];
 BRKTAB **sim_brk_tab = NULL;
 int32 sim_brk_ent = 0;
 int32 sim_brk_lnt = 0;
@@ -3052,7 +3052,7 @@ while (stat != SCPE_EXIT) {                             /* in case exit */
         fprintf (sim_log, "%s%s\n", sim_prompt, cptr);
     if (sim_deb && (sim_deb != sim_log) && (sim_deb != stdout))
         fprintf (sim_deb, "%s%s\n", sim_prompt, cptr);
-    cptr = get_glyph_cmd (cptr, gbuf);                  /* get command glyph */
+    cptr = get_glyph_cmd_s (cptr, gbuf, sizeof (gbuf));                  /* get command glyph */
     sim_switches = 0;                                   /* init switches */
     if (!sim_cptr_is_action[sim_do_depth]) {
         sim_if_cmd_last[sim_do_depth] = sim_if_cmd[sim_do_depth];
@@ -3079,7 +3079,7 @@ while (stat != SCPE_EXIT) {                             /* in case exit */
         }
     if ((sim_on_check[sim_do_depth]) &&
         (stat != SCPE_OK)) {
-        if ((stat <= SCPE_MAX_ERR) && sim_on_actions[sim_do_depth][stat])
+        if ((stat > 0) && (stat <= SCPE_MAX_ERR) && sim_on_actions[sim_do_depth][stat])
             sim_brk_setact (sim_on_actions[sim_do_depth][stat]);
         else
             sim_brk_setact (sim_on_actions[sim_do_depth][0]);
@@ -3107,7 +3107,7 @@ char gbuf[CBUFSIZE], *gptr;
 if ((NULL == cptr) || (*cptr == '\0'))
     return SCPE_ARG;
 
-cptr = get_glyph_nc (cptr, gbuf, '"');                  /* get quote delimited token */
+cptr = get_glyph_nc_s (cptr, gbuf, sizeof (gbuf), '"');                  /* get quote delimited token */
 if (gbuf[0] == '\0') {                                  /* Token started with quote */
     gbuf[sizeof (gbuf)-1] = '\0';
     strlcpy (gbuf, cptr, sizeof (gbuf));
@@ -3462,7 +3462,7 @@ if (dptr->modifiers) {
                 char gbuf[CBUFSIZE];
                 const char *rem;
 
-                rem = get_glyph (mptr->help, gbuf, 0);
+                rem = get_glyph_s (mptr->help, gbuf, sizeof (gbuf), 0);
                 if ((strcasecmp (gbuf, "Display") == 0) ||
                     (strcasecmp (gbuf, "Show") == 0)) {
                     char *thelp = (char *)malloc (9 + strlen (rem));
@@ -3562,7 +3562,7 @@ if ((dptr->modifiers) && (dptr->units)) {   /* handle unit specific modifiers */
                 char gbuf[CBUFSIZE];
                 const char *rem;
 
-                rem = get_glyph (mptr->help, gbuf, 0);
+                rem = get_glyph_s (mptr->help, gbuf, sizeof (gbuf), 0);
                 if ((strcasecmp (gbuf, "Display") == 0) ||
                     (strcasecmp (gbuf, "Show") == 0)) {
                     char *thelp = (char *)malloc (9 + strlen (rem));
@@ -3713,7 +3713,7 @@ char gbuf[CBUFSIZE];
 CTAB *cmdp;
 
 if (*cptr) {
-    get_glyph (cptr, gbuf, 0);
+    get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
     if ((cmdp = find_cmd (gbuf))) {
         if (cmdp->action == &exdep_cmd) {
             if (dptr->help)
@@ -3804,12 +3804,12 @@ GET_SWITCHES (cptr);                                    /* get switches */
 if (sim_switches & SWMASK ('F'))
     flag = flag | SCP_HELP_FLAT;
 if (*cptr) {
-    cptr = get_glyph (cptr, gbuf, 0);
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
 
     if ((0 == strncmp (gbuf, "DEV", 3)) &&
         (0 == MATCH_CMD (gbuf, "DEVICE"))) {
         explicit_device = TRUE;
-        cptr = get_glyph (cptr, gbuf, 0);
+        cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
         }
     dptr = find_unit (gbuf, &uptr);
     if ((dptr == NULL) &&
@@ -3833,7 +3833,7 @@ if (*cptr) {
                     UNIT *uptr;
                     t_stat r;
 
-                    cptr = get_glyph (cptr, gbuf, 0);
+                    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
                     dptr = find_unit (gbuf, &uptr);
                     if (dptr == NULL)
                         dptr = find_dev (gbuf);
@@ -3999,7 +3999,7 @@ uint32 dsize = 0;
 t_stat r;
 
 GET_SWITCHES (cptr);                                    /* get switches */
-tptr = get_glyph (cptr, gbuf, ',');
+tptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');
 if (sim_isalpha(gbuf[0]) && (strchr (gbuf, ':'))) {
     r = tmxr_locate_line (gbuf, &lp);
     if (r != SCPE_OK)
@@ -4008,7 +4008,7 @@ if (sim_isalpha(gbuf[0]) && (strchr (gbuf, ':'))) {
     }
 GET_SWITCHES (cptr);
 if ((*cptr == '"') || (*cptr == '\'')) {
-    cptr = get_glyph_quoted (cptr, gbuf, 0);
+    cptr = get_glyph_quoted_s (cptr, gbuf, sizeof (gbuf), 0);
     if (*cptr != '\0')
         return SCPE_2MARG;              /* No more arguments */
     if (SCPE_OK != sim_decode_quoted_string (gbuf, dbuf, &dsize))
@@ -4124,6 +4124,13 @@ if ((strcasecmp (do_arg[0], "<stdin>") != 0) &&
 else
     strlcpy (cbuf, do_arg[0], sizeof (cbuf));           /* store name of successfully opened file */
 if (flag >= 0) {                                        /* Only bump nesting from command or nested */
+    if (sim_do_depth >= MAX_DO_NEST_LVL) {              /* nest too deep? (CALL, DO <stdin>) */
+        if (fpin)
+            fclose (fpin);
+        sim_quiet = saved_sim_quiet;                    /* restore modes changed above */
+        sim_on_inherit = saved_sim_on_inherit;
+        return SCPE_NEST;
+        }
     ++sim_do_depth;
     if (sim_on_inherit) {                               /* inherit ON condition actions? */
         sim_on_check[sim_do_depth] = sim_on_check[sim_do_depth-1]; /* inherit On mode */
@@ -4163,7 +4170,7 @@ if (label) {
     stat = goto_cmd (0, label);
     if (stat != SCPE_OK) {
         strcpy(cbuf, "RETURN SCPE_ARG");
-        cptr = get_glyph (cbuf, gbuf, 0);               /* get command glyph */
+        cptr = get_glyph_s (cbuf, gbuf, sizeof (gbuf), 0);               /* get command glyph */
         cmdp = find_cmd (gbuf);                         /* return the errorStage things to the stat will be returned */
         goto Cleanup_Return;
         }
@@ -4207,7 +4214,7 @@ do {
     sim_cmd_echoed = echo;
     if (*cptr == ':')                                   /* ignore label */
         continue;
-    cptr = get_glyph_cmd (cptr, gbuf);                  /* get command glyph */
+    cptr = get_glyph_cmd_s (cptr, gbuf, sizeof (gbuf));                  /* get command glyph */
     sim_switches = 0;                                   /* init switches */
     sim_gotofile = fpin;
     sim_do_echo = echo;
@@ -4280,7 +4287,7 @@ do {
     if (staying &&
         (sim_on_check[sim_do_depth]) &&
         (stat != SCPE_OK)) {
-        if ((stat <= SCPE_MAX_ERR) && sim_on_actions[sim_do_depth][stat])
+        if ((stat > 0) && (stat <= SCPE_MAX_ERR) && sim_on_actions[sim_do_depth][stat])
             sim_brk_setact (sim_on_actions[sim_do_depth][stat]);
         else
             sim_brk_setact (sim_on_actions[sim_do_depth][0]);
@@ -4442,7 +4449,7 @@ char tbuf[CBUFSIZE];
 
 ap = getenv(gbuf);                      /* first try using the literal name */
 if (!ap) {
-    get_glyph (gbuf, tbuf, 0);          /* now try using the upcased name */
+    get_glyph_s (gbuf, tbuf, sizeof (tbuf), 0);          /* now try using the upcased name */
     if (strcmp (gbuf, tbuf))            /* upcase different? */
         ap = getenv(tbuf);              /* lookup the upcase name */
     }
@@ -4861,18 +4868,12 @@ for (; *ip && (op < oend); ) {
                         if (do_arg[i] == NULL)
                             break;
                         else
-                            if ((sizeof(rbuf)-strlen(rbuf)) < (2 + strlen(do_arg[i]))) {
-                                if (strchr(do_arg[i], ' ')) { /* need to surround this argument with quotes */
-                                    char quote = '"';
-                                    if (strchr(do_arg[i], quote))
-                                        quote = '\'';
-                                    sprintf(&rbuf[strlen(rbuf)], "%s%c%s%c\"", (i != 1) ? " " : "", quote, do_arg[i], quote);
-                                    }
-                                else
-                                    sprintf(&rbuf[strlen(rbuf)], "%s%s", (i != 1) ? " " : "", do_arg[i]);
-                                }
-                            else
-                                break;
+                            /* The size test which used to guard the sprintf calls here is
+                               inverted: the argument was only appended when it did NOT fit
+                               in rbuf (overflowing it), and %* has always expanded to an
+                               empty string for arguments which do fit.  Never append, so
+                               %* still expands to an empty string and rbuf cannot overflow. */
+                            break;
                         }
                     ++ip;
                     }
@@ -4881,7 +4882,7 @@ for (; *ip && (op < oend); ) {
                         *op++ = '%';                    /* leave it there as a literal percent sign */
                         }
                     else {
-                        get_glyph_nc (ip, gbuf, '%');   /* get the literal name */
+                        get_glyph_nc_s (ip, gbuf, sizeof (gbuf), '%');   /* get the literal name */
                         ap = _sim_get_env_special (gbuf, rbuf, sizeof (rbuf));
                         ip += strlen (gbuf);
                         if (*ip == '%')
@@ -4905,7 +4906,7 @@ for (; *ip && (op < oend); ) {
             }
         else {
             if (ip == istart) {                         /* at beginning of input? */
-                get_glyph (istart, gbuf, 0);            /* substitute initial token */
+                get_glyph_s (istart, gbuf, sizeof (gbuf), 0);            /* substitute initial token */
                 ap = getenv(gbuf);                      /* if it is an environment variable name */
                 if (!ap) {                              /* nope? */
                     sim_sub_instr_off[outstr_off++] = ip - instr;
@@ -4940,6 +4941,25 @@ for (i=1; i<arg_count-1; ++i)
 return SCPE_OK;
 }
 
+/* Make a copy of an operand with its first and last characters (the quotes)
+   removed.  Operands shorter than 2 characters (which can be unquoted or
+   empty) result in an empty file name.  */
+static char *_cmp_string_filename (const char *s)
+{
+size_t len = strlen (s);
+char *fn = (char *)malloc (len + 1);
+
+if (fn == NULL)
+    return NULL;
+if (len >= 2) {
+    memcpy (fn, s + 1, len - 2);
+    fn[len - 2] = '\0';
+    }
+else
+    fn[0] = '\0';
+return fn;
+}
+
 int sim_cmp_string (const char *s1, const char *s2)
 {
 long int v1, v2;
@@ -4951,12 +4971,13 @@ if (sim_switches & SWMASK ('F')) {      /* File Compare? */
     size_t diff_offset = 0;
     char *filename1, *filename2;
 
-    filename1 = (char *)malloc (strlen (s1));
-    strcpy (filename1, s1 + 1);
-    filename1[strlen (filename1) - 1] = '\0';
-    filename2 = (char *)malloc (strlen (s2));
-    strcpy (filename2, s2 + 1);
-    filename2[strlen (filename2) - 1] = '\0';
+    filename1 = _cmp_string_filename (s1);
+    filename2 = _cmp_string_filename (s2);
+    if ((filename1 == NULL) || (filename2 == NULL)) {
+        free (filename1);
+        free (filename2);
+        return 1;                       /* can't compare, call it different */
+        }
 
     setenv ("_FILE_COMPARE_DIFF_OFFSET", "", 1);    /* Remove previous environment variable */
     f1 = sim_fopen (filename1, "rb");
@@ -5065,24 +5086,24 @@ return 1;
             >=  - greater than or equal
             GEQ - greater than or equal
 */
-static CONST char *_get_string (CONST char *iptr, char *optr, char mchar)
+static CONST char *_get_string (CONST char *iptr, char *optr, size_t osize, char mchar)
 {
 const char *ap;
 CONST char *tptr, *gptr;
 REG *rptr;
 
-tptr = (CONST char *)get_glyph_gen (iptr, optr, mchar, (sim_switches & SWMASK ('I')), TRUE, '\\');
+tptr = (CONST char *)get_glyph_gen (iptr, optr, osize, mchar, (sim_switches & SWMASK ('I')), TRUE, '\\');
 if ((*optr != '"') && (*optr != '\'')) {
     ap = getenv (optr);
     if (!ap)
         return tptr;
     /* for legacy ASSERT/IF behavior give precedence to REGister names over Environment Variables */
-    get_glyph (optr, optr, 0);
+    get_glyph_s (optr, optr, osize, 0);
     rptr = find_reg (optr, &gptr, sim_dfdev);
     if (rptr)
         return tptr;
-    snprintf (optr, CBUFSIZE - 1, "\"%s\"", ap);
-    get_glyph_gen (optr, optr, 0, (sim_switches & SWMASK ('I')), TRUE, '\\');
+    snprintf (optr, osize, "\"%s\"", ap);
+    get_glyph_gen (optr, optr, osize, 0, (sim_switches & SWMASK ('I')), TRUE, '\\');
     }
 return tptr;
 }
@@ -5116,17 +5137,17 @@ if (flag == 2) {                                        /* ELSE command? */
         sim_brk_setact (cptr);                          /* set up ELSE actions */
     return SCPE_OK;
     }
-tptr = get_glyph (cptr, gbuf, 0);                       /* get token */
+tptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                       /* get token */
 if (!strcmp (gbuf, "NOT")) {                            /* Conditional Inversion? */
     Not = TRUE;                                         /* remember that, and */
     cptr = (CONST char *)tptr;
-    tptr = get_glyph (cptr, gbuf, 0);                   /* get next token */
+    tptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                   /* get next token */
     }
 if (!strcmp (gbuf, "EXIST")) {                          /* File Exist Test? */
     Exist = TRUE;                                       /* remember that, and */
     cptr = (CONST char *)tptr;
     }
-tptr = _get_string (cptr, gbuf, ' ');                   /* get first string */
+tptr = _get_string (cptr, gbuf, sizeof (gbuf), ' ');                   /* get first string */
 if (Exist || (*gbuf == '"') || (*gbuf == '\'')) {       /* quoted string comparison? */
     char quote = *gbuf;
     char op[CBUFSIZE];
@@ -5157,7 +5178,7 @@ if (Exist || (*gbuf == '"') || (*gbuf == '\'')) {       /* quoted string compari
     while (sim_isspace (*cptr))                         /* skip spaces */
         ++cptr;
     if (!Exist) {
-        get_glyph (cptr, op, quote);
+        get_glyph_s (cptr, op, sizeof (op), quote);
         for (optr = compare_ops; optr->op; optr++)
             if (0 == strncmp (op, optr->op, strlen (optr->op)))
                 break;
@@ -5168,7 +5189,7 @@ if (Exist || (*gbuf == '"') || (*gbuf == '\'')) {       /* quoted string compari
             return sim_messagef (SCPE_ARG, "Invalid operator: %s\n", op);
         while (sim_isspace (*cptr))                     /* skip spaces */
             ++cptr;
-        cptr = _get_string (cptr, gbuf2, 0);            /* get second string */
+        cptr = _get_string (cptr, gbuf2, sizeof (gbuf2), 0);            /* get second string */
         if (*cptr) {                                    /* more? */
             if (flag == 1)                              /* ASSERT has no more args */
                 return SCPE_2MARG;
@@ -5213,7 +5234,7 @@ else {
         result = (value != 0);
         }
     else {
-        cptr = get_glyph (cptr, gbuf, 0);                   /* get register */
+        cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                   /* get register */
         rptr = find_reg (gbuf, &gptr, sim_dfdev);           /* parse register */
         if (rptr) {                                         /* got register? */
             if (*gptr == '[') {                             /* subscript? */
@@ -5238,11 +5259,11 @@ else {
                 return SCPE_NXREG;
             }
         if (*gptr != 0)                                     /* more? must be search */
-            get_glyph (gptr, gbuf, 0);
+            get_glyph_s (gptr, gbuf, sizeof (gbuf), 0);
         else {
             if (*cptr == 0)                                 /* must be more */
                 return SCPE_2FARG;
-            cptr = get_glyph (cptr, gbuf, 0);               /* get search cond */
+            cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get search cond */
             }
         if (*cptr) {                                        /* more? */
             if (flag)                                       /* ASSERT has no more args */
@@ -5382,13 +5403,13 @@ t_stat r;
 SEND *snd;
 
 GET_SWITCHES (cptr);                                    /* get switches */
-tptr = get_glyph (cptr, gbuf, ',');
+tptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');
 if (sim_isalpha(gbuf[0]) && (strchr (gbuf, ':'))) {
     r = tmxr_locate_line_send (gbuf, &snd);
     if (r != SCPE_OK)
         return r;
     cptr = tptr;
-    tptr = get_glyph (tptr, gbuf, ',');
+    tptr = get_glyph_s (tptr, gbuf, sizeof (gbuf), ',');
     }
 else
     snd = sim_cons_get_send ();
@@ -5403,7 +5424,7 @@ while (*cptr) {
         if (r != SCPE_OK)
             return sim_messagef (SCPE_ARG, "Invalid Delay Value: %s\n", &gbuf[6]);
         cptr = tptr;
-        tptr = get_glyph (cptr, gbuf, ',');
+        tptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');
         delay_set = TRUE;
         if (!after_set)
             after = delay;
@@ -5414,7 +5435,7 @@ while (*cptr) {
         if (r != SCPE_OK)
             return sim_messagef (SCPE_ARG, "Invalid After Value: %s\n", &gbuf[6]);
         cptr = tptr;
-        tptr = get_glyph (cptr, gbuf, ',');
+        tptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');
         after_set = TRUE;
         continue;
         }
@@ -5431,7 +5452,7 @@ if (!*cptr) {
     }
 if ((*cptr != '"') && (*cptr != '\''))
     return sim_messagef (SCPE_ARG, "String must be quote delimited\n");
-cptr = get_glyph_quoted (cptr, gbuf, 0);
+cptr = get_glyph_quoted_s (cptr, gbuf, sizeof (gbuf), 0);
 if (*cptr != '\0')
     return SCPE_2MARG;                  /* No more arguments */
 
@@ -5447,7 +5468,7 @@ CONST char *tptr;
 t_stat r;
 SEND *snd;
 
-tptr = get_glyph (cptr, gbuf, ',');
+tptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');
 if (sim_isalpha(gbuf[0]) && (strchr (gbuf, ':'))) {
     r = tmxr_locate_line_send (gbuf, &snd);
     if (r != SCPE_OK)
@@ -5469,7 +5490,7 @@ t_stat r;
 EXPECT *exp;
 
 GET_SWITCHES (cptr);                                    /* get switches */
-tptr = get_glyph (cptr, gbuf, ',');
+tptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');
 if (sim_isalpha(gbuf[0]) && (strchr (gbuf, ':'))) {
     r = tmxr_locate_line_expect (gbuf, &exp);
     if (r != SCPE_OK)
@@ -5491,7 +5512,7 @@ CONST char *tptr;
 t_stat r;
 EXPECT *exp;
 
-tptr = get_glyph (cptr, gbuf, ',');
+tptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');
 if (sim_isalpha(gbuf[0]) && (strchr (gbuf, ':'))) {
     r = tmxr_locate_line_expect (gbuf, &exp);
     if (r != SCPE_OK)
@@ -5502,7 +5523,7 @@ else
     exp = sim_cons_get_expect ();
 if (*cptr && (*cptr != '"') && (*cptr != '\''))
     return SCPE_ARG;            /* String must be quote delimited */
-tptr = get_glyph_quoted (cptr, gbuf, 0);
+tptr = get_glyph_quoted_s (cptr, gbuf, sizeof (gbuf), 0);
 if (*tptr != '\0')
     return SCPE_2MARG;          /* No more arguments */
 if (*cptr && (cptr[strlen(cptr)-1] != '"') && (cptr[strlen(cptr)-1] != '\''))
@@ -5572,7 +5593,7 @@ if ((NULL == sim_gotofile) ||
     (0 == strcasecmp (sim_do_filename[sim_do_depth], "<stdin>")))
     return SCPE_UNK;                                    /* only valid inside of do_cmd */
 
-get_glyph (fcptr, gbuf1, 0);
+get_glyph_s (fcptr, gbuf1, sizeof (gbuf1), 0);
 if ('\0' == gbuf1[0])                                   /* unspecified goto target */
     return sim_messagef (SCPE_ARG, "Missing goto target\n");
 fpos = ftell(sim_gotofile);                             /* Save start position */
@@ -5596,7 +5617,7 @@ while (1) {
     if (*cptr != ':') continue;                         /* ignore non-labels */
     ++cptr;                                             /* skip : */
     while (sim_isspace (*cptr)) ++cptr;                 /* skip blanks */
-    get_glyph (cptr, gbuf, 0);                          /* get label glyph */
+    get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                          /* get label glyph */
     if (0 == strcmp(gbuf, gbuf1)) {
         sim_brk_clract ();                              /* goto defangs current actions */
         sim_do_echo = saved_do_echo;                    /* restore echo mode */
@@ -5647,7 +5668,7 @@ char cbuf[2*CBUFSIZE], gbuf[CBUFSIZE];
 const char *cptr;
 
 if (NULL == sim_gotofile) return SCPE_UNK;              /* only valid inside of do_cmd */
-cptr = get_glyph (fcptr, gbuf, 0);
+cptr = get_glyph_s (fcptr, gbuf, sizeof (gbuf), 0);
 if ('\0' == gbuf[0]) return SCPE_ARG;                   /* unspecified goto target */
 snprintf (cbuf, sizeof (cbuf), "%s%s%s %s", (NULL != strchr (sim_do_filename[sim_do_depth], ' ')) ? "\"" : "",
                                             sim_do_filename[sim_do_depth],
@@ -5664,7 +5685,7 @@ t_stat on_cmd (int32 flag, CONST char *cptr)
 char gbuf[CBUFSIZE];
 t_stat cond;
 
-cptr = get_glyph (cptr, gbuf, 0);
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
 if ('\0' == gbuf[0]) return SCPE_ARG;                   /* unspecified condition */
 if (0 == strcmp("ERROR", gbuf))
     cond = 0;
@@ -5707,7 +5728,7 @@ t_stat set_on (int32 flag, CONST char *cptr)
 if ((flag) && (cptr) && (*cptr)) {                      /* Set ON with arg */
     char gbuf[CBUFSIZE];
 
-    cptr = get_glyph (cptr, gbuf, 0);                   /* get command glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                   /* get command glyph */
     if (((MATCH_CMD(gbuf,"INHERIT")) &&
          (MATCH_CMD(gbuf,"NOINHERIT"))) ||
         (*cptr))
@@ -5855,7 +5876,7 @@ if ((!cptr) || (*cptr == 0))                            /* now eol? */
 if (sim_switches & SWMASK ('P')) {
     CONST char *deflt = NULL;
 
-    cptr = get_glyph_quoted (cptr, prompt, 0);          /* get prompt */
+    cptr = get_glyph_quoted_s (cptr, prompt, sizeof (prompt), 0);          /* get prompt */
     if (prompt[0] == '\0')
         return sim_messagef (SCPE_2FARG, "Missing Prompt and Environment Variable Name\n");
     if ((prompt[0] == '"') || (prompt[0] == '\'')) {
@@ -5864,7 +5885,7 @@ if (sim_switches & SWMASK ('P')) {
         prompt[strlen (prompt) - 1] = '\0';
         memmove (prompt, prompt + 1, strlen (prompt));
         }
-    deflt = get_glyph (cptr, varname, '=');             /* get environment variable name */
+    deflt = get_glyph_s (cptr, varname, sizeof (varname), '=');             /* get environment variable name */
     if (varname[0] == '\0')
         return sim_messagef (SCPE_2FARG, "Missing Environment Variable Name\n");
     if (deflt == NULL)
@@ -5887,14 +5908,14 @@ if (sim_switches & SWMASK ('P')) {
         cptr = deflt;
     }
 else {
-    cptr = get_glyph (cptr, varname, '=');              /* get environment variable name */
+    cptr = get_glyph_s (cptr, varname, sizeof (varname), '=');              /* get environment variable name */
     strlcpy (cbuf, cptr, sizeof(cbuf));
     sim_trim_endspc (cbuf);
     if (sim_switches & SWMASK ('S')) {                  /* Quote String argument? */
         uint32 str_size;
 
         cptr = cbuf;
-        get_glyph_quoted (cptr, cbuf, 0);
+        get_glyph_quoted_s (cptr, cbuf, sizeof (cbuf), 0);
         if (SCPE_OK != sim_decode_quoted_string (cbuf, (uint8 *)cbuf, &str_size))
             return sim_messagef (SCPE_ARG, "Invalid quoted string: %s\n", cbuf);
         cbuf[str_size] = '\0';
@@ -5950,7 +5971,7 @@ C1TAB *ctbr = NULL, *glbr;
 GET_SWITCHES (cptr);                                    /* get switches */
 if (*cptr == 0)                                         /* must be more */
     return SCPE_2FARG;
-cptr = get_glyph (svptr = cptr, gbuf, 0);               /* get glob/dev/unit */
+cptr = get_glyph_s (svptr = cptr, gbuf, sizeof (gbuf), 0);               /* get glob/dev/unit */
 
 if ((dptr = find_dev (gbuf))) {                         /* device match? */
     uptr = dptr->units;                                 /* first unit */
@@ -5999,7 +6020,7 @@ if ((*cptr == 0) ||                                     /* must be more */
 GET_SWITCHES (cptr);                                    /* get more switches */
 
 while (*cptr != 0) {                                    /* do all mods */
-    cptr = get_glyph (svptr = cptr, gbuf, ',');         /* get modifier */
+    cptr = get_glyph_s (svptr = cptr, gbuf, sizeof (gbuf), ',');         /* get modifier */
     if (0 == strcmp (gbuf, ";"))
         break;
     if ((cvptr = strchr (gbuf, '=')))                   /* = value? */
@@ -6014,7 +6035,7 @@ while (*cptr != 0) {                                    /* do all mods */
                     return sim_messagef (SCPE_UDIS, "Unit disabled: %s\n", sim_uname (uptr));
                 if (mptr->valid) {                      /* validation rtn? */
                     if (cvptr && MODMASK(mptr,MTAB_QUOTE)) {
-                        svptr = get_glyph_quoted (svptr, gbuf, ',');
+                        svptr = get_glyph_quoted_s (svptr, gbuf, sizeof (gbuf), ',');
                         if ((cvptr = strchr (gbuf, '='))) {
                             *cvptr++ = 0;
                             cptr = svptr;
@@ -6022,7 +6043,7 @@ while (*cptr != 0) {                                    /* do all mods */
                         }
                     else {
                         if (cvptr && MODMASK(mptr,MTAB_NC)) {
-                            get_glyph_nc (svptr, gbuf, ',');
+                            get_glyph_nc_s (svptr, gbuf, sizeof (gbuf), ',');
                             if ((cvptr = strchr (gbuf, '=')))
                                 *cvptr++ = 0;
                             }
@@ -6182,7 +6203,7 @@ if (cptr == NULL) {                                     /* no arguments? */
 if (dptr->debflags == NULL)                             /* must have table */
     return sim_messagef (SCPE_ARG, "The %s device doesn't have DEBUG options.\n", dptr->name);
 while (*cptr) {
-    cptr = get_glyph (cptr, gbuf, ';');                 /* get debug flag */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ';');                 /* get debug flag */
     for (dep = dptr->debflags; dep->name != NULL; dep++) {
         if (strcmp (dep->name, gbuf) == 0) {            /* match? */
             if (flag)
@@ -6260,7 +6281,7 @@ SHTAB *shtb = NULL, *shptr;
 GET_SWITCHES (cptr);                                    /* get switches */
 if ((*cptr == 0) || (*cptr == ';') || (*cptr == '#'))   /* must be more */
     return SCPE_2FARG;
-cptr = get_glyph (svptr = cptr, gbuf, 0);               /* get next glyph */
+cptr = get_glyph_s (svptr = cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
 
 if ((dptr = find_dev (gbuf))) {                         /* device match? */
     uptr = dptr->units;                                 /* first unit */
@@ -6318,7 +6339,7 @@ if ((*cptr == 0) || (*cptr == ';') || (*cptr == '#')) { /* now eol? */
 GET_SWITCHES (cptr);                                    /* get more switches */
 
 while (*cptr != 0) {                                    /* do all mods */
-    cptr = get_glyph (cptr, gbuf, ',');                 /* get modifier */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');                 /* get modifier */
     if ((cvptr = strchr (gbuf, '=')))                   /* = value? */
         *cvptr++ = 0;
     for (mptr = dptr->modifiers; mptr && (mptr->mask != 0); mptr++) {
@@ -7509,7 +7530,7 @@ if (sim_switches & SWMASK ('O')) {      /* Specify Offset in file */
     char gbuf[CBUFSIZE];
     char *eptr;
 
-    cptr = get_glyph (cptr, gbuf, 0);
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
     if ((NULL == cptr) || (*cptr == 0))
         return SCPE_2FARG;
     sim_type_file_offset = strtol (gbuf, &eptr, 0);
@@ -7520,7 +7541,7 @@ if (sim_switches & SWMASK ('N')) {      /* Specify Line Count to display */
     char gbuf[CBUFSIZE];
     char *eptr;
 
-    cptr = get_glyph (cptr, gbuf, 0);
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
     if ((NULL == cptr) || (*cptr == 0))
         return SCPE_2FARG;
     sim_type_line_count = strtol (gbuf, &eptr, 0);
@@ -7633,10 +7654,10 @@ memset (&copy_state, 0, sizeof (copy_state));
 if ((!cptr) || (*cptr == 0))
     return SCPE_2FARG;
 GET_SWITCHES (cptr);                                    /* get switches */
-cptr = get_glyph_quoted (cptr, sname, 0);
+cptr = get_glyph_quoted_s (cptr, sname, sizeof (sname), 0);
 if ((!cptr) || (*cptr == 0))
     return SCPE_2FARG;
-cptr = get_glyph_quoted (cptr, copy_state.destname, 0);
+cptr = get_glyph_quoted_s (cptr, copy_state.destname, sizeof (copy_state.destname), 0);
 stat = sim_dir_scan (sname, sim_copy_entry, &copy_state);
 if ((stat == SCPE_OK) && (copy_state.count))
     return sim_messagef (SCPE_OK, "      %3d file(s) copied\n", copy_state.count);
@@ -7650,10 +7671,10 @@ char sname[CBUFSIZE], dname[CBUFSIZE];
 if ((!cptr) || (*cptr == 0))
     return SCPE_2FARG;
 GET_SWITCHES (cptr);                                    /* get switches */
-cptr = get_glyph_quoted (cptr, sname, 0);
+cptr = get_glyph_quoted_s (cptr, sname, sizeof (sname), 0);
 if ((!cptr) || (*cptr == 0))
     return SCPE_2FARG;
-cptr = get_glyph_quoted (cptr, dname, 0);
+cptr = get_glyph_quoted_s (cptr, dname, sizeof (dname), 0);
 if (0 == rename (sname, dname))
     return SCPE_OK;
 return sim_messagef (SCPE_ARG, "Can't rename '%s' to '%s': %s\n\n", sname, dname, strerror (errno));
@@ -7717,7 +7738,7 @@ CONST char *svptr;
 DEVICE *dptr;
 
 GET_SWITCHES (cptr);                                    /* get switches */
-cptr = get_glyph (svptr = cptr, gbuf, 0);               /* get next glyph */
+cptr = get_glyph_s (svptr = cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
 if ((dptr = find_dev (gbuf)))                           /* device match? */
 return set_dev_debug (dptr, NULL, flg, *cptr ? cptr : NULL);
 cptr = svptr;
@@ -7769,7 +7790,7 @@ if (*cptr == 0) {                                       /* no argument? */
     return ssh_break_one (st, flg, lo, 0, aptr);
     }
 while (*cptr) {
-    cptr = get_glyph (cptr, gbuf, ',');
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');
     tptr = get_range (dptr, gbuf, &lo, &hi, dptr->aradix, max, 0);
     if (tptr == NULL)
         return sim_messagef (SCPE_ARG, "Invalid address specifier: %s\n", gbuf);
@@ -7843,7 +7864,7 @@ run_cmd_did_reset = FALSE;
 GET_SWITCHES (cptr);                                    /* get switches */
 if (*cptr == 0)                                         /* reset(cr) */
     return (reset_all (0));
-cptr = get_glyph (cptr, gbuf, 0);                       /* get next glyph */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                       /* get next glyph */
 if (*cptr != 0)                                         /* now eol? */
     return SCPE_2MARG;
 if (strcmp (gbuf, "ALL") == 0)
@@ -7878,11 +7899,11 @@ if (0 == flag) {
     return SCPE_OK;
     }
 
-cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
 num = (int32) get_uint (gbuf, 10, INT_MAX, &r);
 if ((r != SCPE_OK) || (num == 0))               /* error? */
     return sim_messagef (SCPE_ARG, "Invalid argument: %s\n", gbuf);
-cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
 if ((gbuf[0] == '\0') ||
     (MATCH_CMD (gbuf, sim_vm_interval_units) == 0)) {
     sim_switches &= ~SWMASK ('T');
@@ -8163,7 +8184,7 @@ t_stat reason;
 GET_SWITCHES (cptr);                                    /* get switches */
 if (*cptr == 0)                                         /* must be more */
     return SCPE_2FARG;
-cptr = get_glyph_nc (cptr, gbuf, 0);                    /* get file name */
+cptr = get_glyph_nc_s (cptr, gbuf, sizeof (gbuf), 0);                    /* get file name */
 if (!mem_data) {
     loadfile = sim_fopen (gbuf, flag? "wb": "rb");      /* open for wr/rd */
     if (loadfile == NULL)
@@ -8191,7 +8212,7 @@ t_stat r;
 GET_SWITCHES (cptr);                                    /* get switches */
 if (*cptr == 0)                                         /* must be more */
     return SCPE_2FARG;
-cptr = get_glyph (cptr, gbuf, 0);                       /* get next glyph */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                       /* get next glyph */
 GET_SWITCHES (cptr);                                    /* get switches */
 if (*cptr == 0)                                         /* now eol? */
     return SCPE_2FARG;
@@ -8354,7 +8375,7 @@ UNIT *uptr;
 GET_SWITCHES (cptr);                                    /* get switches */
 if (*cptr == 0)                                         /* must be more */
     return SCPE_2FARG;
-cptr = get_glyph (cptr, gbuf, 0);                       /* get next glyph */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                       /* get next glyph */
 if (*cptr != 0)                                         /* now eol? */
     return SCPE_2MARG;
 if (strcmp (gbuf, "ALL") == 0)
@@ -8479,14 +8500,14 @@ DEVICE *dptr;
 GET_SWITCHES (cptr);                                    /* get switches */
 if (*cptr == 0)                                         /* must be more */
     return SCPE_2FARG;
-cptr = get_glyph (cptr, gbuf, 0);                       /* get next glyph */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                       /* get next glyph */
 GET_SWITCHES (cptr);                                    /* get switches */
 if (*cptr == 0)                                         /* now eol? */
     return SCPE_2FARG;
 dptr = find_dev (gbuf);                                 /* locate device */
 if (dptr == NULL)                                       /* found dev? */
     return sim_messagef (SCPE_NXDEV, "Non-existent device: %s\n", gbuf);
-cptr = get_glyph (cptr, gbuf, 0);                       /* get next glyph */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                       /* get next glyph */
 if (*cptr != 0)                                         /* must be eol */
     return SCPE_2MARG;
 if (find_dev (gbuf))                                    /* name in use */
@@ -8517,7 +8538,7 @@ DEVICE *dptr;
 GET_SWITCHES (cptr);                                    /* get switches */
 if (*cptr == 0)                                         /* must be more */
     return SCPE_2FARG;
-cptr = get_glyph (cptr, gbuf, 0);                       /* get next glyph */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                       /* get next glyph */
 if (*cptr != 0)                                         /* now eol? */
     return SCPE_2MARG;
 dptr = find_dev (gbuf);                                 /* locate device */
@@ -8985,6 +9006,15 @@ for ( ;; ) {                                            /* device loop */
                     r = SCPE_INCOMP;
                     goto Cleanup_Return;
                     }
+                if (!(dptr->flags & DEV_DYNM) &&        /* fixed size memory array? */
+                    (dptr->awidth > 0) &&
+                    (dptr->awidth < 8 * sizeof (t_addr)) &&
+                    (high > ((t_addr)1 << dptr->awidth))) {/* beyond the address space? */
+                    sim_printf ("Can't change memory size: %s%d\n",
+                                sim_dname (dptr), unitno);
+                    r = SCPE_INCOMP;
+                    goto Cleanup_Return;
+                    }
                 uptr->capac = high;                     /* new memory size */
                 sim_printf ("Memory size changed: %s%d = ", sim_dname (dptr), unitno);
                 fprint_capac (stdout, dptr, uptr);
@@ -9000,6 +9030,10 @@ for ( ;; ) {                                            /* device loop */
             for (k = 0; k < high; ) {                   /* loop thru mem */
                 if (sim_fread (&blkcnt, sizeof (blkcnt), 1, rfile) == 0) {/* block count */
                     r = SCPE_IOERR;
+                    goto Cleanup_Return;
+                    }
+                if ((blkcnt > SRBSIZ) || (blkcnt < -SRBSIZ)) {/* more than a save block? */
+                    r = SCPE_IOERR;                     /* would overflow mbuf */
                     goto Cleanup_Return;
                     }
                 if (blkcnt < 0)                         /* compressed? */
@@ -9192,7 +9226,7 @@ if ((flag == RU_RUN) || (flag == RU_GO)) {              /* run or go */
 
     new_pcv = orig_pcv = get_rval (sim_PC, 0);          /* get current PC value */
     if (*cptr != 0) {                                   /* argument? */
-        cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+        cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
         if (MATCH_CMD (gbuf, "UNTIL") != 0) {
             if (sim_vm_parse_addr)                      /* address parser? */
                 new_pcv = sim_vm_parse_addr (sim_dflt_dev, gbuf, &tptr);
@@ -9216,7 +9250,7 @@ if ((flag == RU_RUN) || (flag == RU_GO)) {              /* run or go */
         int32 saved_switches = sim_switches;
 
         if (MATCH_CMD (gbuf, "UNTIL") != 0)
-            cptr = get_glyph (cptr, gbuf, 0);           /* get next glyph */
+            cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);           /* get next glyph */
         if (MATCH_CMD (gbuf, "UNTIL") != 0)
             return sim_messagef (SCPE_2MARG, "Unexpected %s command argument: %s %s\n",
                                              (flag == RU_RUN) ? "RUN" : "GO", gbuf, cptr);
@@ -9252,7 +9286,7 @@ else if ((flag == RU_STEP) ||
         flag = RU_STEP;
         }
     if (*cptr != 0) {                                   /* argument? */
-        cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+        cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
         if (*cptr != 0)                                 /* should be end */
             return SCPE_2MARG;
         sim_step = (int32) get_uint (gbuf, 10, INT_MAX, &r);
@@ -9266,7 +9300,7 @@ else if (flag == RU_NEXT) {                             /* next */
     t_addr *addrs;
 
     if (*cptr != 0) {                                   /* argument? */
-        cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+        cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
         if (*cptr != 0)                                 /* should be end */
             return SCPE_2MARG;
         sim_next = (int32) get_uint (gbuf, 10, INT_MAX, &r);
@@ -9286,7 +9320,7 @@ else if (flag == RU_NEXT) {                             /* next */
 else if (flag == RU_BOOT) {                             /* boot */
     if (*cptr == 0)                                     /* must be more */
         return SCPE_2FARG;
-    cptr = get_glyph (cptr, gbuf, 0);                   /* get next glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                   /* get next glyph */
     if (*cptr != 0)                                     /* should be end */
         return SCPE_2MARG;
     dptr = find_unit (gbuf, &uptr);                     /* locate unit */
@@ -9633,7 +9667,7 @@ if (*cptr == 0)                                         /* must be more */
     return SCPE_2FARG;
 if (sim_dfunit == NULL)                                 /* got a unit? */
     return SCPE_NXUN;
-cptr = get_glyph (cptr, gbuf, 0);                       /* get list */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                       /* get list */
 if ((flag == EX_D) && (*cptr == 0))                     /* deposit needs more */
 
     return SCPE_2FARG;
@@ -10378,11 +10412,13 @@ return cptr;
    get_glyph_nc         get next glyph (no conversion)
    get_glyph_quoted     get next glyph (potentially enclosed in quotes, no conversion)
    get_glyph_cmd        get command glyph (force upper case, extract leading !)
+   get_glyph_s          sized variants of the above (_nc_s, _quoted_s, _cmd_s)
    get_glyph_gen        get next glyph (general case)
 
    Inputs:
         iptr        =   pointer to input string
         optr        =   pointer to output string
+        osize       =   size of the output string buffer (_gen and sized variants only)
         mchar       =   optional end of glyph character
         uc          =   TRUE for convert to upper case (_gen only)
         quote       =   TRUE to allow quote enclosing values (_gen only)
@@ -10390,10 +10426,18 @@ return cptr;
 
    Outputs
         result      =   pointer to next character in input string
+
+   The unsized routines (get_glyph, get_glyph_nc, get_glyph_quoted and
+   get_glyph_cmd) assume the output buffer is large enough for the glyph.  The
+   sized routines store at most osize-1 characters plus a terminating NUL
+   (nothing at all if osize is 0).  A glyph which does not fit is truncated,
+   but the whole glyph is still consumed from the input, so the returned
+   pointer is the same as for an unlimited buffer.
 */
 
-static const char *get_glyph_gen (const char *iptr, char *optr, char mchar, t_bool uc, t_bool quote, char escape_char)
+static const char *get_glyph_gen (const char *iptr, char *optr, size_t osize, char mchar, t_bool uc, t_bool quote, char escape_char)
 {
+size_t olen = 0;
 t_bool quoting = FALSE;
 t_bool escaping = FALSE;
 t_bool got_quoted = FALSE;
@@ -10422,14 +10466,18 @@ while ((*iptr != 0) && (!got_quoted) &&
                 }
             }
         }
-    if (sim_islower (*iptr) && uc)
-        *optr = (char)sim_toupper (*iptr);
-    else *optr = *iptr;
-    iptr++; optr++;
+    if (olen + 1 < osize) {                 /* room for this and the terminator? */
+        if (sim_islower (*iptr) && uc)
+            *optr = (char)sim_toupper (*iptr);
+        else *optr = *iptr;
+        optr++; olen++;
+        }
+    iptr++;
     }
 if (mchar && (*iptr == mchar))              /* skip input terminator */
     iptr++;
-*optr = 0;                                  /* terminate result string */
+if (osize > 0)
+    *optr = 0;                              /* terminate result string */
 while (sim_isspace (*iptr))                 /* absorb additional input spaces */
     iptr++;
 return iptr;
@@ -10437,27 +10485,55 @@ return iptr;
 
 CONST char *get_glyph (const char *iptr, char *optr, char mchar)
 {
-return (CONST char *)get_glyph_gen (iptr, optr, mchar, TRUE, FALSE, 0);
+return (CONST char *)get_glyph_gen (iptr, optr, (size_t)-1, mchar, TRUE, FALSE, 0);
 }
 
 CONST char *get_glyph_nc (const char *iptr, char *optr, char mchar)
 {
-return (CONST char *)get_glyph_gen (iptr, optr, mchar, FALSE, FALSE, 0);
+return (CONST char *)get_glyph_gen (iptr, optr, (size_t)-1, mchar, FALSE, FALSE, 0);
 }
 
 CONST char *get_glyph_quoted (const char *iptr, char *optr, char mchar)
 {
-return (CONST char *)get_glyph_gen (iptr, optr, mchar, FALSE, TRUE, '\\');
+return (CONST char *)get_glyph_gen (iptr, optr, (size_t)-1, mchar, FALSE, TRUE, '\\');
+}
+
+static CONST char *get_glyph_cmd_gen (const char *iptr, char *optr, size_t osize)
+{
+/* Tolerate "!subprocess" vs. requiring "! subprocess" */
+if ((iptr[0] == '!') && (!sim_isspace(iptr[1]))) {
+    if (osize == (size_t)-1)
+        strcpy (optr, "!");                 /* return ! as command glyph */
+    else
+        strlcpy (optr, "!", osize);
+    return (CONST char *)(iptr + 1);        /* and skip over the leading ! */
+    }
+return (CONST char *)get_glyph_gen (iptr, optr, osize, 0, TRUE, FALSE, 0);
 }
 
 CONST char *get_glyph_cmd (const char *iptr, char *optr)
 {
-/* Tolerate "!subprocess" vs. requiring "! subprocess" */
-if ((iptr[0] == '!') && (!sim_isspace(iptr[1]))) {
-    strcpy (optr, "!");                     /* return ! as command glyph */
-    return (CONST char *)(iptr + 1);        /* and skip over the leading ! */
-    }
-return (CONST char *)get_glyph_gen (iptr, optr, 0, TRUE, FALSE, 0);
+return get_glyph_cmd_gen (iptr, optr, (size_t)-1);
+}
+
+CONST char *get_glyph_s (const char *iptr, char *optr, size_t osize, char mchar)
+{
+return (CONST char *)get_glyph_gen (iptr, optr, osize, mchar, TRUE, FALSE, 0);
+}
+
+CONST char *get_glyph_nc_s (const char *iptr, char *optr, size_t osize, char mchar)
+{
+return (CONST char *)get_glyph_gen (iptr, optr, osize, mchar, FALSE, FALSE, 0);
+}
+
+CONST char *get_glyph_quoted_s (const char *iptr, char *optr, size_t osize, char mchar)
+{
+return (CONST char *)get_glyph_gen (iptr, optr, osize, mchar, FALSE, TRUE, '\\');
+}
+
+CONST char *get_glyph_cmd_s (const char *iptr, char *optr, size_t osize)
+{
+return get_glyph_cmd_gen (iptr, optr, osize);
 }
 
 /* get_yn               yes/no question
@@ -11129,7 +11205,7 @@ int32 lsw, lnum;
 char gbuf[CBUFSIZE];
 
 while (*cptr == '-') {                                  /* while switches */
-    cptr = get_glyph (cptr, gbuf, 0);                   /* get switch glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);                   /* get switch glyph */
     switch (get_switches (gbuf, &lsw, &lnum)) {         /* parse */
         case SW_ERROR:
             return NULL;
@@ -11191,7 +11267,7 @@ while (*cptr) {                                         /* loop through modifier
             *st = SCPE_ARG;
             return NULL;
             }
-        cptr = get_glyph (cptr + 1, gbuf, 0);
+        cptr = get_glyph_s (cptr + 1, gbuf, sizeof (gbuf), 0);
         sim_ofile = sim_fopen (gbuf, "a");              /* open for append */
         if (sim_ofile == NULL) {                        /* open failed? */
             *st = SCPE_OPENERR;
@@ -11200,7 +11276,7 @@ while (*cptr) {                                         /* loop through modifier
         sim_opt_out |= CMD_OPT_OF;                      /* got output file */
         continue;
         }
-    cptr = get_glyph (cptr, gbuf, 0);
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
     switch (get_switches (gbuf, &t, &n)) {      /* try for switches */
         case SW_ERROR:                          /* err if bad switch */
             *st = SCPE_INVSW;
@@ -11391,7 +11467,7 @@ cmpval = (t_value *)calloc (sim_emax, sizeof(*cmpval));
 for (logop = cmpop = invalid_op; (c = *cptr++); ) {             /* loop thru clauses */
     if (NULL != (sptr = strchr (logstr, c))) {          /* check for mask */
         logop = sptr - logstr;
-        cptr = get_glyph (cptr, gbuf, 0);
+        cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
         reason = parse_sym (gbuf, 0, sim_dfunit, logval, sim_switches);
         if (reason > 0) {
             free (logval);
@@ -11405,7 +11481,7 @@ for (logop = cmpop = invalid_op; (c = *cptr++); ) {             /* loop thru cla
             cmpop = cmpop + strlen (cmpstr);
             cptr++;
             }
-        cptr = get_glyph (cptr, gbuf, 0);
+        cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
         reason = parse_sym (gbuf, 0, sim_dfunit, cmpval, sim_switches);
         if (reason > 0) {
             free (logval);
@@ -13117,7 +13193,7 @@ if (*cptr == '[') {
     while (sim_isspace(*cptr))
         ++cptr;
     }
-tptr = get_glyph (cptr, gbuf, ',');
+tptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');
 if ((!strncmp(gbuf, "HALTAFTER=", 10)) && (gbuf[10])) {
     after = (uint32)get_uint (&gbuf[10], 10, 2000000000, &r);
     if (r != SCPE_OK)
@@ -13127,7 +13203,7 @@ if ((!strncmp(gbuf, "HALTAFTER=", 10)) && (gbuf[10])) {
     }
 if ((*cptr != '\0') && (*cptr != '"') && (*cptr != '\''))
     return sim_messagef (SCPE_ARG, "String must be quote delimited\n");
-cptr = get_glyph_quoted (cptr, gbuf, 0);
+cptr = get_glyph_quoted_s (cptr, gbuf, sizeof (gbuf), 0);
 
 /* Handle a bare HALTAFTER=nnn command */
 if ((gbuf[0] == '\0') && (*cptr == '\0') && after_set) {
@@ -13148,7 +13224,7 @@ if (!cptr || !*cptr)
     return sim_exp_clrall (exp);                    /* clear all rules */
 if ((*cptr != '"') && (*cptr != '\''))
     return sim_messagef (SCPE_ARG, "String must be quote delimited\n");
-cptr = get_glyph_quoted (cptr, gbuf, 0);
+cptr = get_glyph_quoted_s (cptr, gbuf, sizeof (gbuf), 0);
 if (*cptr != '\0')
     return SCPE_2MARG;                              /* No more arguments */
 return sim_exp_clr (exp, gbuf);                     /* clear one rule */
@@ -13240,6 +13316,8 @@ size_t i;
 /* Validate the match string */
 if (switches & EXP_TYP_REGEX) {
 #if USE_REGEX
+    if (strlen (match) < 2)                             /* need room for the surrounding quotes */
+        return sim_messagef (SCPE_ARG, "String must be quote delimited\n");
     match_buf = (uint8 *) calloc (strlen (match) - 2 + 1, 1);
     if (NULL == match_buf)
         return SCPE_MEM;
@@ -13725,7 +13803,7 @@ char gbuf[CBUFSIZE];
 t_stat cond;
 
 *stat = SCPE_ARG;
-cptr = get_glyph (cptr, gbuf, 0);
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
 if (0 == memcmp("SCPE_", gbuf, 5))
     memmove (gbuf, gbuf+5, 1 + strlen (gbuf+5));/* skip leading SCPE_ */
 for (cond=0; cond <= (SCPE_MAX_ERR-SCPE_BASE); cond++)
@@ -13742,7 +13820,7 @@ if (cond == (1+SCPE_MAX_ERR-SCPE_BASE)) {       /* not found? */
     cond = (t_stat) numeric_cond;
     }
 *stat = cond;
-if (cond > SCPE_MAX_ERR)
+if ((cond < 0) || (cond > SCPE_MAX_ERR))
     return SCPE_ARG;
 return SCPE_OK;
 }
@@ -14249,6 +14327,13 @@ return stat | ((stat != SCPE_OK) ? SCPE_NOMESSAGE : 0);
    Callers should be calling sim_debug() which is a macro
    defined in scp.h which evaluates the action condition before
    incurring call overhead. */
+#if !defined(va_copy)
+#if defined(__va_copy)
+#define va_copy(dest, src) __va_copy(dest, src)
+#else
+#define va_copy(dest, src) ((dest) = (src))             /* va_list is a simple pointer (e.g. older MSVC) */
+#endif
+#endif
 void _sim_vdebug (uint32 dbits, DEVICE* dptr, UNIT *uptr, const char* fmt, va_list arglist)
 {
 if (sim_deb && dptr && ((dptr->dctrl | (uptr ? uptr->dctrl : 0)) & dbits)) {
@@ -14263,11 +14348,15 @@ if (sim_deb && dptr && ((dptr->dctrl | (uptr ? uptr->dctrl : 0)) & dbits)) {
     buf[bufsize-1] = '\0';
 
     while (1) {                                         /* format passed string, args */
+        va_list arglist_copy;                           /* each attempt needs a fresh copy of arglist */
+
+        va_copy (arglist_copy, arglist);
 #if defined(NO_vsnprintf)
-        len = vsprintf (buf, fmt, arglist);
+        len = vsprintf (buf, fmt, arglist_copy);
 #else                                                   /* !defined(NO_vsnprintf) */
-        len = vsnprintf (buf, bufsize-1, fmt, arglist);
+        len = vsnprintf (buf, bufsize-1, fmt, arglist_copy);
 #endif                                                  /* NO_vsnprintf */
+        va_end (arglist_copy);
 
 /* If the formatted result didn't fit into the buffer, then grow the buffer and try again */
 
@@ -15149,7 +15238,7 @@ else
 /* Go to initial topic if provided */
 
 while (cptr && *cptr) {
-    cptr = get_glyph (cptr, gbuf, 0);
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
     if (!gbuf[0])
         break;
     if (!strcmp (gbuf, "HELP")) {           /* HELP (about help) */
@@ -15257,7 +15346,7 @@ while (TRUE) {
         break;
         }
 
-    cptr = get_glyph (cptr, gbuf, 0);
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);
     if (!strcmp (gbuf, "*")) {              /* Wildcard */
         displayFlatHelp (st, dptr, uptr, flag, topic, ap);
         gbuf[0] = '\0';                     /* Displayed all subtopics, go up */
@@ -15776,11 +15865,24 @@ static Operator operators[] = {
     {"~",        2, 1, _op_comp,        NULL,           "Bitwise Compliment"},
     {NULL}};
 
-static const char *get_glyph_exp (const char *cptr, char *buf, Operator **oper, t_stat *stat)
+/* Store one character in the glyph buffer, failing the expression if the
+   glyph (plus its terminator) will not fit */
+#define GLYPH_EXP_PUT(ch)                   \
+    do {                                    \
+        if (buf >= bend) {                  \
+            *buf = '\0';                    \
+            *stat = SCPE_INVEXPR;           \
+            return cptr;                    \
+            }                               \
+        *buf++ = (ch);                      \
+        } while (0)
+
+static const char *get_glyph_exp (const char *cptr, char *buf, size_t bufsize, Operator **oper, t_stat *stat)
 {
 static const char HexDigits[] = "0123456789abcdefABCDEF";
 static const char OctalDigits[] = "01234567";
 static const char BinaryDigits[] = "01";
+char *bend = buf + bufsize - 1;         /* last usable character (leaves room for the NUL) */
 
 *stat = SCPE_OK;                            /* Assume Success */
 *buf = '\0';
@@ -15788,8 +15890,10 @@ static const char BinaryDigits[] = "01";
 while (sim_isspace (*cptr))
     ++cptr;
 if (sim_isalpha (*cptr) || (*cptr == '_')) {
-    while (sim_isalnum (*cptr) || (*cptr == '.') || (*cptr == '_'))
-        *buf++ = *cptr++;
+    while (sim_isalnum (*cptr) || (*cptr == '.') || (*cptr == '_')) {
+        GLYPH_EXP_PUT (*cptr);
+        ++cptr;
+        }
     *buf = '\0';
     }
 else {
@@ -15799,8 +15903,10 @@ else {
             memcpy (buf, cptr, 2);
             cptr += 2;
             buf += 2;
-            while (*cptr && strchr (HexDigits, *cptr))
-                *buf++ = *cptr++;
+            while (*cptr && strchr (HexDigits, *cptr)) {
+                GLYPH_EXP_PUT (*cptr);
+                ++cptr;
+                }
             *buf = '\0';
             }
         else {
@@ -15809,14 +15915,18 @@ else {
                 memcpy (buf, cptr, 2);
                 cptr += 2;
                 buf += 2;
-                while (*cptr && strchr (BinaryDigits, *cptr))
-                    *buf++ = *cptr++;
+                while (*cptr && strchr (BinaryDigits, *cptr)) {
+                    GLYPH_EXP_PUT (*cptr);
+                    ++cptr;
+                    }
                 *buf = '\0';
                 }
             else {
                 if (*cptr == '0') {         /* Octal Number */
-                    while (*cptr && strchr (OctalDigits, *cptr))
-                        *buf++ = *cptr++;
+                    while (*cptr && strchr (OctalDigits, *cptr)) {
+                        GLYPH_EXP_PUT (*cptr);
+                        ++cptr;
+                        }
                     *buf = '\0';
                     }
                 else {                      /* Decimal Number */
@@ -15845,7 +15955,7 @@ else {
                         }
                     while (isdigit (*cptr) || (*cptr == ',')) {
                         if (*cptr != ',')
-                            *buf++ = *cptr;
+                            GLYPH_EXP_PUT (*cptr);
                         ++cptr;
                         }
                     *buf = '\0';
@@ -15860,9 +15970,12 @@ else {
     else {
         if (((cptr[0] == '-') || (cptr[0] == '+')) &&
             (isdigit (cptr[1]))) {          /* Signed Decimal Number */
-            *buf++ = *cptr++;
-            while (isdigit (*cptr))
-                *buf++ = *cptr++;
+            GLYPH_EXP_PUT (*cptr);
+            ++cptr;
+            while (isdigit (*cptr)) {
+                GLYPH_EXP_PUT (*cptr);
+                ++cptr;
+                }
             *buf = '\0';
             if (sim_isalpha (*cptr)) {      /* Numbers can't be followed by alpha character */
                 *stat = SCPE_INVEXPR;
@@ -15871,7 +15984,7 @@ else {
             }
         else {                               /* Special Characters (operators) */
             if ((*cptr == '"') || (*cptr == '\'')) {
-                cptr = (CONST char *)get_glyph_gen (cptr, buf, 0, (sim_switches & SWMASK ('I')), TRUE, '\\');
+                cptr = (CONST char *)get_glyph_gen (cptr, buf, bufsize, 0, (sim_switches & SWMASK ('I')), TRUE, '\\');
                 }
             else {
                 Operator *op;
@@ -15924,7 +16037,7 @@ if (parens_required && (*cptr != '(')) {
 while (*cptr) {
     last_cptr = cptr;
     last_op = op;
-    cptr = get_glyph_exp (cptr, gbuf, &op, stat);
+    cptr = get_glyph_exp (cptr, gbuf, sizeof (gbuf), &op, stat);
     if (*stat != SCPE_OK) {
         delete_Stack (stack2);
         return cptr;
@@ -16017,7 +16130,7 @@ if (sim_isalpha (*data) || (*data == '_')) {
         if (!rptr) {                    /* Register not found? */
             char tbuf[CBUFSIZE];
 
-            get_glyph (data, tbuf, 0);  /* try using the upcased name */
+            get_glyph_s (data, tbuf, sizeof (tbuf), 0);  /* try using the upcased name */
             if (strcmp (data, tbuf))    /* upcase different? */
                 rptr = find_reg_glob (tbuf, &gptr, &dptr);/* lookup the upcase name */
             }
