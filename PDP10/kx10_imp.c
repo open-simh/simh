@@ -1010,6 +1010,18 @@ imp_devirq(uint32 dev, t_addr addr) {
 #endif
 #endif
 
+#if KS
+/* Store one output byte; the position is still advanced past the end of
+   sbuffer so end-of-message handling is unchanged, but nothing is stored
+   outside the buffer. imp_send_packet drops a message that is too long. */
+static void imp_sbuf_put(UNIT *uptr, uint32 val)
+{
+    if (((uint32)uptr->OPOS >> 3) < sizeof(imp_data.sbuffer))
+        imp_data.sbuffer[(uint32)uptr->OPOS >> 3] = val & 0377;
+    uptr->OPOS += 8;
+}
+#endif
+
 t_stat imp_srv(UNIT * uptr)
 {
 #if KS
@@ -1033,10 +1045,8 @@ t_stat imp_srv(UNIT * uptr)
                sim_debug(DEBUG_DETAIL, &imp_dev, "IMP out npr failed\n");
                return SCPE_OK;
            }
-           imp_data.sbuffer[uptr->OPOS >> 3] = (wd & 0377);
-           uptr->OPOS += 8;
-           imp_data.sbuffer[uptr->OPOS >> 3] = ((wd >> 8) & 0377);
-           uptr->OPOS += 8;
+           imp_sbuf_put(uptr, wd);
+           imp_sbuf_put(uptr, wd >> 8);
            sim_debug(DEBUG_DETAIL, &imp_dev, "IMP send %04x %07o %06o %06o\n",
                wd, pa, imp_owcnt, imp_ocsr);
            break;
@@ -1051,14 +1061,10 @@ t_stat imp_srv(UNIT * uptr)
                sim_debug(DEBUG_DETAIL, &imp_dev, "IMP out npr failed\n");
                return SCPE_OK;
            }
-           imp_data.sbuffer[uptr->OPOS >> 3] = (wd64 >> 28) & 0377;
-           uptr->OPOS += 8;
-           imp_data.sbuffer[uptr->OPOS >> 3] = (wd64 >> 20) & 0377;
-           uptr->OPOS += 8;
-           imp_data.sbuffer[uptr->OPOS >> 3] = (wd64 >> 12) & 0377;
-           uptr->OPOS += 8;
-           imp_data.sbuffer[uptr->OPOS >> 3] = (wd64 >> 4) & 0377;
-           uptr->OPOS += 8;
+           imp_sbuf_put(uptr, (uint32)(wd64 >> 28));
+           imp_sbuf_put(uptr, (uint32)(wd64 >> 20));
+           imp_sbuf_put(uptr, (uint32)(wd64 >> 12));
+           imp_sbuf_put(uptr, (uint32)(wd64 >> 4));
            imp_oba += 2;
            imp_owcnt++;
            sim_debug(DEBUG_DETAIL, &imp_dev, "IMP send %08llx %07o %06o %06o\n",
@@ -1180,8 +1186,10 @@ t_stat imp_srv(UNIT * uptr)
         if (imp_data.obits == 32)
            imp_data.obuf >>= 4;
         for (i = imp_data.obits - 1; i >= 0; i--) {
-            imp_data.sbuffer[uptr->OPOS>>3] |=
-                  ((imp_data.obuf >> i) & 1) << (7-(uptr->OPOS & 7));
+            /* Keep counting past the end of sbuffer, but do not store */
+            if (((uint32)uptr->OPOS >> 3) < sizeof(imp_data.sbuffer))
+                imp_data.sbuffer[(uint32)uptr->OPOS>>3] |=
+                      ((imp_data.obuf >> i) & 1) << (7-(uptr->OPOS & 7));
             uptr->OPOS++;
         }
         if (uptr->STATUS & IMPLHW) {
@@ -1669,6 +1677,12 @@ imp_send_packet (struct imp_device *imp, int len)
                   if (lk == 0233) {
                      i = 12 + (imp->padding / 8);
                      n = len - i;
+                     /* Need a whole IP header, and must fit in a frame */
+                     if (len > (int)sizeof(imp->sbuffer) ||
+                         n < (int)sizeof(struct ip) ||
+                         n > (int)(sizeof(write_buffer.msg) -
+                                   sizeof(struct imp_eth_hdr)))
+                         break;
                      memcpy(&write_buffer.msg[sizeof(struct imp_eth_hdr)],
                             &imp->sbuffer[i], n);
                      write_buffer.len = n+sizeof(struct imp_eth_hdr);
@@ -1769,10 +1783,15 @@ imp_packet_out(struct imp_device *imp, ETH_PACK *packet) {
            if (dport == 21 && strncmp((CONST char *)&tcp_payload[0], "PORT ", 5) == 0) {
                /* We need to translate the IP address to new port number. */
                int     l = ntohs(pkt->iphdr.ip_len) - thl - hl;
+               int     avail = (int)packet->len -
+                                (int)sizeof(struct imp_eth_hdr) - hl - thl;
                uint32  nip = ntohl(imp->ip);
                int     nlen;
                char    port_buffer[100];
                struct udp_hdr     udp_hdr;
+               /* Only look at the bytes actually present */
+               if (l > avail)
+                   l = avail;
                /* Count out 4 commas */
                for (i = nlen = 0; i < l && nlen < 4; i++) {
                   if (tcp_payload[i] == ',')
@@ -1781,6 +1800,9 @@ imp_packet_out(struct imp_device *imp, ETH_PACK *packet) {
                nlen = sprintf(port_buffer, "PORT %d,%d,%d,%d,",
                     (nip >> 24) & 0xFF, (nip >> 16) & 0xFF,
                     (nip >> 8) & 0xFF, nip&0xff);
+               /* Rewritten command must fit in port_buffer */
+               if (nlen + (l - i) >= (int)sizeof(port_buffer))
+                   goto ftp_port_done;
                /* Copy over rest of string */
                while(i < l) {
                    port_buffer[nlen++] = tcp_payload[i++];
@@ -1824,6 +1846,8 @@ imp_packet_out(struct imp_device *imp, ETH_PACK *packet) {
                ip_checksum((uint8 *)(&pkt->iphdr.ip_sum), (uint8 *)&pkt->iphdr, 20);
                packet->len = nlen + thl + hl +  sizeof(struct imp_eth_hdr);
            }
+ftp_port_done:
+           ;
        /* Check if UDP */
        } else if (pkt->iphdr.ip_p == UDP_PROTO) {
              struct udp *udp_hdr = (struct udp *)payload;
@@ -1848,7 +1872,9 @@ imp_packet_out(struct imp_device *imp, ETH_PACK *packet) {
 
     /* Try to send the packed */
     ipaddr = pkt->iphdr.ip_dst;
-    packet->len = sizeof(struct imp_eth_hdr) + ntohs(pkt->iphdr.ip_len);
+    /* Trust ip_len only to shorten the packet, never to extend it */
+    if (sizeof(struct imp_eth_hdr) + ntohs(pkt->iphdr.ip_len) < packet->len)
+        packet->len = sizeof(struct imp_eth_hdr) + ntohs(pkt->iphdr.ip_len);
     /* Enforce minimum packet size */
     while (packet->len < 60)
        packet->msg[packet->len++] = 0;
