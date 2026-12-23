@@ -14325,6 +14325,13 @@ return stat | ((stat != SCPE_OK) ? SCPE_NOMESSAGE : 0);
    Callers should be calling sim_debug() which is a macro
    defined in scp.h which evaluates the action condition before
    incurring call overhead. */
+#if !defined(va_copy)
+#if defined(__va_copy)
+#define va_copy(dest, src) __va_copy(dest, src)
+#else
+#define va_copy(dest, src) ((dest) = (src))             /* va_list is a simple pointer (e.g. older MSVC) */
+#endif
+#endif
 void _sim_vdebug (uint32 dbits, DEVICE* dptr, UNIT *uptr, const char* fmt, va_list arglist)
 {
 if (sim_deb && dptr && ((dptr->dctrl | (uptr ? uptr->dctrl : 0)) & dbits)) {
@@ -14339,11 +14346,15 @@ if (sim_deb && dptr && ((dptr->dctrl | (uptr ? uptr->dctrl : 0)) & dbits)) {
     buf[bufsize-1] = '\0';
 
     while (1) {                                         /* format passed string, args */
+        va_list arglist_copy;                           /* each attempt needs a fresh copy of arglist */
+
+        va_copy (arglist_copy, arglist);
 #if defined(NO_vsnprintf)
-        len = vsprintf (buf, fmt, arglist);
+        len = vsprintf (buf, fmt, arglist_copy);
 #else                                                   /* !defined(NO_vsnprintf) */
-        len = vsnprintf (buf, bufsize-1, fmt, arglist);
+        len = vsnprintf (buf, bufsize-1, fmt, arglist_copy);
 #endif                                                  /* NO_vsnprintf */
+        va_end (arglist_copy);
 
 /* If the formatted result didn't fit into the buffer, then grow the buffer and try again */
 
