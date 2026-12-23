@@ -735,16 +735,16 @@ switch (fnc) {                                          /* case on function */
         if (xbc == 0)                                   /* anything?? */
             break;
         if (fmt == TC_CDUMP) {                          /* core dump? */
-            for (i = j = 0; j < xbc; j = j + 1) {
+            tbc = (xbc + 1) >> 1;                       /* record length */
+            for (i = j = 0; i < tbc; j = j + 1) {       /* only bytes used */
                 xbuf[i++] = wbuf[j] & 0xF;
                 xbuf[i++] = (wbuf[j] >> 4) & 0xF;
                 xbuf[i++] = (wbuf[j] >> 8) & 0xF;
                 xbuf[i++] = (wbuf[j] >> 12) & 0xF;
                 }
-            tbc = (xbc + 1) >> 1;
             }
         else {                                          /* standard */
-            for (i = j = 0; j < xbc; j = j + 1) {
+            for (i = j = 0; j < ((xbc + 1) >> 1); j = j + 1) { /* xbc is bytes */
                 xbuf[i++] = wbuf[j] & 0377;
                 xbuf[i++] = (wbuf[j] >> 8) & 0377;
                 }
