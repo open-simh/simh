@@ -1049,7 +1049,7 @@ DEVICE *dptr = DUPDPTR;
 DIB *dib = (DIB *)dptr->ctxt;
 
 CSRPA += IOPAGEBASE;
-if ((dib->ba > (uint32)CSRPA) || ((uint32)CSRPA > (dib->ba + dib->lnt)) || (DUPDPTR->flags & DEV_DIS))
+if ((dib->ba > (uint32)CSRPA) || ((uint32)CSRPA >= (dib->ba + dib->lnt)) || (DUPDPTR->flags & DEV_DIS))
     return -1;
 
 return ((uint32)CSRPA - dib->ba)/IOLN_DUP;
