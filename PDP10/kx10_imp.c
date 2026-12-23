@@ -2516,6 +2516,7 @@ imp_do_dhcp_client(struct imp_device *imp, ETH_PACK *read_buffer)
     struct udp_hdr      udp_hdr;
     struct in_addr      in_addr;
     uint8               *opt;
+    uint8               *end;                    /* End of UDP data */
     uint16              sum;
     int                 len;
     in_addr_T           my_ip = 0;               /* Local IP address */
@@ -2536,7 +2537,14 @@ imp_do_dhcp_client(struct imp_device *imp, ETH_PACK *read_buffer)
        sim_printf("IP checksum error %x\r\n", sum);
        return;
     }
-    ip_checksum((uint8 *)(&sum), (uint8 *)(upkt), ntohs(upkt->len));
+    /* UDP length must cover the DHCP header and lie inside the frame */
+    len = ntohs(upkt->len);
+    if (hl < 20 ||
+        len < (int)(sizeof(struct udp) + offsetof(struct dhcp, options)) ||
+        (int)(sizeof(struct imp_eth_hdr) + hl + len) > (int)read_buffer->len)
+       return;
+    end = (uint8 *)upkt + len;
+    ip_checksum((uint8 *)(&sum), (uint8 *)(upkt), len);
     udp_hdr.ip_src = ip_hdr->ip_src;
     udp_hdr.ip_dst = ip_hdr->ip_dst;
     udp_hdr.zero = 0;
@@ -2559,7 +2567,10 @@ imp_do_dhcp_client(struct imp_device *imp, ETH_PACK *read_buffer)
     my_ip = dhcp->yiaddr;
 
     /* Scan and collect the options we care about */
-    while (*opt != DHCP_OPTION_END) {
+    while (opt < end && *opt != DHCP_OPTION_END) {
+        /* Option must have its length byte and data inside the packet */
+        if (*opt != DHCP_OPTION_PAD && (opt + 2 > end || opt + 2 + opt[1] > end))
+            break;
         switch(*opt++) {
         case DHCP_OPTION_PAD:
                               break;
@@ -2569,45 +2580,56 @@ imp_do_dhcp_client(struct imp_device *imp, ETH_PACK *read_buffer)
                               break;
         case DHCP_OPTION_SUBNET_MASK:
                               len = *opt++;
-                              memcpy(&my_mask, opt, 4);
+                              if (opt + 4 <= end)
+                                  memcpy(&my_mask, opt, 4);
                               opt += len;
                               break;
         case DHCP_OPTION_ROUTER:
                               len = *opt++;
-                              memcpy(&my_gw, opt, 4);
+                              if (opt + 4 <= end)
+                                  memcpy(&my_gw, opt, 4);
                               opt += len;
                               break;
         case DHCP_OPTION_REQUESTED_IP:
                               len = *opt++;
-                              memcpy(&my_ip, opt, 4);
+                              if (opt + 4 <= end)
+                                  memcpy(&my_ip, opt, 4);
                               opt += len;
                               break;
         case DHCP_OPTION_LEASE_TIME:
                               len = *opt++;
-                              memcpy(&lease_time, opt, 4);
-                              lease_time = ntohl(lease_time);
+                              if (opt + 4 <= end) {
+                                  memcpy(&lease_time, opt, 4);
+                                  lease_time = ntohl(lease_time);
+                              }
                               opt += len;
                               break;
         case DHCP_OPTION_T1:
                               len = *opt++;
-                              memcpy(&renew_time, opt, 4);
-                              renew_time = ntohl(renew_time);
+                              if (opt + 4 <= end) {
+                                  memcpy(&renew_time, opt, 4);
+                                  renew_time = ntohl(renew_time);
+                              }
                               opt += len;
                               break;
         case DHCP_OPTION_T2:
                               len = *opt++;
-                              memcpy(&rebind_time, opt, 4);
-                              rebind_time = ntohl(rebind_time);
+                              if (opt + 4 <= end) {
+                                  memcpy(&rebind_time, opt, 4);
+                                  rebind_time = ntohl(rebind_time);
+                              }
                               opt += len;
                               break;
         case DHCP_OPTION_SERVER_ID:
                               len = *opt++;
-                              memcpy(&dhcpip, opt, 4);
+                              if (opt + 4 <= end)
+                                  memcpy(&dhcpip, opt, 4);
                               opt += len;
                               break;
         case DHCP_OPTION_MESSAGE_TYPE:
                               len = *opt++;
-                              opr = *opt;
+                              if (opt < end)
+                                  opr = *opt;
                               opt += len;
                               break;
         }
@@ -2617,7 +2639,7 @@ imp_do_dhcp_client(struct imp_device *imp, ETH_PACK *read_buffer)
     memcpy(&in_addr, &udp_hdr.ip_src, sizeof(in_addr));
     sim_debug(DEBUG_DHCP, &imp_dev,
         "client incoming %s packet: dhcp_state=%s - wait_time=%d from: %s:%d(%s)\n",
-                   (opr == -1) ? "" : dhcp_opr_names[opr],
+                   (opr < 0 || opr > 15) ? "" : dhcp_opr_names[opr],
                     dhcp_state_names[imp->dhcp_state], imp->dhcp_wait_time,
                     ipv4_inet_ntoa(in_addr), ntohs(upkt->udp_sport), mac_buf);
 
