@@ -399,10 +399,10 @@ t_stat diskCreate(FILE *fileref, const char *ctlr_comment)
         if ((result == NULL) || (strcmp(curptr, ".\n") == 0)) {
             remaining = 0;
         } else {
-            len = strlen(curptr) - 1;
-            if (curptr[len] != '\n')
-                len++;
-            remaining -= len;
+            len = strlen(curptr);
+            if ((len > 0) && (curptr[len - 1] == '\n'))
+                len--;
+            remaining -= len + 2;               /* line plus CR LF */
             curptr += len;
             *curptr++ = 0x0d;
             *curptr++ = 0x0a;
