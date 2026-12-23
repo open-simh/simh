@@ -651,6 +651,7 @@ static const char *td_description (DEVICE *dptr);
 
 static void td_process_packet(CTLR *ctrl);
 static t_bool td_test_xfr (UNIT *uptr, int32 state);
+static t_bool td_bad_unit (CTLR *ctlr);
 
 /* TU58 data structures
 
@@ -883,6 +884,22 @@ sim_debug_bits_hdr (TDDEB_RWR, &tdc_dev, tdc_regnam[(PA >> 1) & 03], td_reg_bits
 return td_wr_regs[(PA >> 1) & 03](&td_ctlr[ctrl], data);
 }
 
+/* A TU58 has units 0 and 1 only.  A command naming any other unit is
+   ended with a bad-unit status on the controller's own unit; the unit
+   number from the packet must never be used to index the UNIT array. */
+
+static t_bool td_bad_unit (CTLR *ctlr)
+{
+if (ctlr->unitno > 1) {                                 /* not unit 0 or 1? */
+    ctlr->ecode = TD_STSBUN;                            /* bad unit number */
+    ctlr->offset = 0;
+    ctlr->p_state = TD_END;
+    sim_activate (ctlr->uptr, td_ctime);                /* sched end packet */
+    return TRUE;
+    }
+return FALSE;
+}
+
 static void td_process_packet(CTLR *ctlr)
 {
 uint32 unit;
@@ -948,6 +965,8 @@ switch (opcode) {
             case TD_CMDINI:                              /* INIT */
             case TD_CMDDIA:                              /* Diagnose */
                 ctlr->unitno = ctlr->ibuf[4];
+                if (td_bad_unit (ctlr))
+                    break;
                 ctlr->p_state = TD_END;                  /* All treated as NOP */
                 ctlr->ecode = TD_STSOK;
                 ctlr->offset = 0;
@@ -956,6 +975,8 @@ switch (opcode) {
                
             case TD_CMDRD:
                 ctlr->unitno = ctlr->ibuf[4];
+                if (td_bad_unit (ctlr))
+                    break;
                 ctlr->block = ((ctlr->ibuf[11] << 8) | ctlr->ibuf[10]);
                 ctlr->txsize = ((ctlr->ibuf[9] << 8) | ctlr->ibuf[8]);
                 ctlr->p_state = TD_READ;
@@ -965,6 +986,8 @@ switch (opcode) {
                
             case TD_CMDWR:
                 ctlr->unitno = ctlr->ibuf[4];
+                if (td_bad_unit (ctlr))
+                    break;
                 ctlr->block = ((ctlr->ibuf[11] << 8) | ctlr->ibuf[10]);
                 ctlr->txsize = ((ctlr->ibuf[9] << 8) | ctlr->ibuf[8]);
                 ctlr->p_state = TD_WRITE;
@@ -974,6 +997,8 @@ switch (opcode) {
                
             case TD_CMDPOS:
                 ctlr->unitno = ctlr->ibuf[4];
+                if (td_bad_unit (ctlr))
+                    break;
                 ctlr->block = ((ctlr->ibuf[11] << 8) | ctlr->ibuf[10]);
                 ctlr->txsize = 0;
                 ctlr->p_state = TD_POSITION;
@@ -1014,6 +1039,10 @@ switch (opcode) {
             int i;
 
             sim_debug (TDDEB_TRC, ctlr->dptr, "td_process_packet(OPBOO) Unit=%d\n", ctlr->ibuf[4]);
+            if (ctlr->ibuf[1] > 1) {                    /* bad unit? */
+                sim_debug (TDDEB_ERR, ctlr->dptr, "td_process_packet(OPBOO) Unit=%d - BAD UNIT\n", ctlr->ibuf[1]);
+                break;
+                }
             ctlr->unitno = ctlr->ibuf[1];
             fbuf = (int8 *)ctlr->uptr[ctlr->unitno].filebuf;
             if (fbuf == NULL) {                         /* attached? */
@@ -1102,7 +1131,7 @@ switch (ctlr->p_state) {                                /* case on state */
         ctlr->obuf[ctlr->obptr++] = TD_OPDAT;           /* Data packet */
         ctlr->obuf[ctlr->obptr++] = data_size;          /* Data length */
         for (i = 0; i < data_size; i++)                 /* copy sector to buf */
-            ctlr->obuf[ctlr->obptr++] = fbuf[da + i];
+            ctlr->obuf[ctlr->obptr++] = ((da + i) < TD_SIZE)? fbuf[da + i] : 0;
         c = 0;
         for (i = 0; i < (data_size + 2); i++) {         /* Calculate checksum */
             w = (ctlr->obuf[i] << ((i & 0x1) ? 8 : 0));
@@ -1148,21 +1177,23 @@ switch (ctlr->p_state) {                                /* case on state */
         da = (ctlr->block * 512) + ctlr->offset;        /* get tape address */
         ctlr->olen = ctlr->ibuf[1];
         for (i = 0; i < ctlr->olen; i++)                /* write data to buffer */
-            fbuf[da + i] = ctlr->ibuf[i + 2];
+            if ((da + i) < TD_SIZE)                     /* stay in buffer */
+                fbuf[da + i] = ctlr->ibuf[i + 2];
         ctlr->offset += ctlr->olen;
         ctlr->txsize -= ctlr->olen;
         da = da + ctlr->olen;
         if (da > uptr->hwmark)                          /* update hwmark */
-            uptr->hwmark = da;
+            uptr->hwmark = (da < TD_SIZE)? da : TD_SIZE;
         if (ctlr->txsize > 0)
             ctlr->p_state = TD_WRITE1;
         else {                                          /* check whole number of blocks written */
             if ((ctlr->olen = (512 - (ctlr->offset % 512))) != 512) {
                 for (i = 0; i < ctlr->olen; i++)
-                    fbuf[da + i] = 0;                   /* zero fill */
+                    if ((da + i) < TD_SIZE)
+                        fbuf[da + i] = 0;               /* zero fill */
                 da = da + ctlr->olen;
                 if (da > uptr->hwmark)                  /* update hwmark */
-                    uptr->hwmark = da;
+                    uptr->hwmark = (da < TD_SIZE)? da : TD_SIZE;
                 }
             ctlr->p_state = TD_END;
             }
