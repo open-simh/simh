@@ -652,7 +652,8 @@ uint8 *nia_cpy_to(t_addr addr, uint8 *data, int len)
     uint64    word;
     /* Copy full words */
     while (len > 3) {
-        word = M[addr++];
+        word = (addr < MAXMEMSIZE) ? M[addr] : 0;
+        addr++;
         *data++ = (uint8)((word >> 28) & 0xff);
         *data++ = (uint8)((word >> 20) & 0xff);
         *data++ = (uint8)((word >> 12) & 0xff);
@@ -661,7 +662,8 @@ uint8 *nia_cpy_to(t_addr addr, uint8 *data, int len)
     }
     /* Grab last partial word */
     if (len) {
-        word = M[addr++];
+        word = (addr < MAXMEMSIZE) ? M[addr] : 0;
+        addr++;
         switch (len) {
         case 3:
                 *data++ = (uint8)((word >> 28) & 0xff);
@@ -693,7 +695,9 @@ uint8 *nia_cpy_from(t_addr addr, uint8 *data, int len)
         word |= (uint64)(*data++) << 20;
         word |= (uint64)(*data++) << 12;
         word |= (uint64)(*data++) << 4;
-        M[addr++] = word;
+        if (addr < MAXMEMSIZE)
+            M[addr] = word;
+        addr++;
         len -= 4;
     }
     /* Copy last partial word */
@@ -715,7 +719,9 @@ uint8 *nia_cpy_from(t_addr addr, uint8 *data, int len)
                 word = 0;
                 break;
         }
-        M[addr++] = word;
+        if (addr < MAXMEMSIZE)
+            M[addr] = word;
+        addr++;
     }
     return data;
 }
@@ -1101,6 +1107,7 @@ int nia_send_pkt(uint64 cmd)
     uint16    type;
     int       len;
     int       blen;
+    int       room;
 
     /* Read packet length */
     if (Mem_read_word(nia_data.cmd_entry + 4, &word1, 0)) {
@@ -1171,7 +1178,10 @@ int nia_send_pkt(uint64 cmd)
                 return 0;
             }
             blen = (int)(tlen & 0177777);
-            data = nia_cpy_to((t_addr)(word2 & AMASK), data, blen);
+            /* Do not copy past the end of the send buffer */
+            room = (int)(&nia_data.snd_buff.msg[ETH_FRAME_SIZE] - data);
+            data = nia_cpy_to((t_addr)(word2 & AMASK), data,
+                              (blen > room) ? room : blen);
             len -= blen;
             if (Mem_read_word((t_addr)((word1 + 1) & AMASK), &word1, 0)) {
                 nia_error(EBSERR);
@@ -1184,7 +1194,8 @@ int nia_send_pkt(uint64 cmd)
     if (((cmd & (NIA_FLG_PAD << 8)) != 0) &&
                nia_data.snd_buff.len < ETH_MIN_PACKET) {
         while (nia_data.snd_buff.len < ETH_MIN_PACKET) {
-           *data++ = 0;
+           if (data < &nia_data.snd_buff.msg[ETH_FRAME_SIZE])
+               *data++ = 0;
            nia_data.snd_buff.len++;
         }
     }
