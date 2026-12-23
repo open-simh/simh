@@ -2159,7 +2159,7 @@ pmp_format(UNIT * uptr, int flag) {
         uptr->DATAPTR = (void *)data;
         tsize = hdr.tracksize * hdr.heads;
         data->tsize = hdr.tracksize;
-        if ((data->cbuf = (uint8 *)calloc(tsize, sizeof(uint8))) == 0)
+        if ((data->cbuf = (uint8 *)calloc(tsize + 8, sizeof(uint8))) == 0)
             return 1;
         for (cyl = 0; cyl < disk_type[type].cyl; cyl++) {
             pos = 0;
@@ -2272,7 +2272,7 @@ pmp_attach(UNIT * uptr, CONST char *file)
     uptr->DATAPTR = (void *)data;
     tsize = hdr.tracksize * hdr.heads;
     data->tsize = hdr.tracksize;
-    if ((data->cbuf = (uint8 *)calloc(tsize, sizeof(uint8))) == 0) {
+    if ((data->cbuf = (uint8 *)calloc(tsize + 8, sizeof(uint8))) == 0) {
         detach_unit(uptr);
         return SCPE_ARG;
     }
