@@ -481,6 +481,27 @@ switch (ry_state) {                                     /* case on state */
         break;
 
     case SDXFR:                                         /* erase disk */
+        if ((uptr->flags & UNIT_BUF) == 0) {            /* not buffered? */
+            ry_done (0, 0110);                          /* done, error */
+            return IORETURN (ry_stopioe, SCPE_UNATT);
+            }
+        if ((ry_csr & RYCS_DEN) && (uptr->capac < RY_SIZE)) {
+            uint8 *nbuf, *nbuf2;                        /* to double, buffers small */
+
+            nbuf = (uint8 *) realloc (uptr->filebuf, RY_SIZE);
+            if (nbuf != NULL)
+                uptr->filebuf = nbuf;                   /* old block was freed */
+            nbuf2 = (nbuf == NULL)? NULL:
+                (uint8 *) realloc (uptr->filebuf2, RY_SIZE);
+            if (nbuf2 == NULL) {                        /* no memory? */
+                ry_done (0, 0110);                      /* done, error */
+                return SCPE_MEM;
+                }
+            uptr->filebuf2 = nbuf2;
+            memset (nbuf2 + uptr->capac, 0, RY_SIZE - uptr->capac);
+            uptr->capac = RY_SIZE;
+            fbuf = (int8 *) nbuf;
+            }
         for (i = 0; i < (int32) uptr->capac; i++)
             fbuf[i] = 0;
         uptr->hwmark = (uint32) uptr->capac;
