@@ -1084,6 +1084,8 @@ dtc_boot(int32 unit_num, DEVICE * dptr)
     while (wc != 0777777) {
         wc = (wc + 1) & RMASK;
         addr = (addr + 1) & RMASK;
+        if ((off + 2) > (int)uptr->capac)       /* Ran off end of tape image */
+            return SCPE_FMT;
         word = ((uint64)fbuf[off++]) << 18;
         word |= (uint64)fbuf[off++];
         if (addr < 020)
@@ -1180,7 +1182,7 @@ dtc_attach (UNIT *uptr, CONST char *cptr)
         }
     }
     uptr->capac = DTU_CAPAC (uptr);                         /* set capacity */
-    uptr->filebuf = calloc (uptr->capac, sizeof (uint32));
+    uptr->filebuf = calloc (D18_CAPAC, sizeof (uint32));    /* service indexes 18b layout */
     if (uptr->filebuf == NULL) {                            /* can't alloc? */
         detach_unit (uptr);
         return SCPE_MEM;
