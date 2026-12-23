@@ -2431,8 +2431,17 @@ switch (GET_OP(inst))
             xr = GET_XR (indrct);
             if (xr)
                 ea = (ea + ((a10) XR (xr, MM_EA))) & AMASK;
-            if (TST_IND (indrct))
-                indrct = Read (ea, MM_EA);
+            if (TST_IND (indrct)) {
+                if (ea < AC_NUM)
+                    indrct = AC (ea);
+                else {
+                    a10 pa = conmap (ea, PTF_CON, 0);   /* console-safe mapping */
+
+                    if (MEM_ADDR_NXM (pa))
+                        return FALSE;
+                    indrct = M[pa] & DMASK;
+                    }
+                }
             else break;
             }
         if (i >= ind_max)
