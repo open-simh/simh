@@ -683,6 +683,8 @@ t_stat load_exe (FILE *fileref, int ftype)
         case EXE_DIR:                                   /* directory */
             if (ndir != 0)                              /* got one */
                 return SCPE_FMT;
+            if ((bsz > DIRSIZ) || (bsz & 1))            /* too big or odd? */
+                return SCPE_FMT;
             for (i = 0; i < bsz; i++) {
                  if (get_word(fileref, &dirbuf[i], ftype))
                      return SCPE_FMT;
