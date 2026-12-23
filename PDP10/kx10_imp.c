@@ -1431,6 +1431,11 @@ imp_packet_in(struct imp_device *imp)
        if (ip_hdr->ip_dst == imp_data.ip || ip_hdr->ip_dst == 0) {
            /* Add mac address since we will probably need it later */
            imp_arp_update(imp, ip_hdr->ip_src, hdr->src, 0);
+           /* Length of the IP datagram, drop it if it will not fit */
+           pad = 12 + (imp->padding / 8);
+           n = (int)read_buffer.len - (int)sizeof(struct imp_eth_hdr);
+           if (n <= 0 || pad + n > (int)sizeof(imp->rbuffer))
+               return;
            /* Clear beginning of message */
            memset(&imp->rbuffer[0], 0, 256);
            imp->rbuffer[0] = 0xf;
@@ -1451,8 +1456,6 @@ imp_packet_in(struct imp_device *imp)
 #endif
 
            /* Copy message over */
-           pad = 12 + (imp->padding / 8);
-           n = read_buffer.len;
            memcpy(&imp->rbuffer[pad], ip_hdr ,n);
            ip_hdr = (struct ip *)(&imp->rbuffer[pad]);
             /* Re-point IP header to copy packet */
@@ -1511,6 +1514,11 @@ imp_packet_in(struct imp_device *imp)
                         struct udp_hdr     udp_hdr;
                        if (l > 1500)
                            l = 1500;
+                       /* Keep the scan and rewrite inside rbuffer */
+                       if (l > (int)sizeof(imp->rbuffer) -
+                                  (int)(sizeof(struct imp_eth_hdr) + hl + thl))
+                           l = (int)sizeof(imp->rbuffer) -
+                                  (int)(sizeof(struct imp_eth_hdr) + hl + thl);
                        /* Count out 4 commas */
                        for (i = nlen = 0; i < l && nlen < 4; i++) {
                           if (tcp_payload[i] == ',')
@@ -1519,6 +1527,9 @@ imp_packet_in(struct imp_device *imp)
                        nlen = sprintf(port_buffer, "PORT %d,%d,%d,%d,",
                             (nip >> 24) & 0xFF, (nip >> 16) & 0xFF,
                             (nip >> 8) & 0xFF, nip & 0xff);
+                       /* Rewritten command must fit in port_buffer */
+                       if (nlen + (l - i) >= (int)sizeof(port_buffer))
+                           goto ftp_port_done;
                        /* Copy over rest of string */
                        while(i < l) {
                            port_buffer[nlen++] = tcp_payload[i++];
@@ -1561,6 +1572,8 @@ imp_packet_in(struct imp_device *imp)
                        ip_hdr->ip_sum = 0;
                        ip_checksum((uint8 *)(&ip_hdr->ip_sum), (uint8 *)ip_hdr, 20);
                    }
+ftp_port_done:
+                   ;
                /* Check if UDP */
                } else if (ip_hdr->ip_p == UDP_PROTO) {
                     struct udp *udp_hdr = (struct udp *)payload;
