@@ -2911,14 +2911,17 @@ if (dmc_is_dmc(controller)) {
                     BUFFER *buffer = dmc_buffer_queue_add(controller->xmt_queue, addr, count, TransmitData);
                     int n;
 
-                    /* construct buffer - leaving room for DDCMP header and CRCs */
-                    buffer->transfer_buffer = (uint8 *)realloc (buffer->transfer_buffer, buffer->count + DDCMP_HEADER_SIZE + DDCMP_CRC_SIZE);
-                    memset (buffer->transfer_buffer, 0, DDCMP_HEADER_SIZE);
-                    n = Map_ReadB (buffer->address, buffer->count, buffer->transfer_buffer + DDCMP_HEADER_SIZE);
-                    if (n > 0) {
-                        sim_debug(DBG_WRN, controller->device, "%s%d: DMA error\n", controller->device->name, controller->index);
+                    /* no free buffer: the command is dropped, as for RBACC */
+                    if (buffer) {
+                        /* construct buffer - leaving room for DDCMP header and CRCs */
+                        buffer->transfer_buffer = (uint8 *)realloc (buffer->transfer_buffer, buffer->count + DDCMP_HEADER_SIZE + DDCMP_CRC_SIZE);
+                        memset (buffer->transfer_buffer, 0, DDCMP_HEADER_SIZE);
+                        n = Map_ReadB (buffer->address, buffer->count, buffer->transfer_buffer + DDCMP_HEADER_SIZE);
+                        if (n > 0) {
+                            sim_debug(DBG_WRN, controller->device, "%s%d: DMA error\n", controller->device->name, controller->index);
+                            }
+                        buffer->count += DDCMP_HEADER_SIZE + DDCMP_CRC_SIZE;
                         }
-                    buffer->count += DDCMP_HEADER_SIZE + DDCMP_CRC_SIZE;
                     controller->transmit_buffer_input_transfers_completed++;
                     }
                 if (controller->state != Running) {
@@ -3100,6 +3103,8 @@ void ddcmp_SendStrt               (CTLR *controller)
 {
 BUFFER *buffer = dmc_buffer_allocate(controller);
 
+if (!buffer)                                             /* no free buffer? */
+    return;
 buffer->transfer_buffer = (uint8 *)malloc (DDCMP_HEADER_SIZE);
 buffer->count = DDCMP_HEADER_SIZE;
 ddcmp_build_start_packet (buffer->transfer_buffer);
@@ -3110,6 +3115,8 @@ void ddcmp_SendStack              (CTLR *controller)
 {
 BUFFER *buffer = dmc_buffer_allocate(controller);
 
+if (!buffer)                                             /* no free buffer? */
+    return;
 buffer->transfer_buffer = (uint8 *)malloc (DDCMP_HEADER_SIZE);
 buffer->count = DDCMP_HEADER_SIZE;
 ddcmp_build_start_ack_packet (buffer->transfer_buffer);
@@ -3120,6 +3127,8 @@ void ddcmp_SendAck                (CTLR *controller)
 {
 BUFFER *buffer = dmc_buffer_allocate(controller);
 
+if (!buffer)                                             /* no free buffer? */
+    return;
 buffer->transfer_buffer = (uint8 *)malloc (DDCMP_HEADER_SIZE);
 buffer->count = DDCMP_HEADER_SIZE;
 ddcmp_build_ack_packet (buffer->transfer_buffer, controller->link.R, DDCMP_FLAG_SELECT);
@@ -3130,6 +3139,8 @@ void ddcmp_SendNak                (CTLR *controller)
 {
 BUFFER *buffer = dmc_buffer_allocate(controller);
 
+if (!buffer)                                             /* no free buffer? */
+    return;
 buffer->transfer_buffer = (uint8 *)malloc (DDCMP_HEADER_SIZE);
 buffer->count = DDCMP_HEADER_SIZE;
 ddcmp_build_nak_packet (buffer->transfer_buffer, controller->link.nak_reason, controller->link.R, DDCMP_FLAG_SELECT);
@@ -3140,6 +3151,8 @@ void ddcmp_SendRep                (CTLR *controller)
 {
 BUFFER *buffer = dmc_buffer_allocate(controller);
 
+if (!buffer)                                             /* no free buffer? */
+    return;
 buffer->transfer_buffer = (uint8 *)malloc (DDCMP_HEADER_SIZE);
 buffer->count = DDCMP_HEADER_SIZE;
 ddcmp_build_rep_packet (buffer->transfer_buffer, controller->link.N, DDCMP_FLAG_SELECT);
