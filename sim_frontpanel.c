@@ -2635,7 +2635,7 @@ char stackbuf[1024];
 int bufsize = sizeof(stackbuf);
 char *buf = stackbuf;
 int len, status_echo_len = 0, sent_len;
-int post_fix_len = completion_status ? 7 + sizeof (command_done_echo) + sizeof (command_status) : 1;
+int post_fix_len = completion_status ? 7 + (int)strlen (command_done_echo) + (int)strlen (command_status) : 1;
 int ret;
 
 if (completion_status && completion_string)         /* one or the other, but */
