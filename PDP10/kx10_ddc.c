@@ -270,6 +270,7 @@ t_stat ddc_svc (UNIT *uptr)
        ddc_cmdptr &= 0xf;
        if (ddc_cmdptr != ddc_putptr)
            sim_activate(uptr, 100);
+       return SCPE_OK;
    }
 
    if (uptr->POS == 0) {

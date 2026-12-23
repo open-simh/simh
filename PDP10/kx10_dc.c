@@ -220,7 +220,9 @@ t_stat dc_devio(uint32 dev, uint64 *data) {
              ln -= dc_modem;
              sim_debug(DEBUG_DETAIL, &dc_dev, "DC line modem %d %03o\n",
                    ln, (uint32)(*data & 0777));
-             if ((*data & OFF_HOOK) == 0) {
+             if (ln >= DC10_MLINES) {
+                /* Modem line beyond the line tables, nothing to update */
+             } else if ((*data & OFF_HOOK) == 0) {
                 uint32 mask = ~(1 << ln);
                 rx_rdy &= mask;
                 tx_enable &= mask;
@@ -268,13 +270,15 @@ t_stat dc_devio(uint32 dev, uint64 *data) {
          if (ln >= dc_modem) {
              dc_l_status &= ~(1LL << ln);
              ln = ln - dc_modem;
-             lp = &dc_ldsc[ln];
-             if (dc_enable & (1 << ln))
-                *data |= FLAG|OFF_HOOK;
-             if (rx_conn & (1 << ln) && lp->conn)
-                *data |= FLAG|CTS;
-             if (dc_ring & (1 << ln))
-                *data |= FLAG|RES_DET;
+             if (ln < DC10_MLINES) {
+                 lp = &dc_ldsc[ln];
+                 if (dc_enable & (1 << ln))
+                    *data |= FLAG|OFF_HOOK;
+                 if (rx_conn & (1 << ln) && lp->conn)
+                    *data |= FLAG|CTS;
+                 if (dc_ring & (1 << ln))
+                    *data |= FLAG|RES_DET;
+             }
          } else if (ln < dc_desc.lines) {
              /* Nothing happens if no recieve data, which is transmit ready */
              lp = &dc_ldsc[ln];

@@ -278,9 +278,11 @@ dsk_svc (UNIT *uptr)
            if (sec > DSK_SECS)
               sec -= DSK_SECS;
            da = (sec + (cyl * DSK_SECS)) * DSK_WDS;
-           (void)sim_fseek(uptr->fileref, da * sizeof(uint64), SEEK_SET);
-           (void)sim_fwrite (&dsk_buf[0], sizeof(uint64),
-                        DSK_WDS, uptr->fileref);
+           if (uptr->flags & UNIT_ATT) {       /* Unattached has no file */
+               (void)sim_fseek(uptr->fileref, da * sizeof(uint64), SEEK_SET);
+               (void)sim_fwrite (&dsk_buf[0], sizeof(uint64),
+                            DSK_WDS, uptr->fileref);
+           }
            sim_debug(DEBUG_DETAIL, dptr, "DSK %d Write %d %d\n", ctlr, da, cyl);
        }
        uptr->DATAPTR = 0;
@@ -336,9 +338,12 @@ dsk_svc (UNIT *uptr)
            if (sec > DSK_SECS)
               sec -= DSK_SECS;
            da = (sec + (cyl * DSK_SECS)) * DSK_WDS;
-           (void)sim_fseek(uptr->fileref, da * sizeof(uint64), SEEK_SET);
-           wc = sim_fread (&dsk_buf[0], sizeof(uint64),
-                        DSK_WDS, uptr->fileref);
+           wc = 0;
+           if (uptr->flags & UNIT_ATT) {       /* Unattached reads as zeros */
+               (void)sim_fseek(uptr->fileref, da * sizeof(uint64), SEEK_SET);
+               wc = sim_fread (&dsk_buf[0], sizeof(uint64),
+                            DSK_WDS, uptr->fileref);
+           }
            sim_debug(DEBUG_DETAIL, dptr, "DSK %d Read %d %d\n", ctlr, da, cyl);
            for (; wc < DSK_WDS; wc++)
                 dsk_buf[wc] = 0;

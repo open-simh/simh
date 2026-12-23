@@ -339,6 +339,8 @@ do {
     case EXE_DIR:                                       /* directory */
         if (ndir != 0)                                  /* got one */
             return SCPE_FMT;
+        if ((bsz > DIRSIZ) || (bsz & 1))                /* too big or odd? */
+            return SCPE_FMT;
         ndir = fxread (dirbuf, sizeof (d10), bsz, fileref);
         if (ndir < bsz)                                 /* error */
             return SCPE_FMT;

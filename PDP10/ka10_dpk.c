@@ -259,6 +259,9 @@ static void dpk_output (int port, TMLN *lp)
 {
     uint64 count;
     int ch;
+    /* Keep the buffer word indexes inside M[] */
+    uint32 a = (dpk_base + 2*port) & (MAXMEMSIZE - 1);
+    uint32 b = (dpk_base + 2*port + 1) & (MAXMEMSIZE - 1);
 
     if ((dpk_port[port] & PORT_OUTPUT) == 0)
         return;
@@ -266,7 +269,7 @@ static void dpk_output (int port, TMLN *lp)
     if (tmxr_txdone_ln (lp) == 0)
         return;
 
-    if (M[dpk_base + 2*port] == 0777777777777LL) {
+    if (M[a] == 0777777777777LL) {
         dpk_port[port] &= ~PORT_OUTPUT;
         dpk_status |= DPK_ODONE;
         dpk_port_done |= 1 << port;
@@ -275,12 +278,12 @@ static void dpk_output (int port, TMLN *lp)
         return;
     }
 
-    ch = ildb (&M[dpk_base + 2*port + 1]);
+    ch = ildb (&M[b]);
     ch = sim_tt_outcvt(ch & 0377, TT_GET_MODE (dpk_unit[0].flags));
     tmxr_putc_ln (lp, ch);
             
-    count = M[dpk_base + 2*port] - 1;
-    M[dpk_base + 2*port] = count & 0777777777777LL;
+    count = M[a] - 1;
+    M[a] = count & 0777777777777LL;
 }
 
 static t_stat dpk_input_svc (UNIT *uptr)

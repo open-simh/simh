@@ -255,6 +255,8 @@ dd_pixel (int x, int y, uint8 pixel)
       return;
     if (y >= DD_HEIGHT)
       return;
+    if (dd_unit.CHANNEL >= DD_CHANNELS)
+      return;
     pixel &= 1;
     if (!(dd_function_code & FC_DARK))
         pixel ^= 1;
@@ -447,7 +449,8 @@ dd_command (uint32 command, uint8 data)
         dd_unit.CHANNEL = data & 077;
         sim_debug(DEBUG_CMD, &dd_dev, "COMMAND: channel select %d\n",
                   dd_unit.CHANNEL);
-        if ((dd_function_code & (FC_GRAPHICS|FC_ERASE)) == (FC_GRAPHICS|FC_ERASE)) {
+        if (dd_unit.CHANNEL < DD_CHANNELS &&
+            (dd_function_code & (FC_GRAPHICS|FC_ERASE)) == (FC_GRAPHICS|FC_ERASE)) {
             sim_debug(DEBUG_CMD, &dd_dev, "COMMAND: erase channel %d\n",
                       dd_unit.CHANNEL);
             dd_changed[dd_unit.CHANNEL] = 1;

@@ -856,6 +856,8 @@ void dte_primary(UNIT *uptr) {
     int      cnt;
     struct   _dte_queue *in;
     uint16   data1, *dp;
+    uint16   w;
+    int      skipped;
 
     if ((uptr->STATUS & DTE_11DB) == 0)
         return;
@@ -910,19 +912,30 @@ error:
         in->dcnt = (uint16)(iword & 0177777);
         /* Read in data */
         dp = &in->data[0];
+        skipped = 0;
         for (cnt = in->dcnt; cnt > 0; cnt --) {
             /* Read in data */
-            s = Mem_read_byte(0, dp, 0);
+            s = Mem_read_byte(0, &w, 0);
             if (s == 0)
                goto error;
             in->sz = s;
             sim_debug(DEBUG_DATA, &dte_dev,
                    "DTE: Read Idata: %06o %03o %03o %06o cnt=%o\n",
-                    *dp, *dp >> 8, *dp & 0377,
-                    ((*dp & 0377) << 8) | ((*dp >> 8) & 0377), cnt);
-            dp++;
+                    w, w >> 8, w & 0377,
+                    ((w & 0377) << 8) | ((w >> 8) & 0377), cnt);
+            /* Keep reading so the guest pointer moves, but store only
+               what fits in the packet buffer */
+            if (dp < &in->data[sizeof(in->data) / sizeof(in->data[0])])
+               *dp++ = w;
+            else
+               skipped = 1;
             if (s <= 8)
                cnt--;
+        }
+        /* Count only what was stored */
+        if (skipped) {
+            cnt = (int)(dp - &in->data[0]);
+            in->dcnt = (uint16)((in->sz <= 8) ? cnt * 2 : cnt);
         }
         uptr->STATUS &= ~DTE_IND;
         dte_in_ptr = (dte_in_ptr + 1) & 0xf;
@@ -954,12 +967,16 @@ error:
         dp = &in->data[0];
         for (; cnt > 0; cnt -=2) {
             /* Read in data */
-            if (!Mem_read_byte(0, dp, 0))
+            if (!Mem_read_byte(0, &w, 0))
                goto error;
             sim_debug(DEBUG_DATA, &dte_dev, "DTE: Read data: %06o %03o %03o\n",
-                          *dp, *dp >> 8, *dp & 0377);
-            dp++;
-            in->dcnt += 2;
+                          w, w >> 8, w & 0377);
+            /* Keep reading so the guest pointer moves, but store only
+               what fits in the packet buffer */
+            if (dp < &in->data[sizeof(in->data) / sizeof(in->data[0])]) {
+               *dp++ = w;
+               in->dcnt += 2;
+            }
         }
         if (in->func & PRI_IND_FLG) {
             uptr->STATUS |= DTE_IND;
@@ -1161,7 +1178,7 @@ cty:
                                inci(&cty_out);
                            }
 #if (NUM_DEVS_TTY > 0)
-                           for(ln = 0; ln <= tty_desc.lines; ln++) {
+                           for(ln = 0; ln < tty_desc.lines; ln++) {
                                otty = &tty_out[ln];
                                if (!(full(otty))) {
                                    otty->buff[otty->in_ptr] = ch;
@@ -1283,11 +1300,15 @@ cty:
                if (dev == PRI_EMLPT) {
                    int ln = lp20_unit.LPCNT;
                    while (cmd->dptr < cmd->dcnt) {
-                        uint16 d = cmd->data[cmd->dptr++];
-                        if (d == (0357 << 8))
-                            lp20_vfu[ln++] = 010000; /* Signal end of page */
-                        else
-                            lp20_vfu[ln++] = ((d >> 8) & 077)|((d <<6) & 07700);
+                        if (ln < 256) {         /* Ignore entries past the VFU */
+                            uint16 d = cmd->data[cmd->dptr];
+                            if (d == (0357 << 8))
+                                lp20_vfu[ln] = 010000; /* Signal end of page */
+                            else
+                                lp20_vfu[ln] = ((d >> 8) & 077)|((d <<6) & 07700);
+                        }
+                        cmd->dptr++;
+                        ln++;
                    }
                    lp20_unit.LPCNT = ln;
                    for (ln = 0; ln < 256; ln++)
@@ -1327,9 +1348,10 @@ cty:
 
                   sim_debug(DEBUG_DETAIL, &dte_dev, "Flush out %d %o\n",
                                       ln, cmd->data[0]);
-                  if (ln == (NUM_DLS - PRI_CTYDV))
+                  if (ln == (NUM_DLS - PRI_CTYDV) ||
+                          cmd->data[0] == PRI_CTYDV)
                       cty_out.in_ptr = cty_out.out_ptr = 0;
-                  else
+                  else if (ln >= 0 && ln < NUM_LINES_TTY)
                       tty_out[ln].in_ptr = tty_out[ln].out_ptr = 0;
                   data1[0] = (ln + NUM_DLS) | (PRI_EMDLS << 8);
                   if (dte_queue(PRI_EMLBE, PRI_EMDLS, 1, data1) == 0)
@@ -1353,7 +1375,7 @@ cty:
 #if (NUM_DEVS_TTY > 0)
                if (dev == PRI_EMDLS) {
                   int   ln = cmd->sdev - NUM_DLS;
-                  if (ln >= 0) {
+                  if (ln >= 0 && ln < tty_desc.lines) {
                       TMLN  *lp = &tty_ldsc[ln];
                       tmxr_linemsg (lp, "\r\nLine Hangup\r\n");
                       tmxr_reset_ln(lp);
@@ -1365,7 +1387,7 @@ cty:
         case PRI_EMXOF:            /* XOFF line */
                if (dev == PRI_EMDLS) {
                   int   ln = cmd->sdev - NUM_DLS;
-                  if (ln >= 0) {
+                  if (ln >= 0 && ln < tty_desc.lines) {
                       tty_ldsc[ln].rcve = 0;
                   }
                }
@@ -1374,7 +1396,7 @@ cty:
         case PRI_EMXON:            /* XON line */
                if (dev == PRI_EMDLS) {
                   int   ln = cmd->sdev - NUM_DLS;
-                  if (ln >= 0) {
+                  if (ln >= 0 && ln < tty_desc.lines) {
                       tty_ldsc[ln].rcve = 1;
                   }
                }
@@ -1561,6 +1583,8 @@ dte_input()
                word = (uint64)ch;
 #if (NUM_DEVS_TTY > 0)
            } else {
+               if (uptr->CNT < 0 || uptr->CNT >= tty_desc.lines)
+                   uptr->CNT = 0;
                ln = uptr->CNT;
                while ((word & SMASK) != 0) {
                    if (not_empty(&tty_in[ln])) {
@@ -2018,6 +2042,8 @@ lp20_output(UNIT *uptr, char c) {
        return;
     if (uptr->COL == 132)
         lp20_printline(uptr, 1);
+    if (uptr->COL >= (int32)sizeof(lp20_buffer) - 10)    /* Buffer nearly full */
+        lp20_printline(uptr, 0);
     if ((uptr->flags & UNIT_UC) && (c & 0140) == 0140)
         c &= 0137;
     else if (c >= 040 && c < 0177) { /* If printable */

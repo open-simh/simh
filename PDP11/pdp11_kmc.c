@@ -1988,6 +1988,11 @@ void kmc_rxBufferIn(dupstate *d, int32 ba, uint16 sel6v) {
 
     /* Add new buffer to available for RX queue */
 
+    if (d->rxavail >= MAXQUEUE) {               /* RX queue is full */
+        sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: Too many receive buffers from host\n", k, d->line);
+        kmc_halt (k, HALT_RCVOVF);
+        return;
+    }
     if ((qe = (BDL *)remqueue (d->bdqh.next, &d->bdavail)) == NULL) {
         sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: Too many receive buffers from  hostd\n", k, d->line);
         kmc_halt (k, HALT_RCVOVF);
@@ -2104,6 +2109,11 @@ void kmc_txBufferIn(dupstate *d, int32 ba, uint16 sel6v) {
         }
     }
     
+    if (d->txavail >= MAXQUEUE) {               /* TX queue is full */
+        sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: Too many transmit buffers from host\n", k, d->line);
+        kmc_halt (k, HALT_XMTOVF);
+        return;
+    }
     if (!(qe = (BDL *)remqueue (d->bdqh.next, &d->bdavail))) {
         sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: Too many transmit buffers from host\n", k, d->line);
         kmc_halt (k, HALT_XMTOVF);
@@ -2226,9 +2236,12 @@ static t_bool kmc_txNewBd(dupstate *d) {
 static t_bool kmc_txAppendBuffer(dupstate *d) {
     int32 k = d->kmc;
     uint16 rem;
+    size_t need = d->txmlen + d->tx.bd[1];
 
-    if (!d->txmsg || (d->txmsize < d->txmlen+d->tx.bd[1])) {
-        d->txmsize = d->txmlen+d->tx.bd[1];
+    if (need < 8)                               /* Never allocate a zero-size message buffer */
+        need = 8;
+    if (!d->txmsg || (d->txmsize < need)) {
+        d->txmsize = need;
         d->txmsg = (uint8 *)realloc(d->txmsg, d->txmsize);
         ASSURE (d->txmsg);
     }
@@ -2872,7 +2885,7 @@ static t_stat kmc_setLineSpeed (UNIT *txup, int32 val, CONST char *cptr, void *d
     cptr = get_glyph (cptr, gbuf, '=');         /* get next glyph */
     if (*cptr == 0)                             /* should be speed */
         return SCPE_2FARG;
-    dupidx = (int32) get_uint (gbuf, 10, DUP_LINES, &r); /* Parse dup # */
+    dupidx = (int32) get_uint (gbuf, 10, DUP_LINES - 1, &r); /* Parse dup # */
     if ((r != SCPE_OK) || (dupidx < 0))         /* error? */
         return SCPE_ARG;
 

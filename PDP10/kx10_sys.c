@@ -326,7 +326,9 @@ t_stat load_dmp (FILE *fileref)
              addr = 0400000;
              high = 0;
           }
-          M[addr++] = data;
+          if (addr >= MAXMEMSIZE)
+             return SCPE_NXM;
+          M[addr++] = data & FMASK;
       }
    }
    return SCPE_OK;
@@ -450,6 +452,8 @@ t_stat load_sblk (FILE *fileref)
         while (count != 0) {
             if (get_evac (fileref, &word))
                 return SCPE_FMT;
+            if ((t_addr)addr >= MAXMEMSIZE)
+                return SCPE_NXM;
             M[addr++] = word;
             check = (check << 1) + (check >> 35) + word;
             check &= FMASK;
@@ -683,6 +687,8 @@ t_stat load_exe (FILE *fileref, int ftype)
         case EXE_DIR:                                   /* directory */
             if (ndir != 0)                              /* got one */
                 return SCPE_FMT;
+            if ((bsz > DIRSIZ) || (bsz & 1))            /* too big or odd? */
+                return SCPE_FMT;
             for (i = 0; i < bsz; i++) {
                  if (get_word(fileref, &dirbuf[i], ftype))
                      return SCPE_FMT;
@@ -735,7 +741,7 @@ t_stat load_exe (FILE *fileref, int ftype)
                 ma = mpage;
             }
             for (k = 0; k < PAG_SIZE; k++, ma++) {      /* copy buf to mem */
-                if (ma > MEMSIZE)
+                if (ma >= MEMSIZE)
                     return SCPE_NXM;
                 M[ma] = fpage? (pagbuf[k] & FMASK): 0;
             }                                           /* end copy */
@@ -802,9 +808,9 @@ t_stat load_exb (FILE *fileref, int ftype)
         addr |= byt << 16;
         if (get_exb_byte(fileref, &byt, ftype))
             return SCPE_FMT;
-        addr |= byt << 24;
+        addr |= (t_addr)byt << 24;
         /* Empty record gives start address */
-        if (addr > MEMSIZE)
+        if (addr >= MEMSIZE)
             return SCPE_FMT;
         if (wc == 0) {
             PC = addr;
@@ -821,7 +827,7 @@ t_stat load_exb (FILE *fileref, int ftype)
             case 2: word |= ((uint64)byt) << 16; break;
             case 3: word |= ((uint64)byt) << 24; break;
             case 4: word |= ((uint64)(byt & 017)) << 32;
-                    if (addr > MEMSIZE)
+                    if (addr >= MEMSIZE)
                         return SCPE_FMT;
                     M[addr++] = word;
                     pos = -1;

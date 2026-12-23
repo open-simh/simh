@@ -703,6 +703,8 @@ mtc_srv(UNIT * uptr)
                     else
                          ch = (hold_reg >> cc) & 0xff;
                 }
+                if (uptr->BPOS >= BUFFSIZE)
+                    break;
                 mtc_buffer[uptr->BPOS] = ch;
                 uptr->BPOS++;
                 uptr->hwmark = uptr->BPOS;

@@ -728,8 +728,10 @@ if (uptr->DSTATE & DTC_MOT) {
                 break;
            case FNC_RALL:
            case FNC_READ:
-                data = ((uint64)fbuf[off]) << 18;
-                data |= ((uint64)fbuf[off+1]);
+                if ((off + 1) < (int)uptr->capac) {     /* Inside buffer? */
+                    data = ((uint64)fbuf[off]) << 18;
+                    data |= ((uint64)fbuf[off+1]);
+                }
                 if ((dtsb & DTB_STOP) == 0)
                     dt_putword(&data);
                 break;
@@ -740,8 +742,10 @@ if (uptr->DSTATE & DTC_MOT) {
                     dt_getword(&data, (word != 0));
                 else
                     data = dtdb;
-                fbuf[off] = (data >> 18) & RMASK;
-                fbuf[off+1] = data & RMASK;
+                if ((off + 1) < (int)uptr->capac) {     /* Inside buffer? */
+                    fbuf[off] = (data >> 18) & RMASK;
+                    fbuf[off+1] = data & RMASK;
+                }
                 uptr->WRITTEN = 1;
                 uptr->hwmark = uptr->capac;
                 break;
@@ -752,7 +756,9 @@ if (uptr->DSTATE & DTC_MOT) {
            }
            sim_debug(DEBUG_DETAIL, &dt_dev,
                       "DTA %o rev data word %o:%o %012llo %d %06o %06o\n",
-                         u, blk, word, data, off, fbuf[off], fbuf[off+1]);
+                         u, blk, word, data, off,
+                         ((off + 1) < (int)uptr->capac) ? fbuf[off] : 0,
+                         ((off + 1) < (int)uptr->capac) ? fbuf[off+1] : 0);
            break;
 
       case DTC_RCHK:                           /* In reverse checksum */
@@ -949,8 +955,10 @@ if (uptr->DSTATE & DTC_MOT) {
                 break;
            case FNC_RALL:
            case FNC_READ:
-                data = ((uint64)fbuf[off]) << 18;
-                data |= (uint64)fbuf[off+1];
+                if ((off + 1) < (int)uptr->capac) {     /* Inside buffer? */
+                    data = ((uint64)fbuf[off]) << 18;
+                    data |= (uint64)fbuf[off+1];
+                }
                 if ((dtsb & DTB_STOP) == 0)
                     dt_putword(&data);
                 else
@@ -963,8 +971,10 @@ if (uptr->DSTATE & DTC_MOT) {
                     uptr->CMD &= 077077;
                     data = dtdb;
                 }
-                fbuf[off] = (data >> 18) & RMASK;
-                fbuf[off+1] = data & RMASK;
+                if ((off + 1) < (int)uptr->capac) {     /* Inside buffer? */
+                    fbuf[off] = (data >> 18) & RMASK;
+                    fbuf[off+1] = data & RMASK;
+                }
                 uptr->WRITTEN = 1;
                 uptr->hwmark = uptr->capac;
                 break;
@@ -979,7 +989,9 @@ if (uptr->DSTATE & DTC_MOT) {
                dtsb |= DTB_FIN;
            }
            sim_debug(DEBUG_DETAIL, &dt_dev, "DTA %o data word %o:%o %012llo %d %06o %06o\n",
-                      u, blk, word, data, off, fbuf[off], fbuf[off+1]);
+                      u, blk, word, data, off,
+                      ((off + 1) < (int)uptr->capac) ? fbuf[off] : 0,
+                      ((off + 1) < (int)uptr->capac) ? fbuf[off+1] : 0);
            break;
 
       case DTC_RCHK:                           /* In reverse checksum */

@@ -707,20 +707,27 @@ lp20_svc (UNIT *uptr)
             lp20_cs2 &= ~CS2_DVOF;
         } else if (lp20_buf == 0357) {               /* Stop DVU load */
             lp20_duvfa_state = 0;
-            lp20_vfu[lp20_index] = 010000;
-            if (lp20_odd || lp20_index < 12) {
+            if (lp20_index >= 256) {                 /* VFU overflow */
                 lp20_cs1 &= ~CS1_DVON;
             } else {
-                lp20_cs1 |= CS1_DVON;
+                lp20_vfu[lp20_index] = 010000;
+                if (lp20_odd || lp20_index < 12) {
+                    lp20_cs1 &= ~CS1_DVON;
+                } else {
+                    lp20_cs1 |= CS1_DVON;
+                }
             }
         } else if (lp20_duvfa_state) {
            if (lp20_odd) {
-             lp20_vfu[lp20_index] = (lp20_vfu[lp20_index] & 077) | ((lp20_buf & 077) << 6);
-             sim_debug(DEBUG_DETAIL, &lp20_dev,
+             if (lp20_index < 256) {
+                 lp20_vfu[lp20_index] = (lp20_vfu[lp20_index] & 077) | ((lp20_buf & 077) << 6);
+                 sim_debug(DEBUG_DETAIL, &lp20_dev,
                                  "LP load DFU %d %04x\n", lp20_index, lp20_vfu[lp20_index]);
+             }
              lp20_index++;
            } else {
-             lp20_vfu[lp20_index] = (lp20_vfu[lp20_index] & 0007700) | (lp20_buf & 077);
+             if (lp20_index < 256)
+                 lp20_vfu[lp20_index] = (lp20_vfu[lp20_index] & 0007700) | (lp20_buf & 077);
            }
            lp20_odd = !lp20_odd;
         }
@@ -728,10 +735,10 @@ lp20_svc (UNIT *uptr)
 
     case FNC_RAM:
         if (lp20_odd) {
-          lp20_ram[lp20_index] = (lp20_ram[lp20_index] & 0377) | ((lp20_buf & 017) << 8);
+          lp20_ram[lp20_index & 0377] = (lp20_ram[lp20_index & 0377] & 0377) | ((lp20_buf & 017) << 8);
           lp20_index++;
         } else {
-          lp20_ram[lp20_index] = (lp20_ram[lp20_index] & 07400) | (lp20_buf & 0377);
+          lp20_ram[lp20_index & 0377] = (lp20_ram[lp20_index & 0377] & 07400) | (lp20_buf & 0377);
         }
         lp20_odd = !lp20_odd;
         break;

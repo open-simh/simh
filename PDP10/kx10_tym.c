@@ -199,6 +199,8 @@ static uint64 word(int pointer, int base)
 static void next(int pointer, int size)
 {
     uint64 modulo = M[tym_base + size] >> 4;
+    if (modulo == 0)
+        return;
     M[tym_base + pointer] = (M[tym_base + pointer] + 1) % modulo;
 }
 
@@ -214,6 +216,8 @@ static uint64 room (int h, int t, int s)
     uint64 head = M[tym_base + h];
     uint64 tail = M[tym_base + t];
     uint64 size = M[tym_base + s] >> 4;
+    if (size == 0)
+        return 0;
     return size - (head - tail) % size;
 }
 
@@ -343,6 +347,8 @@ static void recv_gob(int port, int subtype, int data)
 static void recv_zap(int port, int subtype, int data)
 {
     sim_debug(DEBUG_CMD, &tym_dev, "Zap circuit, port %d\n", port);
+    if (port >= MAX_LINES)
+        return;
     tmxr_reset_ln (&tym_ldsc[port]);
     tym_ldsc[port].rcve = 0;
     tym_ldsc[port].xmte = 0;
@@ -532,8 +538,10 @@ static void output_data(int port, int n)
             data <<= 8;
             sim_debug(DEBUG_DATA, &tym_dev,
                       "Host: send port %d %03o '%c'.\n", port, c, c);
-            tmxr_putc_ln(&tym_ldsc[port], c);
-            tmxr_poll_tx(&tym_desc);
+            if (port < MAX_LINES) {
+                tmxr_putc_ln(&tym_ldsc[port], c);
+                tmxr_poll_tx(&tym_desc);
+            }
         }
         i = 0;
         next(OBP, OSIZ);
@@ -543,6 +551,8 @@ static void output_data(int port, int n)
 static void tym_output(void)
 {
     int type, port, subtype, data;
+    if ((M[tym_base + OSIZ] >> 4) == 0)         /* Empty ring size, nothing to do */
+        return;
     while (M[tym_base + OBP] != M[tym_base + OHP]) {
         sim_debug(DEBUG_DETAIL, &tym_dev, "Output from host: %llu %012llo\n",
                    M[tym_base + OBP], word(OBP, ORNG));
@@ -553,11 +563,13 @@ static void tym_output(void)
         sim_debug(DEBUG_DETAIL, &tym_dev,
                    "Type %03o, port %03o, subtype %03o, data %03o\n",
                    type, port, subtype, data);
-        if (type >= 1 && type <= 41) {
+        if (type >= 1 && type < (int)(sizeof output / sizeof output[0])) {
             output[type] (port, subtype, data);
             next(OBP, OSIZ);
         } else if (type & 0200)
             output_data(port, type & 0177);
+        else
+            next(OBP, OSIZ);                    /* Unknown type, skip it */
     }
 }
 

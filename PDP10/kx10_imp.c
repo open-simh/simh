@@ -1010,6 +1010,18 @@ imp_devirq(uint32 dev, t_addr addr) {
 #endif
 #endif
 
+#if KS
+/* Store one output byte; the position is still advanced past the end of
+   sbuffer so end-of-message handling is unchanged, but nothing is stored
+   outside the buffer. imp_send_packet drops a message that is too long. */
+static void imp_sbuf_put(UNIT *uptr, uint32 val)
+{
+    if (((uint32)uptr->OPOS >> 3) < sizeof(imp_data.sbuffer))
+        imp_data.sbuffer[(uint32)uptr->OPOS >> 3] = val & 0377;
+    uptr->OPOS += 8;
+}
+#endif
+
 t_stat imp_srv(UNIT * uptr)
 {
 #if KS
@@ -1033,10 +1045,8 @@ t_stat imp_srv(UNIT * uptr)
                sim_debug(DEBUG_DETAIL, &imp_dev, "IMP out npr failed\n");
                return SCPE_OK;
            }
-           imp_data.sbuffer[uptr->OPOS >> 3] = (wd & 0377);
-           uptr->OPOS += 8;
-           imp_data.sbuffer[uptr->OPOS >> 3] = ((wd >> 8) & 0377);
-           uptr->OPOS += 8;
+           imp_sbuf_put(uptr, wd);
+           imp_sbuf_put(uptr, wd >> 8);
            sim_debug(DEBUG_DETAIL, &imp_dev, "IMP send %04x %07o %06o %06o\n",
                wd, pa, imp_owcnt, imp_ocsr);
            break;
@@ -1051,14 +1061,10 @@ t_stat imp_srv(UNIT * uptr)
                sim_debug(DEBUG_DETAIL, &imp_dev, "IMP out npr failed\n");
                return SCPE_OK;
            }
-           imp_data.sbuffer[uptr->OPOS >> 3] = (wd64 >> 28) & 0377;
-           uptr->OPOS += 8;
-           imp_data.sbuffer[uptr->OPOS >> 3] = (wd64 >> 20) & 0377;
-           uptr->OPOS += 8;
-           imp_data.sbuffer[uptr->OPOS >> 3] = (wd64 >> 12) & 0377;
-           uptr->OPOS += 8;
-           imp_data.sbuffer[uptr->OPOS >> 3] = (wd64 >> 4) & 0377;
-           uptr->OPOS += 8;
+           imp_sbuf_put(uptr, (uint32)(wd64 >> 28));
+           imp_sbuf_put(uptr, (uint32)(wd64 >> 20));
+           imp_sbuf_put(uptr, (uint32)(wd64 >> 12));
+           imp_sbuf_put(uptr, (uint32)(wd64 >> 4));
            imp_oba += 2;
            imp_owcnt++;
            sim_debug(DEBUG_DETAIL, &imp_dev, "IMP send %08llx %07o %06o %06o\n",
@@ -1180,8 +1186,10 @@ t_stat imp_srv(UNIT * uptr)
         if (imp_data.obits == 32)
            imp_data.obuf >>= 4;
         for (i = imp_data.obits - 1; i >= 0; i--) {
-            imp_data.sbuffer[uptr->OPOS>>3] |=
-                  ((imp_data.obuf >> i) & 1) << (7-(uptr->OPOS & 7));
+            /* Keep counting past the end of sbuffer, but do not store */
+            if (((uint32)uptr->OPOS >> 3) < sizeof(imp_data.sbuffer))
+                imp_data.sbuffer[(uint32)uptr->OPOS>>3] |=
+                      ((imp_data.obuf >> i) & 1) << (7-(uptr->OPOS & 7));
             uptr->OPOS++;
         }
         if (uptr->STATUS & IMPLHW) {
@@ -1431,6 +1439,11 @@ imp_packet_in(struct imp_device *imp)
        if (ip_hdr->ip_dst == imp_data.ip || ip_hdr->ip_dst == 0) {
            /* Add mac address since we will probably need it later */
            imp_arp_update(imp, ip_hdr->ip_src, hdr->src, 0);
+           /* Length of the IP datagram, drop it if it will not fit */
+           pad = 12 + (imp->padding / 8);
+           n = (int)read_buffer.len - (int)sizeof(struct imp_eth_hdr);
+           if (n <= 0 || pad + n > (int)sizeof(imp->rbuffer))
+               return;
            /* Clear beginning of message */
            memset(&imp->rbuffer[0], 0, 256);
            imp->rbuffer[0] = 0xf;
@@ -1451,8 +1464,6 @@ imp_packet_in(struct imp_device *imp)
 #endif
 
            /* Copy message over */
-           pad = 12 + (imp->padding / 8);
-           n = read_buffer.len;
            memcpy(&imp->rbuffer[pad], ip_hdr ,n);
            ip_hdr = (struct ip *)(&imp->rbuffer[pad]);
             /* Re-point IP header to copy packet */
@@ -1511,6 +1522,11 @@ imp_packet_in(struct imp_device *imp)
                         struct udp_hdr     udp_hdr;
                        if (l > 1500)
                            l = 1500;
+                       /* Keep the scan and rewrite inside rbuffer */
+                       if (l > (int)sizeof(imp->rbuffer) -
+                                  (int)(sizeof(struct imp_eth_hdr) + hl + thl))
+                           l = (int)sizeof(imp->rbuffer) -
+                                  (int)(sizeof(struct imp_eth_hdr) + hl + thl);
                        /* Count out 4 commas */
                        for (i = nlen = 0; i < l && nlen < 4; i++) {
                           if (tcp_payload[i] == ',')
@@ -1519,6 +1535,9 @@ imp_packet_in(struct imp_device *imp)
                        nlen = sprintf(port_buffer, "PORT %d,%d,%d,%d,",
                             (nip >> 24) & 0xFF, (nip >> 16) & 0xFF,
                             (nip >> 8) & 0xFF, nip & 0xff);
+                       /* Rewritten command must fit in port_buffer */
+                       if (nlen + (l - i) >= (int)sizeof(port_buffer))
+                           goto ftp_port_done;
                        /* Copy over rest of string */
                        while(i < l) {
                            port_buffer[nlen++] = tcp_payload[i++];
@@ -1561,6 +1580,8 @@ imp_packet_in(struct imp_device *imp)
                        ip_hdr->ip_sum = 0;
                        ip_checksum((uint8 *)(&ip_hdr->ip_sum), (uint8 *)ip_hdr, 20);
                    }
+ftp_port_done:
+                   ;
                /* Check if UDP */
                } else if (ip_hdr->ip_p == UDP_PROTO) {
                     struct udp *udp_hdr = (struct udp *)payload;
@@ -1656,6 +1677,12 @@ imp_send_packet (struct imp_device *imp, int len)
                   if (lk == 0233) {
                      i = 12 + (imp->padding / 8);
                      n = len - i;
+                     /* Need a whole IP header, and must fit in a frame */
+                     if (len > (int)sizeof(imp->sbuffer) ||
+                         n < (int)sizeof(struct ip) ||
+                         n > (int)(sizeof(write_buffer.msg) -
+                                   sizeof(struct imp_eth_hdr)))
+                         break;
                      memcpy(&write_buffer.msg[sizeof(struct imp_eth_hdr)],
                             &imp->sbuffer[i], n);
                      write_buffer.len = n+sizeof(struct imp_eth_hdr);
@@ -1756,10 +1783,15 @@ imp_packet_out(struct imp_device *imp, ETH_PACK *packet) {
            if (dport == 21 && strncmp((CONST char *)&tcp_payload[0], "PORT ", 5) == 0) {
                /* We need to translate the IP address to new port number. */
                int     l = ntohs(pkt->iphdr.ip_len) - thl - hl;
+               int     avail = (int)packet->len -
+                                (int)sizeof(struct imp_eth_hdr) - hl - thl;
                uint32  nip = ntohl(imp->ip);
                int     nlen;
                char    port_buffer[100];
                struct udp_hdr     udp_hdr;
+               /* Only look at the bytes actually present */
+               if (l > avail)
+                   l = avail;
                /* Count out 4 commas */
                for (i = nlen = 0; i < l && nlen < 4; i++) {
                   if (tcp_payload[i] == ',')
@@ -1768,6 +1800,9 @@ imp_packet_out(struct imp_device *imp, ETH_PACK *packet) {
                nlen = sprintf(port_buffer, "PORT %d,%d,%d,%d,",
                     (nip >> 24) & 0xFF, (nip >> 16) & 0xFF,
                     (nip >> 8) & 0xFF, nip&0xff);
+               /* Rewritten command must fit in port_buffer */
+               if (nlen + (l - i) >= (int)sizeof(port_buffer))
+                   goto ftp_port_done;
                /* Copy over rest of string */
                while(i < l) {
                    port_buffer[nlen++] = tcp_payload[i++];
@@ -1811,6 +1846,8 @@ imp_packet_out(struct imp_device *imp, ETH_PACK *packet) {
                ip_checksum((uint8 *)(&pkt->iphdr.ip_sum), (uint8 *)&pkt->iphdr, 20);
                packet->len = nlen + thl + hl +  sizeof(struct imp_eth_hdr);
            }
+ftp_port_done:
+           ;
        /* Check if UDP */
        } else if (pkt->iphdr.ip_p == UDP_PROTO) {
              struct udp *udp_hdr = (struct udp *)payload;
@@ -1835,7 +1872,9 @@ imp_packet_out(struct imp_device *imp, ETH_PACK *packet) {
 
     /* Try to send the packed */
     ipaddr = pkt->iphdr.ip_dst;
-    packet->len = sizeof(struct imp_eth_hdr) + ntohs(pkt->iphdr.ip_len);
+    /* Trust ip_len only to shorten the packet, never to extend it */
+    if (sizeof(struct imp_eth_hdr) + ntohs(pkt->iphdr.ip_len) < packet->len)
+        packet->len = sizeof(struct imp_eth_hdr) + ntohs(pkt->iphdr.ip_len);
     /* Enforce minimum packet size */
     while (packet->len < 60)
        packet->msg[packet->len++] = 0;
@@ -2477,6 +2516,7 @@ imp_do_dhcp_client(struct imp_device *imp, ETH_PACK *read_buffer)
     struct udp_hdr      udp_hdr;
     struct in_addr      in_addr;
     uint8               *opt;
+    uint8               *end;                    /* End of UDP data */
     uint16              sum;
     int                 len;
     in_addr_T           my_ip = 0;               /* Local IP address */
@@ -2497,7 +2537,14 @@ imp_do_dhcp_client(struct imp_device *imp, ETH_PACK *read_buffer)
        sim_printf("IP checksum error %x\r\n", sum);
        return;
     }
-    ip_checksum((uint8 *)(&sum), (uint8 *)(upkt), ntohs(upkt->len));
+    /* UDP length must cover the DHCP header and lie inside the frame */
+    len = ntohs(upkt->len);
+    if (hl < 20 ||
+        len < (int)(sizeof(struct udp) + offsetof(struct dhcp, options)) ||
+        (int)(sizeof(struct imp_eth_hdr) + hl + len) > (int)read_buffer->len)
+       return;
+    end = (uint8 *)upkt + len;
+    ip_checksum((uint8 *)(&sum), (uint8 *)(upkt), len);
     udp_hdr.ip_src = ip_hdr->ip_src;
     udp_hdr.ip_dst = ip_hdr->ip_dst;
     udp_hdr.zero = 0;
@@ -2520,7 +2567,10 @@ imp_do_dhcp_client(struct imp_device *imp, ETH_PACK *read_buffer)
     my_ip = dhcp->yiaddr;
 
     /* Scan and collect the options we care about */
-    while (*opt != DHCP_OPTION_END) {
+    while (opt < end && *opt != DHCP_OPTION_END) {
+        /* Option must have its length byte and data inside the packet */
+        if (*opt != DHCP_OPTION_PAD && (opt + 2 > end || opt + 2 + opt[1] > end))
+            break;
         switch(*opt++) {
         case DHCP_OPTION_PAD:
                               break;
@@ -2530,45 +2580,56 @@ imp_do_dhcp_client(struct imp_device *imp, ETH_PACK *read_buffer)
                               break;
         case DHCP_OPTION_SUBNET_MASK:
                               len = *opt++;
-                              memcpy(&my_mask, opt, 4);
+                              if (opt + 4 <= end)
+                                  memcpy(&my_mask, opt, 4);
                               opt += len;
                               break;
         case DHCP_OPTION_ROUTER:
                               len = *opt++;
-                              memcpy(&my_gw, opt, 4);
+                              if (opt + 4 <= end)
+                                  memcpy(&my_gw, opt, 4);
                               opt += len;
                               break;
         case DHCP_OPTION_REQUESTED_IP:
                               len = *opt++;
-                              memcpy(&my_ip, opt, 4);
+                              if (opt + 4 <= end)
+                                  memcpy(&my_ip, opt, 4);
                               opt += len;
                               break;
         case DHCP_OPTION_LEASE_TIME:
                               len = *opt++;
-                              memcpy(&lease_time, opt, 4);
-                              lease_time = ntohl(lease_time);
+                              if (opt + 4 <= end) {
+                                  memcpy(&lease_time, opt, 4);
+                                  lease_time = ntohl(lease_time);
+                              }
                               opt += len;
                               break;
         case DHCP_OPTION_T1:
                               len = *opt++;
-                              memcpy(&renew_time, opt, 4);
-                              renew_time = ntohl(renew_time);
+                              if (opt + 4 <= end) {
+                                  memcpy(&renew_time, opt, 4);
+                                  renew_time = ntohl(renew_time);
+                              }
                               opt += len;
                               break;
         case DHCP_OPTION_T2:
                               len = *opt++;
-                              memcpy(&rebind_time, opt, 4);
-                              rebind_time = ntohl(rebind_time);
+                              if (opt + 4 <= end) {
+                                  memcpy(&rebind_time, opt, 4);
+                                  rebind_time = ntohl(rebind_time);
+                              }
                               opt += len;
                               break;
         case DHCP_OPTION_SERVER_ID:
                               len = *opt++;
-                              memcpy(&dhcpip, opt, 4);
+                              if (opt + 4 <= end)
+                                  memcpy(&dhcpip, opt, 4);
                               opt += len;
                               break;
         case DHCP_OPTION_MESSAGE_TYPE:
                               len = *opt++;
-                              opr = *opt;
+                              if (opt < end)
+                                  opr = *opt;
                               opt += len;
                               break;
         }
@@ -2578,7 +2639,7 @@ imp_do_dhcp_client(struct imp_device *imp, ETH_PACK *read_buffer)
     memcpy(&in_addr, &udp_hdr.ip_src, sizeof(in_addr));
     sim_debug(DEBUG_DHCP, &imp_dev,
         "client incoming %s packet: dhcp_state=%s - wait_time=%d from: %s:%d(%s)\n",
-                   (opr == -1) ? "" : dhcp_opr_names[opr],
+                   (opr < 0 || opr > 15) ? "" : dhcp_opr_names[opr],
                     dhcp_state_names[imp->dhcp_state], imp->dhcp_wait_time,
                     ipv4_inet_ntoa(in_addr), ntohs(upkt->udp_sport), mac_buf);
 
