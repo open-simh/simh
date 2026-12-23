@@ -68,6 +68,10 @@ static uint16 TVCNSL[64];
 static uint16 RAM[64*FB];
 
 #define BASE ((TVSEL & 077) * FB)
+/* RAM index for the regular transfer address.  Buffers 0..62 spill into the
+   next buffer when TVRADR is past the end of the selected one; for buffer 63
+   the index wraps to the start of RAM instead of running past its end. */
+#define RADR_IDX (((BASE) + (TVRADR/2)) & (64*FB - 1))
 
 /* VIDSW bits. */
 // Low byte is the console number.
@@ -162,6 +166,8 @@ render_word (uint8 buffer, uint16 address)
   address /= 2;
   address += (TVCNSL[buffer] & SCROLL) << 2;
   address &= FB-1;
+  if (address >= TV_PIXELS / 16)    /* beyond the drawn surface */
+    return;
   data = RAM[FB * buffer + address];
 
   for (i = 0; i < 16; i++) {
@@ -190,7 +196,7 @@ render_display (uint16 display)
 static void
 tv_alu (void)
 {
-  uint16 data = RAM[BASE + (TVRADR/2)];
+  uint16 data = RAM[RADR_IDX];
   uint16 data2 = tvdata;
   int sh = (TVSHR & TVSHCN);
 
@@ -203,9 +209,14 @@ tv_alu (void)
   case TVNSH:
   case TVMOV: data = (data & TVMSK) | data2; break;
   }
-  RAM[BASE + (TVRADR/2)] = data;
+  RAM[RADR_IDX] = data;
   render_word (TVSEL & 077, TVRADR);
-  tv_updated[tv_display[TVSEL & 077]] = 1;
+  {
+    uint8 d = tv_display[TVSEL & 077];
+
+    if (d < TV_WINDOWS)
+      tv_updated[d] = 1;
+  }
   TVRADR += 2 * (TVINCR & TVINC);
 }
 
@@ -280,7 +291,7 @@ tv_rd(int32 *data, int32 PA, int32 access)
     sim_debug (DBG_IO, &tv_dev, "READ TVDWIN %06o\n", *data);
     break;
   case 060:
-    *data = RAM[BASE + (TVRADR/2)];
+    *data = RAM[RADR_IDX];
     sim_debug (DBG_IO, &tv_dev, "READ TVRWIN[%06o] %06o\n",
                TVRADR, *data);
     break;
