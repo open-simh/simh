@@ -428,7 +428,7 @@ t_stat r;
 if ((cptr == NULL) || (*cptr == 0))
     return SCPE_2FARG;
 while (*cptr != 0) {                                    /* do all mods */
-    cptr = get_glyph_nc (cptr, gbuf, ',');              /* get modifier */
+    cptr = get_glyph_nc_s (cptr, gbuf, sizeof (gbuf), ',');              /* get modifier */
     if ((cvptr = strchr (gbuf, '=')))                   /* = value? */
         *cvptr++ = 0;
     get_glyph (gbuf, gbuf, 0);                          /* modifier to UC */
@@ -457,7 +457,7 @@ if (*cptr == 0) {                                       /* show all */
     return SCPE_OK;
     }
 while (*cptr != 0) {
-    cptr = get_glyph (cptr, gbuf, ',');                 /* get modifier */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ',');                 /* get modifier */
     if ((shptr = find_shtab (show_con_tab, gbuf)))
         shptr->action (st, dptr, uptr, shptr->arg, NULL);
     else return SCPE_NOPARAM;
@@ -599,7 +599,7 @@ t_stat r;
 if ((cptr == NULL) || (*cptr == 0))
     return SCPE_2FARG;
 while (*cptr != 0) {                                    /* do all mods */
-    cptr = get_glyph_nc (cptr, gbuf, ',');              /* get modifier */
+    cptr = get_glyph_nc_s (cptr, gbuf, sizeof (gbuf), ',');              /* get modifier */
     if ((cvptr = strchr (gbuf, '=')))                   /* = value? */
         *cvptr++ = 0;
     get_glyph (gbuf, gbuf, 0);                          /* modifier to UC */
@@ -981,7 +981,7 @@ else
 
 /* Get next pending action, if any */
 
-static char *sim_rem_getact (size_t line, char *buf, size_t size)
+static char *sim_rem_getact (size_t line, char **buf, size_t *size)
 {
 char *ep;
 size_t lnt;
@@ -1005,18 +1005,26 @@ if ((ep != NULL) && (*ep != ';')) {             /* if a quoted string is present
     ep = strchr (ep, ';');                      /* the next semicolon is outside the quotes if it exists */
     }
 
+lnt = (ep != NULL) ? (size_t)(ep - rem->act) : strlen (rem->act);/* cmd length */
+if (lnt + 1 > *size) {                          /* command won't fit the line buffer? */
+    char *nbuf = (char *)realloc (*buf, lnt + 1);   /*   then expand it */
+
+    if (nbuf == NULL)                           /* out of memory? */
+        return sim_rem_clract (line);           /*   drop the pending actions */
+    *buf = nbuf;
+    *size = lnt + 1;
+    }
 if (ep != NULL) {                               /* if a semicolon is present */
-    lnt = ep - rem->act;                        /* cmd length */
-    memcpy (buf, rem->act, lnt + 1);            /* copy with ; */
-    buf[lnt] = 0;                               /* erase ; */
+    memcpy (*buf, rem->act, lnt);               /* copy command */
+    (*buf)[lnt] = 0;                            /* terminate it (the ; is not copied) */
     rem->act += lnt + 1;                        /* adv ptr */
     }
 else {
-    strlcpy (buf, rem->act, size);              /* copy action */
-    rem->act += strlen (rem->act);              /* adv ptr to end */
+    strlcpy (*buf, rem->act, *size);            /* copy action */
+    rem->act += lnt;                            /* adv ptr to end */
     sim_rem_clract (line);
     }
-return buf;
+return *buf;
 }
 
 /*
@@ -1036,14 +1044,14 @@ sim_debug (DBG_REP, &sim_remote_console, "Repeat Setup: %s\n", cptr);
 if (*cptr == 0)         /* required argument? */
     stat = SCPE_2FARG;
 else {
-    cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
     if (MATCH_CMD (gbuf, "EVERY") == 0) {
-        cptr = get_glyph (cptr, gbuf, 0);           /* get next glyph */
+        cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);           /* get next glyph */
         val = (int32) get_uint (gbuf, 10, INT_MAX, &stat);
         if ((stat != SCPE_OK) || (val <= 0))        /* error? */
             stat = SCPE_ARG;
         else {
-            cptr = get_glyph (cptr, gbuf, 0);       /* get next glyph */
+            cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);       /* get next glyph */
             if ((MATCH_CMD (gbuf, "USECS") != 0) || (*cptr == 0))
                 stat = SCPE_ARG;
             else
@@ -1053,7 +1061,7 @@ else {
     else {
         if (MATCH_CMD (gbuf, "STOP") == 0) {
             if (*cptr) {                            /* more command arguments? */
-                cptr = get_glyph (cptr, gbuf, 0);   /* get next glyph */
+                cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);   /* get next glyph */
                 if ((MATCH_CMD (gbuf, "ALL") != 0) ||   /*  */
                     (*cptr != 0)                   ||   /*  */
                     (line != 0))                        /* master line? */
@@ -1116,13 +1124,13 @@ REMOTE *rem = &sim_rem_consoles[line];
 sim_debug (DBG_SAM, &sim_remote_console, "Collect Setup: %s\n", cptr);
 if (*cptr == 0)         /* required argument? */
     return SCPE_2FARG;
-cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
 samples = (int32) get_uint (gbuf, 10, INT_MAX, &stat);
 if ((stat != SCPE_OK) || (samples <= 0)) {      /* error? */
     if (MATCH_CMD (gbuf, "STOP") == 0) {
         stat = SCPE_OK;
         if (*cptr) {                            /* more command arguments? */
-            cptr = get_glyph (cptr, gbuf, 0);   /* get next glyph */
+            cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);   /* get next glyph */
             if ((MATCH_CMD (gbuf, "ALL") != 0) ||   /*  */
                 (*cptr != 0)                   ||   /*  */
                 (line != 0))                        /* master line? */
@@ -1155,40 +1163,40 @@ else {
     const char *tptr;
     int32 event_time = rem->smp_sample_interval;
 
-    cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
     if (MATCH_CMD (gbuf, "SAMPLES") != 0) {
         *iptr = cptr;
         return sim_messagef (SCPE_ARG, "Expected SAMPLES found: %s\n", gbuf);
         }
-    cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
     if (MATCH_CMD (gbuf, "EVERY") != 0) {
         *iptr = cptr;
         return sim_messagef (SCPE_ARG, "Expected EVERY found: %s\n", gbuf);
         }
-    cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
     cycles = (int32) get_uint (gbuf, 10, INT_MAX, &stat);
     if ((stat != SCPE_OK) || (cycles <= 0)) {       /* error? */
         *iptr = cptr;
         return sim_messagef (SCPE_ARG, "Expected value found: %s\n", gbuf);
         }
-    cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
     if ((MATCH_CMD (gbuf, "CYCLES") != 0) || (*cptr == 0)) {
         *iptr = cptr;
         return sim_messagef (SCPE_ARG, "Expected CYCLES found: %s\n", gbuf);
         }
-    cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
     if ((MATCH_CMD (gbuf, "DITHER") != 0) || (*cptr == 0)) {
         *iptr = cptr;
         return sim_messagef (SCPE_ARG, "Expected DITHER found: %s\n", gbuf);
         }
-    cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
     dither_pct = (int32) get_uint (gbuf, 10, INT_MAX, &stat);
     if ((stat != SCPE_OK) ||                        /* error? */
         (dither_pct < 0) || (dither_pct > 25)) {
         *iptr = cptr;
         return sim_messagef (SCPE_ARG, "Expected value found: %s\n", gbuf);
         }
-    cptr = get_glyph (cptr, gbuf, 0);               /* get next glyph */
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);               /* get next glyph */
     if ((MATCH_CMD (gbuf, "PERCENT") != 0) || (*cptr == 0)) {
         *iptr = cptr;
         return sim_messagef (SCPE_ARG, "Expected PERCENT found: %s\n", gbuf);
@@ -1207,6 +1215,10 @@ else {
         t_bool indirect = FALSE;
         BITSAMPLE_REG *smp_regs;
 
+        if ((size_t)(comma ? (comma - cptr) : strlen (cptr)) >= CBUFSIZE) {
+            stat = sim_messagef (SCPE_ARG, "Register specification too long\n");
+            break;
+            }
         if (comma) {
             strncpy (tbuf, cptr, comma - cptr);
             tbuf[comma - cptr] = '\0';
@@ -1225,7 +1237,7 @@ else {
             }
         if (stat != SCPE_OK)
             break;
-        tptr = get_glyph (tptr, gbuf, 0);     /* get next glyph */
+        tptr = get_glyph_s (tptr, gbuf, sizeof (gbuf), 0);     /* get next glyph */
         reg = find_reg (gbuf, &tptr, sim_dfdev);
         if (reg == NULL) {
             stat = sim_messagef (SCPE_NXREG, "Nonexistent Register: %s\n", gbuf);
@@ -1525,7 +1537,7 @@ for (i=(was_active_command ? sim_rem_cmd_active_line : 0);
             }
         do {
             if (rem->buf_ptr == 0) {
-                if (sim_rem_getact (i, rem->buf, rem->buf_size)) {
+                if (sim_rem_getact (i, &rem->buf, &rem->buf_size)) {
                     if (!master_session)
                         tmxr_linemsgf (lp, "%s%s\n", sim_prompt, rem->buf);
                     else
@@ -1539,7 +1551,7 @@ for (i=(was_active_command ? sim_rem_cmd_active_line : 0);
                     (!tmxr_input_pending_ln (lp))) {    /* AND no session input pending */
                     rem->repeat_pending = FALSE;
                     sim_rem_setact (rem-sim_rem_consoles, rem->repeat_action);
-                    sim_rem_getact (rem-sim_rem_consoles, rem->buf, rem->buf_size);
+                    sim_rem_getact (rem-sim_rem_consoles, &rem->buf, &rem->buf_size);
                     if (!master_session)
                         tmxr_linemsgf (lp, "%s%s\n", sim_prompt, rem->buf);
                     else
@@ -2254,7 +2266,7 @@ time_t now;
 
 if ((cptr == NULL) || (*cptr == 0))                     /* need arg */
     return SCPE_2FARG;
-cptr = get_glyph_nc (cptr, gbuf, 0);                    /* get file name */
+cptr = get_glyph_nc_s (cptr, gbuf, sizeof (gbuf), 0);                    /* get file name */
 if (*cptr != 0)                                         /* now eol? */
     return SCPE_2MARG;
 sim_set_logoff (0, NULL);                               /* close cur log */
@@ -2330,12 +2342,12 @@ size_t buffer_size = 0;
 if ((cptr == NULL) || (*cptr == 0))                     /* need arg */
     return SCPE_2FARG;
 if (sim_switches & SWMASK ('B')) {
-    cptr = get_glyph_nc (cptr, gbuf, 0);                /* buffer size */
+    cptr = get_glyph_nc_s (cptr, gbuf, sizeof (gbuf), 0);                /* buffer size */
     buffer_size = (size_t)strtoul (gbuf, NULL, 10);
     if ((buffer_size == 0) || (buffer_size > 1024))
         return sim_messagef (SCPE_ARG, "Invalid debug memory buffersize %u MB\n", (unsigned int)buffer_size);
     }
-cptr = get_glyph_nc (cptr, gbuf, 0);                    /* get file name */
+cptr = get_glyph_nc_s (cptr, gbuf, sizeof (gbuf), 0);                    /* get file name */
 if (*cptr != 0)                                         /* now eol? */
     return SCPE_2MARG;
 r = sim_open_logfile (gbuf, FALSE, &sim_deb, &sim_deb_ref);
@@ -2495,7 +2507,7 @@ t_stat r;
 if ((cptr == NULL) || (*cptr == 0))
     return SCPE_2FARG;
 while (*cptr != 0) {                                    /* do all mods */
-    cptr = get_glyph_nc (cptr, gbuf, ',');              /* get modifier */
+    cptr = get_glyph_nc_s (cptr, gbuf, sizeof (gbuf), ',');              /* get modifier */
     if ((cvptr = strchr (gbuf, '=')))                   /* = value? */
         *cvptr++ = 0;
     get_glyph (gbuf, gbuf, 0);                          /* modifier to UC */
@@ -2644,7 +2656,7 @@ t_stat r;
 if ((cptr == NULL) || (*cptr == 0))
     return SCPE_2FARG;
 while (*cptr != 0) {                                    /* do all mods */
-    cptr = get_glyph_nc (cptr, gbuf, ',');              /* get modifier */
+    cptr = get_glyph_nc_s (cptr, gbuf, sizeof (gbuf), ',');              /* get modifier */
     if ((cvptr = strchr (gbuf, '=')))                   /* = value? */
         *cvptr++ = 0;
     get_glyph (gbuf, ubuf, 0);                          /* modifier to UC */
@@ -2707,7 +2719,7 @@ const char *tptr;
 
 if ((filename == NULL) || (*filename == 0))             /* too few arguments? */
     return SCPE_2FARG;
-tptr = get_glyph (filename, gbuf, 0);
+tptr = get_glyph_s (filename, gbuf, sizeof (gbuf), 0);
 if (*tptr != 0)                                         /* now eol? */
     return SCPE_2MARG;
 sim_close_logfile (pref);
@@ -2740,7 +2752,7 @@ else {
     *pref = (FILEREF *)calloc (1, sizeof(**pref));
     if (!*pref)
         return SCPE_MEM;
-    get_glyph_nc (filename, gbuf, 0);                   /* reparse */
+    get_glyph_nc_s (filename, gbuf, sizeof (gbuf), 0);                   /* reparse */
     strlcpy ((*pref)->name, gbuf, sizeof((*pref)->name));
     if (sim_switches & SWMASK ('N'))                    /* if a new log file is requested */
         *pf = sim_fopen (gbuf, (binary ? "w+b" : "w+"));/*   then open an empty file */
@@ -3068,7 +3080,7 @@ if ((temptabs = (uint8 *)malloc (val)) == NULL)
 for (i = 0; i < val; i++)
     temptabs[i] = 0;
 do {
-    cptr = get_glyph (cptr, gbuf, ';');
+    cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), ';');
     d = (int32)get_uint (gbuf, 10, val, &r);
     if ((r != SCPE_OK) || (d == 0)) {
         free (temptabs);
