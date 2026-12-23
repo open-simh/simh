@@ -1153,6 +1153,8 @@ int32 xu_command(CTLR* xu)
       udbb = xu->var->pcb[1] + ((xu->var->pcb[2] & 3) << 16);
       /* get udb length */
       pltlen = xu->var->pcb[3];
+      if (pltlen > UDBSIZE)               /* data is discarded; keep it in udb */
+        pltlen = UDBSIZE;
 
       /* transfer udb from host */
       rstatus = Map_ReadW(udbb, pltlen * 2, xu->var->udb);
