@@ -931,7 +931,7 @@ while (isspace(cbuf[0]))
     memmove (cbuf, cbuf+1, strlen(cbuf+1)+1);   /* skip leading whitespace */
 sim_sub_args (cbuf, sizeof(cbuf), argv);
 cptr = cbuf;
-cptr = get_glyph (cptr, gbuf, 0);               /* get command glyph */
+cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);/* get command glyph */
 sim_rem_active_command = find_cmd (gbuf);       /* find command */
 
 if (!sim_processing_event)
@@ -1679,7 +1679,7 @@ for (i=(was_active_command ? sim_rem_cmd_active_line : 0);
         strcpy (sim_rem_command_buf, cbuf);
         sim_sub_args (cbuf, sizeof(cbuf), argv);
         cptr = cbuf;
-        cptr = get_glyph (cptr, gbuf, 0);               /* get command glyph */
+        cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);/* get command glyph */
         sim_switches = 0;                               /* init switches */
         sim_rem_active_number = i;
         if (!sim_log) {                                 /* Not currently logging? */
@@ -1721,7 +1721,7 @@ for (i=(was_active_command ? sim_rem_cmd_active_line : 0);
                         steps = 1;                      /* default of 1 instruction */
                         stat = SCPE_OK;
                         if (*cptr != 0) {               /* argument? */
-                            cptr = get_glyph (cptr, gbuf, 0);/* get next glyph */
+                            cptr = get_glyph_s (cptr, gbuf, sizeof (gbuf), 0);/* get next glyph */
                             if (*cptr != 0)            /* should be end */
                                 stat = SCPE_2MARG;
                             else {
