@@ -84,7 +84,7 @@ static uint16 dup_rcvpksize[DUP_LINES];                        /* rcv buffer siz
 static uint16 dup_rcvpkbytes[DUP_LINES];                       /* rcv buffer size of packet */
 static uint16 dup_rcvpkinoff[DUP_LINES];                       /* rcv packet in offset */
 static uint8 *dup_xmtpacket[DUP_LINES];                        /* xmt buffer */
-static uint16 dup_xmtpksize[DUP_LINES];                        /* xmt buffer size */
+static uint32 dup_xmtpksize[DUP_LINES];                        /* xmt buffer size */
 static uint16 dup_xmtpkoffset[DUP_LINES];                      /* xmt buffer offset */
 static uint32 dup_xmtpkstart[DUP_LINES];                       /* xmt packet start time */
 static uint16 dup_xmtpkbytes[DUP_LINES];                       /* xmt packet size of packet */
@@ -1219,9 +1219,22 @@ if (!tmxr_tpbusyln(&dup_ldsc[dup])) {  /* Not Busy sending? */
         dup_xmtpkdelaying[dup] = 0;
         dup_xmtpkstart[dup] = sim_grtime();
         }
-    if (dup_xmtpkoffset[dup] + 2 + len > dup_xmtpksize[dup]) {
-        dup_xmtpksize[dup] += 2 + (uint16)len;
-        dup_xmtpacket[dup] = (uint8 *)realloc (dup_xmtpacket[dup], dup_xmtpksize[dup]);
+    /* The offset is 16 bits wide: discard bytes that would not fit (with the
+       2 byte CRC) rather than wrap the offset and overrun the buffer. */
+    if ((size_t)dup_xmtpkoffset[dup] + 2 + len > 0xFFFF)
+        len = 0;
+    if ((size_t)dup_xmtpkoffset[dup] + 2 + len > dup_xmtpksize[dup]) {
+        uint32 newsize = dup_xmtpksize[dup] + 2 + (uint32)len;
+        uint8 *newpkt = (uint8 *)realloc (dup_xmtpacket[dup], newsize);
+
+        if (newpkt != NULL) {
+            dup_xmtpacket[dup] = newpkt;
+            dup_xmtpksize[dup] = newsize;
+            }
+        else {                                          /* no memory: drop data */
+            len = 0;
+            end = FALSE;
+            }
         }
     /* Strip sync bytes at the beginning of a message */
     if (dup_kmc[dup] || charmode)
@@ -1497,28 +1510,35 @@ for (dup=active=attached=0; dup < dup_desc.lines; dup++) {
            In DEC mode add some SYN bytes to the end to deal with host drivers that
            implement the DDCMP CRC performance optimisation (DDCMP V4.0 section 5.1.2).
            In HDLC mode on DUP only, add a flag because RENDMSG happens after the last actual frame character */
-        if ((r == SCPE_OK) && (buf) && ((charmode) || size > 3)) {
+        if ((r == SCPE_OK) && (buf) && ((charmode) || size > 3) &&
+            (size <= 0xFFFF - TRAILING_SYNS)) {                 /* fits 16-bit sizes */
             if (dup_rcvpksize[dup] < size + TRAILING_SYNS) {
-                dup_rcvpksize[dup] = size + TRAILING_SYNS;
-                dup_rcvpacket[dup] = (uint8 *)realloc (dup_rcvpacket[dup], dup_rcvpksize[dup]);
-                }
-            memcpy (dup_rcvpacket[dup], buf, size);
-            dup_rcvpkbytes[dup] = size;
-            if (!dup_kmc[dup]) {
-                if (charmode) {
-                    memcpy(&(dup_rcvpacket[dup][size]), tsyns, TRAILING_SYNS);
-                    dup_rcvpkbytes[dup] += TRAILING_SYNS ;
-                }
-                else {
-                    if (UNIBUS) {
-                        dup_rcvpacket[dup][size] = 0x7E;
-                        dup_rcvpkbytes[dup] += 1 ;
+                uint8 *newpkt = (uint8 *)realloc (dup_rcvpacket[dup], size + TRAILING_SYNS);
+
+                if (newpkt != NULL) {
+                    dup_rcvpacket[dup] = newpkt;
+                    dup_rcvpksize[dup] = size + TRAILING_SYNS;
                     }
                 }
-            }
-            dup_rcvpkinoff[dup] = 0;
-            dup_rxcsr[dup] |= RXCSR_M_RXACT;
-            dup_rcv_byte (dup);
+            if (dup_rcvpksize[dup] >= size + TRAILING_SYNS) {   /* have room? */
+                memcpy (dup_rcvpacket[dup], buf, size);
+                dup_rcvpkbytes[dup] = size;
+                if (!dup_kmc[dup]) {
+                    if (charmode) {
+                        memcpy(&(dup_rcvpacket[dup][size]), tsyns, TRAILING_SYNS);
+                        dup_rcvpkbytes[dup] += TRAILING_SYNS ;
+                    }
+                    else {
+                        if (UNIBUS) {
+                            dup_rcvpacket[dup][size] = 0x7E;
+                            dup_rcvpkbytes[dup] += 1 ;
+                        }
+                    }
+                }
+                dup_rcvpkinoff[dup] = 0;
+                dup_rxcsr[dup] |= RXCSR_M_RXACT;
+                dup_rcv_byte (dup);
+                }
             }
         }
     }
