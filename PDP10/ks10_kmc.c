@@ -387,6 +387,7 @@ static DEBTAB kmc_debug[] = {
 #define HALT_XSOM      9                        /* Transmission didn't start with SOM */
 #define HALT_XSOM2    10                        /* Data buffer didn't start with SOM */
 #define HALT_BADUC    11                        /* No or unrecognized microcode loaded */
+#define HALT_XLEN     12                        /* Transmit message length inconsistent with BDs */
 
 /* KMC event notifications are funneled through the small number of CSRs.
  * Since the CSRs may not be available when an event happens, events are
@@ -1021,8 +1022,9 @@ static t_stat kmc_txService (UNIT *txup) {
     dupstate *d = line2dup[txup->unit_line];
     t_bool more;
 
-    ASSURE ((k >= 0) && (k < (int32) kmc_dev.numunits) && (d->kmc == k) &&
-             (d->line == txup->unit_line));
+    ASSURE ((k >= 0) && (k < (int32) kmc_dev.numunits) && (d->kmc == k));
+    if (d->line != txup->unit_line)             /* Stale unit: DUP was moved to another line */
+        return SCPE_OK;
 
     /* Provide the illusion of progress. */
     upc = 1 + ((upc + 1) % (KMC_CRAMSIZE -1));
@@ -1143,6 +1145,12 @@ static t_stat kmc_txService (UNIT *txup) {
             }
 
             /* EOM. Control messages are always complete */
+            if (d->txmlen <= d->txslen) {       /* No header bytes were supplied */
+                sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: TX header BD is empty\n", k, d->line);
+                kmc_halt (k, HALT_XLEN);
+                d->txstate = TXIDLE;
+                return SCPE_OK;
+            }
             if (d->txmsg[d->txslen+0] == DDCMP_ENQ) {
                 TXSTATE (TXRDY);
             }
@@ -1197,9 +1205,14 @@ static t_stat kmc_txService (UNIT *txup) {
         case TXMRDY:                            /* Data with OS-embedded HCRC */
             d->txstate = TXACT;
             ASSURE (d->txmsg[d->txslen + 0] != DDCMP_ENQ);
-            ASSURE (((d->txmlen - d->txslen) > 8) &&    /* Data, length should match count */
-                    (((size_t)(((d->txmsg[d->txslen + 2] & 077) << 8) | d->txmsg[d->txslen + 1])) ==
-                                                             (d->txmlen - (d->txslen + 8))));
+            if (!(((d->txmlen - d->txslen) > 8) &&      /* Data, length should match count */
+                  (((size_t)(((d->txmsg[d->txslen + 2] & 077) << 8) | d->txmsg[d->txslen + 1])) ==
+                                                             (d->txmlen - (d->txslen + 8))))) {
+                sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: TX length does not match header count\n", k, d->line);
+                kmc_halt (k, HALT_XLEN);
+                d->txstate = TXIDLE;
+                return SCPE_OK;
+            }
             if (!dup_put_msg_bytes (d->dupidx, d->txmsg + d->txslen, d->txmlen - d->txslen, TRUE, TRUE)) {
                 sim_debug (DF_PKT, &kmc_dev, "KMC%u line %u: DUP%d refused TX packet\n", k, d->line, d->dupidx);
                 TXDELAY (TXMRDY, TXDUP_DELAY);
@@ -1210,7 +1223,12 @@ static t_stat kmc_txService (UNIT *txup) {
         case TXRDY:                             /* Control or DATA with KDP-CRCH */
             d->txstate = TXACT;                 /* Note that DUP can complete before returning */
             if (d->txmsg[d->txslen + 0] == DDCMP_ENQ) { /* Control message */
-                ASSURE ((d->txmlen - d->txslen) == 6);
+                if ((d->txmlen - d->txslen) != 6) {
+                    sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: TX control message is not 6 bytes\n", k, d->line);
+                    kmc_halt (k, HALT_XLEN);
+                    d->txstate = TXIDLE;
+                    return SCPE_OK;
+                }
                 if (!dup_put_msg_bytes (d->dupidx, d->txmsg, d->txslen + 6, TRUE, TRUE)) {
                     sim_debug (DF_PKT, &kmc_dev, "KMC%u line %u: DUP%d refused TX packet\n", k, d->line, d->dupidx);
                     TXDELAY (TXRDY, TXDUP_DELAY);
@@ -1219,9 +1237,14 @@ static t_stat kmc_txService (UNIT *txup) {
                 break;
             }
 
-            ASSURE (((d->txmlen - d->txslen) > 6) &&    /* Data, length should match count */
-                    (((size_t)(((d->txmsg[d->txslen + 2] & 077) << 8) | d->txmsg[d->txslen + 1])) ==
-                                                             (d->txmlen - (d->txslen + 6))));
+            if (!(((d->txmlen - d->txslen) > 6) &&      /* Data, length should match count */
+                  (((size_t)(((d->txmsg[d->txslen + 2] & 077) << 8) | d->txmsg[d->txslen + 1])) ==
+                                                             (d->txmlen - (d->txslen + 6))))) {
+                sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: TX length does not match header count\n", k, d->line);
+                kmc_halt (k, HALT_XLEN);
+                d->txstate = TXIDLE;
+                return SCPE_OK;
+            }
             if (!dup_put_msg_bytes (d->dupidx, d->txmsg, d->txslen + 6, TRUE, TRUE)) {
                 sim_debug (DF_PKT, &kmc_dev, "KMC%u line %u: DUP%d refused TX packet\n", k, d->line, d->dupidx);
                 TXDELAY (TXRDY, TXDUP_DELAY);
@@ -1304,8 +1327,9 @@ static t_stat kmc_rxService (UNIT *rxup) {
     t_addr ba;
 
 
-    ASSURE ((k >= 0) && (k < (int32) kmc_dev.numunits) && (d->kmc == k) &&
-             (d->line == rxup->unit_line));
+    ASSURE ((k >= 0) && (k < (int32) kmc_dev.numunits) && (d->kmc == k));
+    if (d->line != rxup->unit_line)             /* Stale unit: DUP was moved to another line */
+        return SCPE_OK;
 
     if (d->rxstate > RXBDL) {
         sim_debug (DF_BUF, &kmc_dev, "KMC%u line %u: receive service activated state = %u\n",
@@ -2008,6 +2032,11 @@ void kmc_rxBufferIn(dupstate *d, int32 ba, uint16 sel6v) {
 
     /* Add new buffer to available for RX queue */
 
+    if (d->rxavail >= MAXQUEUE) {               /* RX queue is full */
+        sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: Too many receive buffers from host\n", k, d->line);
+        kmc_halt (k, HALT_RCVOVF);
+        return;
+    }
     if ((qe = (BDL *)remqueue (d->bdqh.next, &d->bdavail)) == NULL) {
         sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: Too many receive buffers from  hostd\n", k, d->line);
         kmc_halt (k, HALT_RCVOVF);
@@ -2124,6 +2153,11 @@ void kmc_txBufferIn(dupstate *d, int32 ba, uint16 sel6v) {
         }
     }
 
+    if (d->txavail >= MAXQUEUE) {               /* TX queue is full */
+        sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: Too many transmit buffers from host\n", k, d->line);
+        kmc_halt (k, HALT_XMTOVF);
+        return;
+    }
     if (!(qe = (BDL *)remqueue (d->bdqh.next, &d->bdavail))) {
         sim_debug (DF_ERR, &kmc_dev, "KMC%u line %u: Too many transmit buffers from host\n", k, d->line);
         kmc_halt (k, HALT_XMTOVF);
@@ -2253,9 +2287,12 @@ static t_bool kmc_txAppendBuffer(dupstate *d) {
     int32 k = d->kmc;
     t_addr ba;
     int    i;
+    size_t need = d->txmlen + d->tx.bd[1];
 
-    if (!d->txmsg || (d->txmsize < d->txmlen+d->tx.bd[1])) {
-        d->txmsize = d->txmlen+d->tx.bd[1];
+    if (need < 8)                               /* Never allocate a zero-size message buffer */
+        need = 8;
+    if (!d->txmsg || (d->txmsize < need)) {
+        d->txmsize = need;
         d->txmsg = (uint8 *)realloc(d->txmsg, d->txmsize);
         ASSURE (d->txmsg);
     }
