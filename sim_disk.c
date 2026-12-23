@@ -5203,6 +5203,7 @@ if ((sDynamic) &&
             for (j=0; j<8; ++j) {
                 uint8 *Pdata;
                 uint32 PdataSize;
+                uint32 DataLen;
                 char ParentName[512];
                 char CheckPath[512];
                 uint32 ParentModificationTime;
@@ -5212,6 +5213,11 @@ if ((sDynamic) &&
                 memset (ParentName, '\0', sizeof(ParentName));
                 memset (CheckPath, '\0', sizeof(CheckPath));
                 PdataSize = NtoHl(sDynamic->ParentLocatorEntries[j].PlatformDataSpace);
+                if ((PdataSize == 0) || (PdataSize > 65536))    /* bogus locator size */
+                    continue;
+                DataLen = NtoHl(sDynamic->ParentLocatorEntries[j].PlatformDataLength);
+                if (DataLen > PdataSize)
+                    DataLen = PdataSize;
                 Pdata = (uint8*) calloc (1, PdataSize+2);
                 if (!Pdata)
                     continue;
@@ -5223,7 +5229,7 @@ if ((sDynamic) &&
                     free (Pdata);
                     continue;
                     }
-                for (i=0; i<NtoHl(sDynamic->ParentLocatorEntries[j].PlatformDataLength); i+=2)
+                for (i=0; (i < DataLen) && ((i/2) < (sizeof (ParentName) - 1)); i+=2)
                     if ((Pdata[i] == '\0') && (Pdata[i+1] == '\0')) {
                         ParentName[i/2] = '\0';
                         break;
@@ -5239,7 +5245,11 @@ if ((sDynamic) &&
                         const char *c;
 
                         if ((c = strrchr (szVHDPath, '\\'))) {
-                            memcpy (CheckPath, szVHDPath, c-szVHDPath+1);
+                            size_t dirlen = c-szVHDPath+1;
+
+                            if (dirlen > sizeof (CheckPath) - 1)
+                                dirlen = sizeof (CheckPath) - 1;
+                            memcpy (CheckPath, szVHDPath, dirlen);
                             strlcat (CheckPath, ParentName, sizeof (CheckPath));
                             }
                         }
@@ -5504,7 +5514,11 @@ static FILE *sim_vhd_disk_merge (const char *szVHDPath, char **ParentVHD)
         }
     SectorSize = 512;
     BlockSize = NtoHl (hVHD->Dynamic.BlockSize);
-    BlockData = malloc (BlockSize*SectorSize);
+    if ((BlockSize < SectorSize) || ((BlockSize & (BlockSize - 1)) != 0)) {
+        Status = EINVAL;                                /* Invalid block size */
+        goto Cleanup_Return;
+        }
+    BlockData = malloc (BlockSize);
     if (NULL == BlockData) {
         Status = errno;
         goto Cleanup_Return;
@@ -5533,6 +5547,10 @@ static FILE *sim_vhd_disk_merge (const char *szVHDPath, char **ParentVHD)
 
         if (hVHD->BAT[BlockNumber] == VHD_BAT_FREE_ENTRY)
             continue;
+        if (((uint64)BlockNumber*SectorsPerBlock) >= ((uint64)NtoHll (hVHD->Footer.CurrentSize))/SectorSize) {
+            errno = EINVAL;                             /* Block is beyond the end of the disk */
+            break;
+            }
         ++NeededBlock;
         BlockOffset = SectorSize*((uint64)(NtoHl (hVHD->BAT[BlockNumber]) + BitMapSectors));
         if (((uint64)BlockNumber*SectorsPerBlock + BlockSectors) > ((uint64)NtoHll (hVHD->Footer.CurrentSize))/SectorSize)
@@ -6181,7 +6199,8 @@ while (BytesToRead && (r == SCPE_OK)) {
 
     if (BlockNumber != (Offset + BytesToRead) / DynamicBlockSize)
         BytesInRead = (uint32)(((BlockNumber + 1) * DynamicBlockSize) - Offset);
-    if (hVHD->BAT[BlockNumber] == VHD_BAT_FREE_ENTRY) {
+    if ((BlockNumber >= NtoHl (hVHD->Dynamic.MaxTableEntries)) ||   /* No BAT entry: unallocated */
+        (hVHD->BAT[BlockNumber] == VHD_BAT_FREE_ENTRY)) {
         if (!hVHD->Parent) {
             memset (buf, 0, BytesInRead);
             BytesThisRead = BytesInRead;
