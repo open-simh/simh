@@ -1540,10 +1540,11 @@ while (sim_disk_rdsect(uptr, (t_lba)(sectfactor * cur_pos / sizeof (*Desc)), (ui
         sim_messagef (SCPE_OK, "%s: '%s' Contains an ISO 9660 filesystem\n", sim_uname (uptr), uptr->filename);
         if (Primary) {
             char VolId[sizeof (Primary->VolumeIdentifier) + 1];
+            uint16 lbs = Primary->LogicalBlockSize[1 - sim_end];
 
             memcpy (VolId, Primary->VolumeIdentifier, sizeof (Primary->VolumeIdentifier));
             VolId[sizeof (Primary->VolumeIdentifier)] = '\0';
-            sim_messagef (SCPE_OK, "%s: Volume Identifier: %s   Containing %u %u Byte Sectors\n", sim_uname (uptr), sim_trim_endspc (VolId), (uint32)(ctx->container_size / Primary->LogicalBlockSize[1 - sim_end]), (uint32)Primary->LogicalBlockSize[1 - sim_end]);
+            sim_messagef (SCPE_OK, "%s: Volume Identifier: %s   Containing %u %u Byte Sectors\n", sim_uname (uptr), sim_trim_endspc (VolId), (uint32)(lbs ? (ctx->container_size / lbs) : 0), (uint32)lbs);
             }
         break;
         }
