@@ -603,28 +603,30 @@ return SCPE_OK;
 t_stat rs_attach (UNIT *uptr, CONST char *cptr)
 {
 int32 drv, p;
+uint32 saved_flags = uptr->flags;
 t_stat r;
 
+/* The drive type must be settled before attach_unit, which sizes the
+   memory buffers from capac.  A new file (-N) is empty, as it is once
+   attach_unit has created it. */
+
+if (uptr->flags & UNIT_AUTO) {                          /* autosize? */
+    p = (sim_switches & SWMASK ('N'))? 0: (int32) sim_fsize_name (cptr);
+    if (((p + 1) >> 1) <= RS03_SIZE)
+        uptr->flags &= ~UNIT_DTYPE;
+    else uptr->flags |= UNIT_DTYPE;
+    }
 uptr->capac = RS_SIZE (GET_DTYPE (uptr->flags));
 r = attach_unit (uptr, cptr);                           /* attach unit */
-if (r != SCPE_OK)                                       /* error? */
+if (r != SCPE_OK) {                                     /* error? */
+    uptr->flags = saved_flags;                          /* restore type */
+    uptr->capac = RS_SIZE (GET_DTYPE (uptr->flags));
     return r;
+    }
 drv = (int32) (uptr - rs_dev.units);                    /* get drv number */
 rsds[drv] = DS_MOL | DS_RDY | DS_DPR;                   /* upd drv status */
 rser[drv] = 0;
 rs_update_ds (DS_ATA, drv);                             /* upd drive status */
-
-if ((uptr->flags & UNIT_AUTO) == 0)                     /* autosize? */
-    return SCPE_OK;
-p = sim_fsize (uptr->fileref);                          /* get file size */
-if (((p + 1) >> 1) <= RS03_SIZE) {
-    uptr->flags &= ~UNIT_DTYPE;
-    uptr->capac = RS03_SIZE;
-    }
-else {
-    uptr->flags |= UNIT_DTYPE;
-    uptr->capac = RS04_SIZE;
-    }
 return SCPE_OK;
 }
 

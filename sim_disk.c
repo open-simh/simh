@@ -151,6 +151,7 @@ return value;
 
 struct disk_context {
     t_offset            container_size;     /* Size of the data portion (of the pseudo disk) */
+    t_offset            buffer_size;        /* Bytes allocated for the in-memory buffer (UNIT_BUFABLE) */
     t_offset            highwater;          /* Furthest written sector in the disk */
     DEVICE              *dptr;              /* Device for unit (access to debug flags) */
     uint32              dbit;               /* debugging bit */
@@ -3316,10 +3317,20 @@ if (uptr->flags & UNIT_BUFABLE) {                       /* buffer in memory? */
     t_seccnt sectsread;
     t_stat r = SCPE_OK;
 
+    /* The buffer must cover the whole device capacity, not just the
+       container file: the device addresses the buffer by capacity, and an
+       existing container can be shorter than that. */
+    ctx->buffer_size = ctx->container_size;
+    if (uptr->flags & UNIT_MUSTBUF) {                   /* we own the buffer? */
+        t_offset capac_size = ((t_offset)uptr->capac) * ctx->capac_factor * ((dptr->flags & DEV_SECTORS) ? 512 : 1);
+
+        if (capac_size > ctx->buffer_size)
+            ctx->buffer_size = capac_size;
+        }
     if (uptr->flags & UNIT_MUSTBUF) {                   /* dyn alloc? */
-        uptr->filebuf = calloc ((size_t)(ctx->container_size / ctx->xfer_element_size),
+        uptr->filebuf = calloc ((size_t)(ctx->buffer_size / ctx->xfer_element_size),
                                     ctx->xfer_element_size);       /* allocate */
-        uptr->filebuf2 = calloc ((size_t)(ctx->container_size / ctx->xfer_element_size),
+        uptr->filebuf2 = calloc ((size_t)(ctx->buffer_size / ctx->xfer_element_size),
                                     ctx->xfer_element_size);       /* allocate copy */
         if ((uptr->filebuf == NULL) ||                  /* either failed? */
             (uptr->filebuf2 == NULL)) {
@@ -3380,9 +3391,10 @@ if ((uptr->flags & UNIT_BUF) && (uptr->filebuf)) {
     uint32 cap = (uptr->hwmark + uptr->dptr->aincr - 1) / uptr->dptr->aincr;
 
     if (((uptr->flags & UNIT_RO) == 0) &&
-        (memcmp (uptr->filebuf, uptr->filebuf2, (size_t)ctx->container_size) != 0)) {
+        (memcmp (uptr->filebuf, uptr->filebuf2, (size_t)ctx->buffer_size) != 0)) {
         sim_messagef (SCPE_OK, "%s: writing buffer to file: %s\n", sim_uname (uptr), uptr->filename);
-        sim_disk_wrsect (uptr, 0, (uint8 *)uptr->filebuf, NULL, (cap + ctx->sector_size - 1) / ctx->sector_size);
+        /* cap counts transfer elements; convert to bytes, then sectors */
+        sim_disk_wrsect (uptr, 0, (uint8 *)uptr->filebuf, NULL, (t_seccnt)(((t_offset)cap * ctx->xfer_element_size + ctx->sector_size - 1) / ctx->sector_size));
         }
     if (uptr->flags & UNIT_MUSTBUF) {                   /* dyn alloc? */
         free (uptr->filebuf);                           /* free buffers */
