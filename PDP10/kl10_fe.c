@@ -1283,11 +1283,15 @@ cty:
                if (dev == PRI_EMLPT) {
                    int ln = lp20_unit.LPCNT;
                    while (cmd->dptr < cmd->dcnt) {
-                        uint16 d = cmd->data[cmd->dptr++];
-                        if (d == (0357 << 8))
-                            lp20_vfu[ln++] = 010000; /* Signal end of page */
-                        else
-                            lp20_vfu[ln++] = ((d >> 8) & 077)|((d <<6) & 07700);
+                        if (ln < 256) {         /* Ignore entries past the VFU */
+                            uint16 d = cmd->data[cmd->dptr];
+                            if (d == (0357 << 8))
+                                lp20_vfu[ln] = 010000; /* Signal end of page */
+                            else
+                                lp20_vfu[ln] = ((d >> 8) & 077)|((d <<6) & 07700);
+                        }
+                        cmd->dptr++;
+                        ln++;
                    }
                    lp20_unit.LPCNT = ln;
                    for (ln = 0; ln < 256; ln++)
@@ -2018,6 +2022,8 @@ lp20_output(UNIT *uptr, char c) {
        return;
     if (uptr->COL == 132)
         lp20_printline(uptr, 1);
+    if (uptr->COL >= (int32)sizeof(lp20_buffer) - 10)    /* Buffer nearly full */
+        lp20_printline(uptr, 0);
     if ((uptr->flags & UNIT_UC) && (c & 0140) == 0140)
         c &= 0137;
     else if (c >= 040 && c < 0177) { /* If printable */
