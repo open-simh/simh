@@ -747,15 +747,17 @@ t_stat xq_show_filters (FILE* st, UNIT* uptr, int32 val, CONST void* desc)
   if (xq->var->mode == XQ_T_DELQA_PLUS) {
     eth_mac_fmt(xq->var->init.phys, buffer);
     fprintf(st, "Physical Address=%s\n", buffer);
-    for (i=1; i<xq->var->etherface->addr_count; i++) {
-      eth_mac_fmt(xq->var->etherface->filter_address[i], buffer);
-      fprintf(st, "Additional Filter:[%2d]: %s\n", (int)i, buffer);
-    }
-    if (xq->var->etherface->hash_filter) {
-      fprintf(st, "Multicast Hash: ");
-      for (i=0; i<sizeof(xq->var->etherface->hash); ++i)
-        fprintf(st, "%02X ", xq->var->etherface->hash[i]);
-      fprintf(st, "\n");
+    if (xq->var->etherface) {           /* not attached (or detached)? */
+      for (i=1; i<xq->var->etherface->addr_count; i++) {
+        eth_mac_fmt(xq->var->etherface->filter_address[i], buffer);
+        fprintf(st, "Additional Filter:[%2d]: %s\n", (int)i, buffer);
+      }
+      if (xq->var->etherface->hash_filter) {
+        fprintf(st, "Multicast Hash: ");
+        for (i=0; i<sizeof(xq->var->etherface->hash); ++i)
+          fprintf(st, "%02X ", xq->var->etherface->hash[i]);
+        fprintf(st, "\n");
+      }
     }
     if (xq->var->init.mode & XQ_IN_MO_PRO)
       fprintf(st, "Promiscuous Receive Mode\n");
