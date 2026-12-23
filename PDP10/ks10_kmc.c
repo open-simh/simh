@@ -772,6 +772,8 @@ static t_stat kmc_readCsr(DEVICE *dptr, t_addr PA, uint16* data, int32 access) {
     int32 k;
 
     k = ((PA-((DIB *)kmc_dev.ctxt)->uba_addr) / IOLN_KMC);
+    if ((k < 0) || (k >= (int32) kmc_dev.numunits))
+        return 1;                               /* Not a configured KMC */
 
     switch ((PA >> 1) & 03) {
     case 00:
@@ -815,6 +817,8 @@ static t_stat kmc_writeCsr(DEVICE *dptr, t_addr PA, uint16 data, int32 access) {
     int32 k;
 
     k = ((PA-((DIB *)kmc_dev.ctxt)->uba_addr) / IOLN_KMC);
+    if ((k < 0) || (k >= (int32) kmc_dev.numunits))
+        return 1;                               /* Not a configured KMC */
 
     if (access != BYTE) {
         sim_debug (DF_RGW, &kmc_dev, "KMC%u CSR wr: addr=0%06o  SEL%d, data=%06o 0x%04x\n",
