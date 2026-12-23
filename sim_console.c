@@ -1993,7 +1993,7 @@ for (i=0; i<sim_rem_con_tmxr.lines; i++) {
     rem = &sim_rem_consoles[i];
     free (rem->buf);
     free (rem->act_buf);
-    free (rem->act);
+    rem->act = NULL;                            /* act points into act_buf, don't free it separately */
     free (rem->repeat_action);
     sim_cancel (&rem_con_repeat_units[i]);
     sim_cancel (&rem_con_smp_smpl_units[i]);
@@ -2112,8 +2112,8 @@ if (sim_rem_master_mode) {
         if (stat == SCPE_EXIT)
             sim_rem_master_mode = FALSE;
         if (brk_action) {
-            free (sim_rem_consoles[0].act);
-            sim_rem_consoles[0].act = brk_action;
+            sim_rem_setact (0, brk_action);             /* copy into act_buf, which owns the pending actions */
+            free (brk_action);                          /* release the copy handed over by sim_brk_replace_act */
             }
         sim_rem_cmd_active_line = 0;                    /* Make it look like */
         sim_rem_consoles[0].single_mode = FALSE;
