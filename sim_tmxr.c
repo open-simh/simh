@@ -5505,6 +5505,7 @@ strlcpy (lp->txlogname, cptr, CBUFSIZE);                /* save file name */
 r = sim_open_logfile (cptr, TRUE, &lp->txlog, &lp->txlogref);/* open log */
 if ((r != SCPE_OK) || (lp->txlog == NULL)) {            /* error? */
     free (lp->txlogname);                               /* free buffer */
+    lp->txlogname = NULL;                               /* don't leave it dangling */
     return SCPE_OPENERR;
     }
 if (mp->uptr)                                           /* attached?, then update attach string */
