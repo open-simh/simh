@@ -789,6 +789,11 @@ static void channel_command (uint64 data)
     case DCSKIP:
         n = 010000 - ((data & WC) >> 20);
         sim_debug(DEBUG_CMD, &ai_dev, "SKIP %o words\n", n);
+        if ((channel_unit->flags & UNIT_ATT) == 0) {
+            sim_debug(DEBUG_EXP, &ai_dev, "Drive offline\n");
+            channel_error (DOFFL);
+            break;
+        }
         (void)sim_fseek(channel_unit->fileref, n * sizeof(uint64), SEEK_CUR);
         break;
     case DOPR:
