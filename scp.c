@@ -4941,6 +4941,25 @@ for (i=1; i<arg_count-1; ++i)
 return SCPE_OK;
 }
 
+/* Make a copy of an operand with its first and last characters (the quotes)
+   removed.  Operands shorter than 2 characters (which can be unquoted or
+   empty) result in an empty file name.  */
+static char *_cmp_string_filename (const char *s)
+{
+size_t len = strlen (s);
+char *fn = (char *)malloc (len + 1);
+
+if (fn == NULL)
+    return NULL;
+if (len >= 2) {
+    memcpy (fn, s + 1, len - 2);
+    fn[len - 2] = '\0';
+    }
+else
+    fn[0] = '\0';
+return fn;
+}
+
 int sim_cmp_string (const char *s1, const char *s2)
 {
 long int v1, v2;
@@ -4952,12 +4971,13 @@ if (sim_switches & SWMASK ('F')) {      /* File Compare? */
     size_t diff_offset = 0;
     char *filename1, *filename2;
 
-    filename1 = (char *)malloc (strlen (s1));
-    strcpy (filename1, s1 + 1);
-    filename1[strlen (filename1) - 1] = '\0';
-    filename2 = (char *)malloc (strlen (s2));
-    strcpy (filename2, s2 + 1);
-    filename2[strlen (filename2) - 1] = '\0';
+    filename1 = _cmp_string_filename (s1);
+    filename2 = _cmp_string_filename (s2);
+    if ((filename1 == NULL) || (filename2 == NULL)) {
+        free (filename1);
+        free (filename2);
+        return 1;                       /* can't compare, call it different */
+        }
 
     setenv ("_FILE_COMPARE_DIFF_OFFSET", "", 1);    /* Remove previous environment variable */
     f1 = sim_fopen (filename1, "rb");
