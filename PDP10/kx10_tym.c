@@ -343,6 +343,8 @@ static void recv_gob(int port, int subtype, int data)
 static void recv_zap(int port, int subtype, int data)
 {
     sim_debug(DEBUG_CMD, &tym_dev, "Zap circuit, port %d\n", port);
+    if (port >= MAX_LINES)
+        return;
     tmxr_reset_ln (&tym_ldsc[port]);
     tym_ldsc[port].rcve = 0;
     tym_ldsc[port].xmte = 0;
@@ -532,8 +534,10 @@ static void output_data(int port, int n)
             data <<= 8;
             sim_debug(DEBUG_DATA, &tym_dev,
                       "Host: send port %d %03o '%c'.\n", port, c, c);
-            tmxr_putc_ln(&tym_ldsc[port], c);
-            tmxr_poll_tx(&tym_desc);
+            if (port < MAX_LINES) {
+                tmxr_putc_ln(&tym_ldsc[port], c);
+                tmxr_poll_tx(&tym_desc);
+            }
         }
         i = 0;
         next(OBP, OSIZ);
