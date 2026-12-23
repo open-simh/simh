@@ -1866,6 +1866,11 @@ load_tlb(int uf, int page, int wr)
         dbr = (uf)? ((page & 0400) ? dbr2 : dbr1) :
                     ((page & 0400) ? dbr3 : dbr4) ;
         pg = (page & 0377) >> 2;   /* 2 1024 word page entries */
+        if ((dbr + pg) >= MAXMEMSIZE) {
+            fault_data = 0;
+            page_fault = 1;
+            return 0;           /* No access */
+        }
         sim_interval--;
         data = M[dbr + pg];
         if ((page & 02) == 0)
@@ -1950,6 +1955,11 @@ sect_loop:
             acc_bits &= (data >> 18) & RMASK;
             sim_interval--;
             index = data & RMASK;
+            if ((index + (spt & PG_MASK)) >= MAXMEMSIZE) {
+                fault_data = 0;
+                page_fault = 1;
+                return 0;
+            }
             data = M[index + (spt & PG_MASK)];
             break;
 
@@ -1960,6 +1970,11 @@ sect_loop:
             if (index != 0) {
                 fault_data = 037LL << 30 | BIT8 |
                           ((data & ((PG_IDX << 18)|RMASK)) + (spt & PG_MASK));
+                page_fault = 1;
+                return 0;
+            }
+            if (((data & RMASK) + (spt & PG_MASK)) >= MAXMEMSIZE) {
+                fault_data = 0;
                 page_fault = 1;
                 return 0;
             }
@@ -1984,6 +1999,11 @@ sect_loop:
         /* Update CST entry if needed */
         if ((cst & PG_MASK)) {
             sim_interval--;
+            if (((cst & PG_MASK) + pg) >= MAXMEMSIZE) {
+                fault_data = 0;
+                page_fault = 1;
+                return 0;
+            }
             cst_val = M[(cst & PG_MASK) + pg];
             if ((cst_val & PG_AGE) == 0) {
                 fault_data = 0;
@@ -2015,6 +2035,11 @@ pg_loop:
              acc_bits &= (data >> 18) & RMASK;
              sim_interval--;
              index = data & RMASK;
+             if ((index + (spt & PG_MASK)) >= MAXMEMSIZE) {
+                 fault_data = 0;
+                 page_fault = 1;
+                 return 0;
+             }
              data = M[index + (spt & PG_MASK)];
              break;
 
@@ -2022,13 +2047,18 @@ pg_loop:
              acc_bits &= (data >> 18) & RMASK;
              index = (data >> 18) & PG_IDX;
              sim_interval--;
+             if (((data & RMASK) + (spt & PG_MASK)) >= MAXMEMSIZE) {
+                 fault_data = 0;
+                 page_fault = 1;
+                 return 0;
+             }
              data = M[(data & RMASK) + (spt & PG_MASK)];
              if ((data & PG_STG) != 0) {
                  fault_data = 0;
                  page_fault = 1;
                  return 0;
              }
-             pg = data & RMASK;
+             pg = data & PG_PAG;
              sim_interval--;
              data = M[(pg << 9) | index];
              goto pg_loop;
@@ -2045,6 +2075,11 @@ pg_loop:
         /* Update CST entry if needed */
         if ((cst & PG_MASK)) {
            sim_interval--;
+           if (((cst & PG_MASK) + pg) >= MAXMEMSIZE) {
+               fault_data = 0;
+               page_fault = 1;
+               return 0;
+           }
            cst_val = M[(cst & PG_MASK) + pg];
            if ((cst_val  & PG_AGE) == 0) {
                fault_data = 0;
@@ -2190,8 +2225,10 @@ int page_lookup(t_addr addr, int flag, t_addr *loc, int wr, int cur_context, int
            uint64 cst_val;
            int  pg = data & 03777;
            sim_interval--;
-           cst_val = M[(cst & PG_MASK) + pg];
-           M[(cst & PG_MASK) + pg] = (cst_msk & cst_val) | cst_dat | 1;
+           if (((cst & PG_MASK) + pg) < MAXMEMSIZE) {
+               cst_val = M[(cst & PG_MASK) + pg];
+               M[(cst & PG_MASK) + pg] = (cst_msk & cst_val) | cst_dat | 1;
+           }
         }
         data |= KL_PAG_W;
         /* Map the page */
@@ -2367,6 +2404,11 @@ load_tlb(int uf, int page, int wr)
         dbr = (uf)? ((page & 0400) ? dbr2 : dbr1) :
                     ((page & 0400) ? dbr3 : dbr4) ;
         pg = (page & 0377) >> 2;   /* 2 1024 word page entries */
+        if ((dbr + pg) >= MAXMEMSIZE) {
+            fault_data = 033LL << 30;
+            page_fault = 1;
+            return 0;           /* No access */
+        }
         sim_interval--;
         data = M[dbr + pg];
         if ((page & 02) == 0)
@@ -2527,7 +2569,7 @@ pg_loop:
                  page_fault = 1;
                  return 0;
              }
-             pg = data & RMASK;
+             pg = data & PG_PAG;
              sim_interval--;
              data = M[(pg << 9) + index];
              goto pg_loop;
